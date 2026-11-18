@@ -64,9 +64,8 @@ type (
 		// condBrRelocs holds the conditional branches which need offset relocation.
 		condBrRelocs []condBrReloc
 
-		// threadTargets and threadBegins are threadJumps' scratch.
+		// threadTargets is threadJumps' scratch.
 		threadTargets []label
-		threadBegins  map[*instruction]label
 		// threadJumpsBuf is threadJumps' scratch.
 		threadJumpsBuf, threadCondJumpsBuf []*instruction
 		threadReferenced                   []bool
@@ -218,7 +217,6 @@ func NewBackend() backend.Machine {
 	m := &machine{
 		spillSlots:        make(map[regalloc.VRegID]int64),
 		remat:             map[regalloc.VRegID]uint64{},
-		threadBegins:      map[*instruction]label{},
 		regAlloc:          regalloc.NewAllocator[*instruction, *labelPosition, *regAllocFn](regInfo),
 		amodePool:         nativeapi.NewPool[addressMode](resetAddressMode),
 		instrPool:         nativeapi.NewPool[instruction](resetInstruction),

@@ -20,7 +20,6 @@ func NewBackend() backend.Machine {
 		cpuFeatures:                         platform.CpuFeatures,
 		regAlloc:                            regalloc.NewAllocator[*instruction, *labelPosition, *regAllocFn](regInfo),
 		spillSlots:                          map[regalloc.VRegID]int64{},
-		threadBegins:                        map[*instruction]label{},
 		remat:                               map[regalloc.VRegID]uint64{},
 		amodePool:                           nativeapi.NewPool[amode](nil),
 		labelPositionPool:                   nativeapi.NewIDedPool[labelPosition](resetLabelPosition),
@@ -99,9 +98,8 @@ type (
 		// remat holds the bits of each float constant LICM pinned, by its VReg: spilling one stores
 		// nothing and reloading it loads the constant again. See insertReloadRegisterAt.
 		remat map[regalloc.VRegID]uint64
-		// threadTargets and threadBegins are threadJumps' scratch.
+		// threadTargets is threadJumps' scratch.
 		threadTargets []label
-		threadBegins  map[*instruction]label
 		// threadJumpsBuf is threadJumps' scratch.
 		threadJumpsBuf, threadCondJumpsBuf []*instruction
 		// foldRegs is foldReloads' scratch.

@@ -34,6 +34,8 @@ type (
 		mayThrow bool
 		// inlinedCall is set on a call from a copy of a function's body; see InlinedCallMarker.
 		inlinedCall bool
+		// threadLabel is threadJumps' scratch: one more than the label the instruction begins.
+		threadLabel uint32
 	}
 
 	// instructionKind represents the kind of instruction.

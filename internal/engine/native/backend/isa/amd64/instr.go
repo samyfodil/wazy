@@ -18,6 +18,8 @@ type instruction struct {
 	// mayThrow is set on a call a caught exception resumes after; see
 	// ClobbersAllRegisters.
 	mayThrow bool
+	// threadLabel is threadJumps' scratch: one more than the label the instruction begins.
+	threadLabel uint32
 	// vecProg is a vecMap's program.
 	vecProg *ssa.VecProgram
 }

@@ -13,23 +13,25 @@ func (m *machine) threadJumps() {
 		return labelInvalid
 	}
 	// A label starts at its position's first instruction, which is a nop0 that may or may not carry it.
-	// Clearing a map costs as much as the most it ever held: after a large function, a small one makes a
-	// new one.
-	begins := m.threadBegins
-	if len(begins) > 4*int(m.nextLabel)+64 {
-		begins = make(map[*instruction]label, m.nextLabel)
-		m.threadBegins = begins
-	} else {
-		clear(begins)
-	}
+	// The last label starting at one is marked on it, for the time threadJumps runs.
 	for l := label(0); l < m.nextLabel; l++ {
 		if pos := m.labelPositionPool.Get(int(l)); pos != nil && pos.begin != nil {
-			begins[pos.begin] = l
+			pos.begin.threadLabel = uint32(l) + 1
 		}
 	}
+	defer func() {
+		for l := label(0); l < m.nextLabel; l++ {
+			if pos := m.labelPositionPool.Get(int(l)); pos != nil && pos.begin != nil {
+				pos.begin.threadLabel = 0
+			}
+		}
+	}()
 	// A label whose next instruction, past other labels, is a branch goes where that branch does.
 	for cur := m.rootInstr; cur != nil; cur = cur.next {
-		l, ok := begins[cur]
+		if cur.kind != nop0 {
+			continue
+		}
+		l, ok := cur.threadBegin()
 		if !ok {
 			continue
 		}
@@ -79,7 +81,7 @@ func (m *machine) threadJumps() {
 	for i := len(jumps) - 1; i >= 0; i-- {
 		cur := jumps[i]
 		for next := cur.next; next != nil && next.kind == nop0; next = next.next {
-			if l, ok := begins[next]; ok && l == cur.brLabel() {
+			if l, ok := next.threadBegin(); ok && l == cur.brLabel() {
 				cur.kind = nop0
 				cur.u1 = uint64(labelInvalid)
 				break
@@ -123,7 +125,7 @@ func (m *machine) threadJumps() {
 		for j != nil && j.kind == nop0 {
 			// A nop0 without a label of its own reads as label 0, the entry block's, which nothing branches to.
 			own := j.nop0Label()
-			if l, ok := begins[j]; ok && isReferenced(l) || own != 0 && own != labelInvalid && isReferenced(own) || j == m.returnLabelPos.begin {
+			if l, ok := j.threadBegin(); ok && isReferenced(l) || own != 0 && own != labelInvalid && isReferenced(own) || j == m.returnLabelPos.begin {
 				break
 			}
 			j = j.next
@@ -132,7 +134,7 @@ func (m *machine) threadJumps() {
 			continue
 		}
 		for next := j.next; next != nil && next.kind == nop0; next = next.next {
-			if l, ok := begins[next]; ok && l == cur.condBrLabel() {
+			if l, ok := next.threadBegin(); ok && l == cur.condBrLabel() {
 				cur.u1 = invertTrapCond(cur.condBrCond()).asUint64()
 				cur.u2 = cur.u2&^0xffffffff | uint64(j.brLabel())
 				j.kind = nop0
@@ -204,4 +206,9 @@ func epilogueInstr(i *instruction) bool {
 		return i.rd == tmpRegVReg
 	}
 	return i.getAmode().rn == spVReg
+}
+
+// threadBegin returns the label i starts, while threadJumps runs, if any.
+func (i *instruction) threadBegin() (label, bool) {
+	return label(i.threadLabel - 1), i.threadLabel != 0
 }
