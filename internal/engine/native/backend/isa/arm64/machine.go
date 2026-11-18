@@ -143,6 +143,8 @@ type (
 		hasEHContext bool
 
 		regAllocStarted bool
+		// hasVecMaps is set once the function being compiled has a vecMap for expandVecMaps to expand.
+		hasVecMaps bool
 	}
 
 	addend32 struct {
@@ -355,6 +357,7 @@ func (m *machine) Reset() {
 	m.clobberedRegs = m.clobberedRegs[:0]
 	m.regAllocStarted = false
 	m.hasEHContext = false
+	m.hasVecMaps = false
 	m.regAlloc.Reset()
 	m.spillSlotSize = 0
 	m.unresolvedAddressModes = m.unresolvedAddressModes[:0]
