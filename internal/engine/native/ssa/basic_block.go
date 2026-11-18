@@ -94,6 +94,9 @@ type (
 		invalid bool
 		// sealed is true if this is sealed (all the predecessors are known).
 		sealed bool
+		// stretchCheck is true if this block checks for preemption once in a stretch of iterations of
+		// the loop it goes back round: a Countdown's refill, or a strip-mined loop's next stretch.
+		stretchCheck bool
 		// loopHeader is true if this block is a loop header:
 		//
 		// > A loop header (sometimes called the entry point of the loop) is a dominator that is the target
@@ -295,7 +298,7 @@ func resetBasicBlock(bb *basicBlock) {
 	bb.rootInstr, bb.currentInstr = nil, nil
 	bb.preds = bb.preds[:0]
 	bb.success = bb.success[:0]
-	bb.invalid, bb.sealed = false, false
+	bb.invalid, bb.sealed, bb.stretchCheck = false, false, false
 	bb.singlePred = nil
 	bb.unknownValues = bb.unknownValues[:0]
 	bb.varDefsOff, bb.varDefsLen = 0, 0

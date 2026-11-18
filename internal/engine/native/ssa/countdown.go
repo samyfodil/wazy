@@ -65,6 +65,7 @@ func (b *builder) Countdown(header, preheader, slow BasicBlock, period uint64, y
 	}
 
 	b.currentBB = refill
+	refill.stretchCheck = true
 	params := h.params.View()
 	var args Values
 	for _, p := range params[:len(params)-1] {

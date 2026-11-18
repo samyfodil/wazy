@@ -161,6 +161,7 @@ func (b *builder) StripMine(header, preheader, body BasicBlock, lc LoopCounter, 
 
 	// more: the next limit, and the check the loop no longer makes per iteration.
 	b.currentBB = more
+	more.stretchCheck = true
 	n := t.n
 	if t.nIsConst {
 		n = b.iconst(typ, t.nConst)
