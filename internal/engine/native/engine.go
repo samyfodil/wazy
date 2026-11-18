@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -513,7 +515,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 			fidx := wasm.Index(i + importedFns)
 			fctx := functionContext(ctx, module, i, fidx)
 			needListener := len(listeners) > i && listeners[i] != nil
-			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener)
+			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets)
 			if err != nil {
 				failureOnce.Do(func() { failure = fmt.Errorf("compile function %d/%d: %v", i, len(module.CodeSection)-1, err) })
 				failed.Store(true)
@@ -749,6 +751,40 @@ func functionAlignmentMask() int {
 	return 15
 }
 
+// onePassEnabled turns on the one-pass compiler (see backend.OnePassMachine) for the functions it takes. A
+// spike for now: WAZY_ONEPASS=1.
+var onePassEnabled = os.Getenv("WAZY_ONEPASS") != ""
+
+// onePassVerbose has CompileModule report what the one-pass compiler took: WAZY_ONEPASS=v.
+var onePassVerbose = os.Getenv("WAZY_ONEPASS") == "v"
+
+// onePassTaken and onePassDeclined count the functions the one-pass compiler took and left, for
+// WAZY_ONEPASS=v to report.
+var onePassTaken, onePassDeclined atomic.Int64
+
+// OnePassStats returns how many functions the one-pass compiler took and left so far.
+func OnePassStats() (taken, declined int64) { return onePassTaken.Load(), onePassDeclined.Load() }
+
+// onePassDeclinedReason is why the one-pass compiler last left a function, where it says.
+var onePassDeclinedReason = func() string { return "" }
+
+// onePassLo and onePassHi limit the one-pass compiler to the local functions in [lo, hi), to bisect a
+// miscompile: WAZY_ONEPASS_RANGE=lo-hi.
+var onePassLo, onePassHi = func() (int, int) {
+	var lo, hi int
+	if _, err := fmt.Sscanf(os.Getenv("WAZY_ONEPASS_RANGE"), "%d-%d", &lo, &hi); err != nil {
+		return 0, math.MaxInt
+	}
+	return lo, hi
+}()
+
+func onePassRange(i wasm.Index) bool { return int(i) >= onePassLo && int(i) < onePassHi }
+
+// onePassCompiler is a backend.Compiler with a one-pass compiler.
+type onePassCompiler interface {
+	CompileOnePass(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) ([]byte, []backend.RelocationInfo, bool)
+}
+
 func (e *engine) compileLocalWasmFunction(
 	ctx context.Context,
 	module *wasm.Module,
@@ -757,7 +793,23 @@ func (e *engine) compileLocalWasmFunction(
 	ssaBuilder ssa.Builder,
 	be backend.Compiler,
 	needListener bool,
+	offsets *nativeapi.ModuleContextOffsetData,
 ) (body []byte, rels []backend.RelocationInfo, ehEntries []nativeapi.EhEntry, frameSize int64, err error) {
+	if onePassEnabled && !needListener && onePassRange(localFunctionIndex) {
+		if op, ok := be.(onePassCompiler); ok {
+			if _, rels, ok := op.CompileOnePass(ctx, module, localFunctionIndex, offsets); ok {
+				onePassTaken.Add(1)
+				if onePassVerbose {
+					fmt.Fprintf(os.Stderr, "onepass take %d %d\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body))
+				}
+				return be.TakeBuf(), rels, nil, be.FrameSize(), nil
+			}
+			onePassDeclined.Add(1)
+			if onePassVerbose {
+				fmt.Fprintf(os.Stderr, "onepass leave %d %d %s\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body), onePassDeclinedReason())
+			}
+		}
+	}
 	typIndex := module.FunctionSection[localFunctionIndex]
 	typ := &module.TypeSection[typIndex]
 	codeSeg := &module.CodeSection[localFunctionIndex]

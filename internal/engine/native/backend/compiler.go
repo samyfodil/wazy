@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/samyfodil/wazy/internal/wasm"
+
 	"github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/engine/native/ssa"
@@ -460,6 +462,26 @@ func (c *compiler) EmitByte(b byte) {
 }
 
 // Buf implements Compiler.Buf.
+// OnePassMachine is a Machine that can compile a local function straight from its wasm body, with no SSA
+// and no register allocation, or reports that it cannot.
+type OnePassMachine interface {
+	CompileOnePass(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) bool
+}
+
+// CompileOnePass compiles local function localIndex of m with the machine's one-pass compiler, and returns
+// its code and relocations, or false if the machine has none or it does not take the function.
+func (c *compiler) CompileOnePass(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) ([]byte, []RelocationInfo, bool) {
+	op, ok := c.mach.(OnePassMachine)
+	if !ok {
+		return nil, nil, false
+	}
+	c.Init()
+	if !op.CompileOnePass(ctx, m, localIndex, offsets) {
+		return nil, nil, false
+	}
+	return c.buf, c.relocations, true
+}
+
 func (c *compiler) TakeBuf() []byte {
 	n := len(c.buf)
 	if n > bodiesChunk/4 {

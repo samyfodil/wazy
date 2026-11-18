@@ -145,6 +145,9 @@ type (
 		ctxPinned bool
 
 		regAllocStarted bool
+
+		// onePass is CompileOnePass's state, kept to reuse its slices.
+		onePass onePass
 		// hasVecMaps is set once the function being compiled has a vecMap for expandVecMaps to expand.
 		hasVecMaps bool
 	}
