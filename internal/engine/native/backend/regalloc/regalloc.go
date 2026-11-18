@@ -26,26 +26,41 @@ func NewAllocator[I Instr, B Block[I], F Function[I, B]](allocatableRegs *Regist
 		blockStates:        nativeapi.NewIDedPool[blockState[I, B, F]](resetBlockState[I, B, F]),
 	}
 	a.state.vrStates = nativeapi.NewIDedPool[vrState[I, B, F]](resetVrState[I, B, F])
+	a.state.argRegs = allocatableRegs.CalleeSavedArgRegisters
 	a.state.reset()
-	for typ, regs := range allocatableRegs.AllocatableRegisters {
-		for _, r := range regs {
-			a.allocatableSet = a.allocatableSet.add(r)
-		}
-		leaf := make([]RealReg, 0, len(regs))
-		for _, r := range regs {
-			if !allocatableRegs.CalleeSavedRegisters.has(r) {
-				leaf = append(leaf, r)
-			}
-		}
-		for _, r := range regs {
-			if allocatableRegs.CalleeSavedRegisters.has(r) {
-				leaf = append(leaf, r)
-			}
-		}
-		a.leafRegs[typ] = leaf
-	}
-	a.allocatable = allocatableRegs.AllocatableRegisters
+	a.setAllocatable(0)
 	return a
+}
+
+// Reserve keeps the registers in rs out of the allocations that follow, on top of those RegisterInfo
+// leaves out, until it is called again: a backend can keep registers of its own in some functions only.
+func (a *Allocator[I, B, F]) Reserve(rs RegSet) {
+	if rs != a.reserved {
+		a.setAllocatable(rs)
+	}
+}
+
+func (a *Allocator[I, B, F]) setAllocatable(reserved RegSet) {
+	a.reserved, a.allocatableSet = reserved, 0
+	for typ, regs := range a.regInfo.AllocatableRegisters {
+		all, leaf := a.allRegs[typ][:0], a.leafRegs[typ][:0]
+		for _, r := range regs {
+			if !reserved.has(r) {
+				a.allocatableSet = a.allocatableSet.add(r)
+				all = append(all, r)
+				if !a.regInfo.CalleeSavedRegisters.has(r) {
+					leaf = append(leaf, r)
+				}
+			}
+		}
+		for _, r := range all {
+			if a.regInfo.CalleeSavedRegisters.has(r) {
+				leaf = append(leaf, r)
+			}
+		}
+		a.allRegs[typ], a.leafRegs[typ] = all, leaf
+	}
+	a.allocatable = a.allRegs
 }
 
 type (
@@ -55,8 +70,10 @@ type (
 		// The order matters: the first element is the most preferred one when allocating.
 		AllocatableRegisters [NumRegType][]RealReg
 		CalleeSavedRegisters RegSet
-		CallerSavedRegisters RegSet
-		RealRegToVReg        []VReg
+		// CalleeSavedArgRegisters are the callee-saved registers arguments are passed in.
+		CalleeSavedArgRegisters RegSet
+		CallerSavedRegisters    RegSet
+		RealRegToVReg           []VReg
 		// RealRegName returns the name of the given RealReg for debugging.
 		RealRegName func(r RealReg) string
 		RealRegType func(r RealReg) RegType
@@ -66,13 +83,15 @@ type (
 	Allocator[I Instr, B Block[I], F Function[I, B]] struct {
 		// regInfo is static per ABI/ISA, and is initialized by the machine during Machine.PrepareRegisterAllocator.
 		regInfo *RegisterInfo
-		// allocatableSet is a set of allocatable RealReg derived from regInfo. Static per ABI/ISA.
+		// allocatableSet is the set of RealReg allRegs holds.
 		allocatableSet RegSet
-		// allocatable is the order registers are taken in for the function being allocated: regInfo's, or,
+		// reserved is what Reserve keeps out of regInfo's allocatable registers.
+		reserved RegSet
+		// allocatable is the order registers are taken in for the function being allocated: allRegs, or,
 		// for one that makes no call, leafRegs, its callee-saved registers last, as it would save and
 		// restore them for nothing while a register no call is there to clobber is free.
 		allocatable              [NumRegType][]RealReg
-		leafRegs                 [NumRegType][]RealReg
+		allRegs, leafRegs        [NumRegType][]RealReg
 		allocatedCalleeSavedRegs []VReg
 		vs                       []VReg
 		ss                       []*vrState[I, B, F]
@@ -159,6 +178,16 @@ type (
 
 		// allocatedRegSet is a set of RealReg that are allocated during the allocation phase. This is reset per function.
 		allocatedRegSet RegSet
+		// savesAllCalleeSaved is set once a call a throw may resume at has made allocatedRegSet all of
+		// them. See releaseCalleeSavedRegs.
+		savesAllCalleeSaved bool
+		// writtenRegSet has the registers of RegisterInfo.CalleeSavedArgRegisters that hold anything but
+		// the argument they came in with, whose vreg argVRegs has: that one is the copy of the register
+		// the function starts with, and since a vreg's value never changes, the register keeps its own.
+		writtenRegSet RegSet
+		argVRegs      [64]VRegID
+		// argRegs is RegisterInfo.CalleeSavedArgRegisters.
+		argRegs RegSet
 	}
 
 	blockState[I Instr, B Block[I], F Function[I, B]] struct {
@@ -303,6 +332,11 @@ func (s *state[I, B, F]) reset() {
 	s.argRealRegs = s.argRealRegs[:0]
 	s.vrStates.Reset()
 	s.allocatedRegSet = RegSet(0)
+	s.savesAllCalleeSaved = false
+	s.writtenRegSet = 0
+	for r := range s.argVRegs {
+		s.argVRegs[r] = vRegIDInvalid
+	}
 	s.regsInUse.reset()
 	s.currentBlockID = -1
 }
@@ -364,6 +398,11 @@ func (s *state[I, B, F]) useRealReg(r RealReg, vr *vrState[I, B, F]) {
 	s.regsInUse.add(r, vr)
 	vr.r = r
 	s.allocatedRegSet = s.allocatedRegSet.add(r)
+	// A register's own state stands for what it holds where nothing allocated is in it: the argument it
+	// came in with, or what an instruction wrote to it, which allocBlock records as it sees the write.
+	if s.argRegs.has(r) && !vr.v.IsRealReg() && vr.v.ID() != s.argVRegs[r] {
+		s.writtenRegSet = s.writtenRegSet.add(r)
+	}
 }
 
 func (s *state[I, B, F]) releaseRealReg(r RealReg) {
@@ -537,12 +576,18 @@ func (a *Allocator[I, B, F]) DoAllocation(f F) {
 	a.determineCalleeSavedRealRegs(f)
 }
 
+// determineCalleeSavedRealRegs tells f the callee-saved registers its prologue saves: those it allocated,
+// but of RegisterInfo.CalleeSavedArgRegisters only those it writes (see writtenRegSet), since one that
+// only holds the argument it came in with keeps it for the caller. A function a throw may resume, whose
+// abandoned callees restore nothing, saves them all.
 func (a *Allocator[I, B, F]) determineCalleeSavedRealRegs(f F) {
 	a.allocatedCalleeSavedRegs = a.allocatedCalleeSavedRegs[:0]
-	a.state.allocatedRegSet.Range(func(allocatedRealReg RealReg) {
-		if a.regInfo.CalleeSavedRegisters.has(allocatedRealReg) {
-			a.allocatedCalleeSavedRegs = append(a.allocatedCalleeSavedRegs, a.regInfo.RealRegToVReg[allocatedRealReg])
-		}
+	saved := a.state.allocatedRegSet & a.regInfo.CalleeSavedRegisters
+	if !a.state.savesAllCalleeSaved {
+		saved &^= a.regInfo.CalleeSavedArgRegisters &^ a.state.writtenRegSet
+	}
+	saved.Range(func(r RealReg) {
+		a.allocatedCalleeSavedRegs = append(a.allocatedCalleeSavedRegs, a.regInfo.RealRegToVReg[r])
 	})
 	f.ClobberedRegisters(a.allocatedCalleeSavedRegs)
 }
@@ -628,6 +673,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 			n++
 			if instr.IsCopy() {
 				a.recordFeed(instr)
+				a.recordArgCopy(instr)
 			}
 
 			var use, def VReg
@@ -707,7 +753,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 		root := f.LoopNestingForestRoot(i)
 		a.loopTreeDFS(f, root)
 	}
-	a.allocatable = a.regInfo.AllocatableRegisters
+	a.allocatable = a.allRegs
 	if !calls {
 		a.allocatable = a.leafRegs
 	}
@@ -1095,6 +1141,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 					panic("BUG: multiple defs should be on real registers")
 				}
 				r := def.RealReg()
+				s.writtenRegSet = s.writtenRegSet.add(r)
 				if s.regsInUse.has(r) {
 					s.releaseRealReg(r)
 				}
@@ -1106,6 +1153,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			vState := s.getVRegState(def.ID())
 			if def.IsRealReg() {
 				r := def.RealReg()
+				s.writtenRegSet = s.writtenRegSet.add(r)
 				if a.allocatableSet.has(r) {
 					if s.regsInUse.has(r) {
 						s.releaseRealReg(r)
@@ -1275,6 +1323,7 @@ func (a *Allocator[I, B, F]) releaseCalleeSavedRegs(addrReg RealReg) {
 		s.releaseRealReg(allocated)
 	}
 	s.allocatedRegSet |= a.regInfo.CalleeSavedRegisters
+	s.savesAllCalleeSaved = true
 }
 
 func (a *Allocator[I, B, F]) fixMergeState(f F, blk B) {
@@ -1400,6 +1449,7 @@ func (a *Allocator[I, B, F]) reconcileEdge(f F,
 				pred.LastInstrForInsertion(),
 			)
 			s.allocatedRegSet = s.allocatedRegSet.add(freeReg.RealReg())
+			s.writtenRegSet = s.writtenRegSet.add(freeReg.RealReg())
 			s.releaseRealReg(r)
 			s.releaseRealReg(er)
 			s.useRealReg(r, desiredState)
@@ -1966,6 +2016,19 @@ func (a *Allocator[I, B, F]) depthOf(id int32) uint8 {
 		return a.loopDepth[id]
 	}
 	return 0
+}
+
+// recordArgCopy notes the vreg a copy of a register of RegisterInfo.CalleeSavedArgRegisters defines: the
+// argument it holds. See writtenRegSet.
+func (a *Allocator[I, B, F]) recordArgCopy(instr I) {
+	uses := instr.Uses(&a.vs)
+	if len(uses) != 1 || !a.state.argRegs.has(uses[0].RealReg()) {
+		return
+	}
+	r := uses[0].RealReg()
+	if defs := instr.Defs(&a.vs); len(defs) == 1 && !defs[0].IsRealReg() {
+		a.state.argVRegs[r] = defs[0].ID()
+	}
 }
 
 // recordFeed notes, for a copy, which value it copies into: a block parameter, or a temporary on the way

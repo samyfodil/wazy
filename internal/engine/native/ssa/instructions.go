@@ -52,6 +52,8 @@ type Instruction struct {
 	// inlinedCall marks a call made from a copy of a function's body lowered in place of a call to it.
 	// See MarkInlinedCall.
 	inlinedCall bool
+	// tailCallsOut marks a call that may return from another module's function. See MarkTailCallsOut.
+	tailCallsOut bool
 }
 
 // SourceOffset represents the offset of the source of an instruction.
@@ -128,6 +130,17 @@ func (i *Instruction) MarkInlinedCall() {
 // InlinedCall reports whether MarkInlinedCall was called on this call.
 func (i *Instruction) InlinedCall() bool {
 	return i.inlinedCall
+}
+
+// MarkTailCallsOut marks this direct call as one to a function that may return_call into another module
+// (wasm.Module.FunctionTailCallsOut), so the call can come back with that module's context.
+func (i *Instruction) MarkTailCallsOut() {
+	i.tailCallsOut = true
+}
+
+// TailCallsOut reports whether MarkTailCallsOut was called on this call.
+func (i *Instruction) TailCallsOut() bool {
+	return i.tailCallsOut
 }
 
 // resetInstruction resets this instruction to the initial state.

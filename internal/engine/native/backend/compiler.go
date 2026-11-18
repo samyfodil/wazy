@@ -240,15 +240,30 @@ func (c *compiler) assignVirtualRegisters() {
 		c.ssaValueToVRegs = append(c.ssaValueToVRegs, make([]regalloc.VReg, diff+1)...)
 	}
 
+	execCtx, moduleCtx := regalloc.VRegInvalid, regalloc.VRegInvalid
+	if sig := builder.Signature(); sig != nil && sig.WasmFunction && c.callsWasmFunction() {
+		execCtx, moduleCtx = c.mach.PinContext()
+	}
 	for blk := builder.BlockIteratorReversePostOrderBegin(); blk != nil; blk = builder.BlockIteratorReversePostOrderNext() {
 		// First we assign a virtual register to each parameter.
 		for i := 0; i < blk.Params(); i++ {
 			p := blk.Param(i)
 			pid := p.ID()
 			typ := p.Type()
-			vreg := c.AllocateVReg(typ)
+			var vreg regalloc.VReg
+			switch {
+			case blk.EntryBlock() && i == 0 && execCtx.Valid():
+				vreg = execCtx
+			case blk.EntryBlock() && i == 1 && moduleCtx.Valid():
+				vreg = moduleCtx
+			default:
+				vreg = c.AllocateVReg(typ)
+			}
 			c.ssaValueToVRegs[pid] = vreg
-			c.ssaTypeOfVRegID[vreg.ID()] = p.Type()
+			if int(vreg.ID()) >= len(c.ssaTypeOfVRegID) {
+				c.ssaTypeOfVRegID = append(c.ssaTypeOfVRegID, make([]ssa.Type, vreg.ID()+1)...)
+			}
+			c.ssaTypeOfVRegID[vreg.ID()] = typ
 		}
 
 		// Assigns each value to a virtual register produced by instructions.
@@ -278,6 +293,29 @@ func (c *compiler) assignVirtualRegisters() {
 		c.returnVRegs = append(c.returnVRegs, vReg)
 		c.ssaTypeOfVRegID[vReg.ID()] = typ
 	}
+}
+
+// callsWasmFunction reports whether the function being compiled calls a wasm function, so it passes the
+// context pointers on.
+func (c *compiler) callsWasmFunction() bool {
+	builder := c.ssaBuilder
+	for blk := builder.BlockIteratorReversePostOrderBegin(); blk != nil; blk = builder.BlockIteratorReversePostOrderNext() {
+		for cur := blk.Root(); cur != nil; cur = cur.Next() {
+			var sigID ssa.SignatureID
+			switch cur.Opcode() {
+			case ssa.OpcodeCall, ssa.OpcodeTailCallReturnCall:
+				_, sigID, _ = cur.CallData()
+			case ssa.OpcodeCallIndirect, ssa.OpcodeTailCallReturnCallIndirect:
+				_, sigID, _, _ = cur.CallIndirectData()
+			default:
+				continue
+			}
+			if builder.ResolveSignature(sigID).WasmFunction {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // AllocateVReg implements Compiler.AllocateVReg.

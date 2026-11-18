@@ -519,8 +519,9 @@ func (c *Compiler) declareSignatures(listenerOn bool) {
 func SignatureForWasmFunctionType(typ *wasm.FunctionType) ssa.Signature {
 	sig := ssa.Signature{
 		// +2 to pass moduleContextPtr and executionContextPtr. See the inline comment LowerToSSA.
-		Params:  make([]ssa.Type, len(typ.Params)+2),
-		Results: make([]ssa.Type, len(typ.Results)),
+		Params:       make([]ssa.Type, len(typ.Params)+2),
+		Results:      make([]ssa.Type, len(typ.Results)),
+		WasmFunction: true,
 	}
 	sig.Params[0] = executionContextPtrTyp
 	sig.Params[1] = moduleContextPtrTyp

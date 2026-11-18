@@ -87,6 +87,8 @@ type (
 		// backend.Machine.EhCtxSlotOffsets. P3.0 groundwork; nothing reads
 		// the slots yet.
 		hasEHContext bool
+		// ctxPinned is set by PinContext: see execCtxArgVReg.
+		ctxPinned bool
 		// yields are the yields lowered so far: see reloadYieldContexts.
 		yields        []*instruction
 		currentABI    *backend.FunctionABI
@@ -262,6 +264,7 @@ func (m *machine) Reset() {
 
 	m.stackBoundsCheckDisabled = false
 	m.hasEHContext = false
+	m.ctxPinned = false
 	m.yields = m.yields[:0]
 	m.regAlloc.Reset()
 	m.labelPositionPool.Reset()
@@ -386,9 +389,24 @@ func (m *machine) EhCtxSlotOffsets() (execCtxOffset, moduleCtxOffset int64) {
 // (execCtx only -- reloaded there instead of being re-saved at every trap
 // site; see lowerExitIfTrueWithCodeShared / emitTrapIslands). Trap islands are
 // created during lowering, so len(trapIslands) is final by RegAlloc time. Yields
-// use it where it is there: see reloadYieldContexts.
+// use it where it is there: see reloadYieldContexts. A function that pins the
+// execution context needs neither.
 func (m *machine) needsCtxSlot() bool {
-	return m.hasEHContext || len(m.trapIslands) > 0
+	return m.hasEHContext || len(m.trapIslands) > 0 && !m.ctxPinned
+}
+
+// execCtxKept reports whether execCtxArgVReg holds the execution context throughout the function, which
+// is known once registers are allocated: it does if the function pins it, or never writes it.
+func (m *machine) execCtxKept() bool {
+	if m.ctxPinned {
+		return true
+	}
+	for _, r := range m.clobberedRegs {
+		if r == execCtxArgVReg {
+			return false
+		}
+	}
+	return true
 }
 
 // RegAlloc implements backend.Machine.
@@ -399,9 +417,16 @@ func (m *machine) RegAlloc() {
 	// many spill slots this function ends up needing.
 	if m.needsCtxSlot() {
 		m.spillSlotSize = ehCtxReservedSlotSize
-		m.reloadYieldContexts()
+		if !m.ctxPinned {
+			m.reloadYieldContexts()
+		}
 	}
 	m.regAllocStarted = true
+	if m.ctxPinned {
+		m.regAlloc.Reserve(ctxRegs)
+	} else {
+		m.regAlloc.Reserve(0)
+	}
 	m.regAlloc.DoAllocation(&m.regAllocFn)
 	// Now that we know the final spill slot size, we must align spillSlotSize to 16 bytes.
 	m.spillSlotSize = (m.spillSlotSize + 15) &^ 15
@@ -2341,7 +2366,7 @@ func (m *machine) reloadYieldContexts() {
 
 func (m *machine) lowerCall(si *ssa.Instruction) {
 	isDirectCall := si.Opcode() == ssa.OpcodeCall
-	indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize := m.prepareCall(si, isDirectCall)
+	indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize, saved := m.prepareCall(si, isDirectCall)
 
 	if isMemmove {
 		// Go's memmove *might* use all xmm0-xmm15, so we need to release them.
@@ -2377,8 +2402,7 @@ func (m *machine) lowerCall(si *ssa.Instruction) {
 		call.b1 = si.InlinedCall()
 		m.insert(call)
 	} else {
-		ptrOp := m.getOperand_Mem_Reg(m.c.ValueDefinition(indirectCalleePtr))
-		callInd := m.allocateInstr().asCallIndirect(ptrOp, calleeABI)
+		callInd := m.allocateInstr().asCallIndirect(m.calleePtrOperand(indirectCalleePtr, saved), calleeABI)
 		callInd.mayThrow = si.MayThrow()
 		m.insert(callInd)
 	}
@@ -2390,10 +2414,16 @@ func (m *machine) lowerCall(si *ssa.Instruction) {
 		m.insert(m.allocateInstr().asNopUseReg(regInfo.RealRegToVReg[rdx]))
 	}
 
+	m.restoreCtx(saved)
 	m.insertReturns(si, calleeABI, stackSlotSize)
 }
 
-func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value, ssa.FuncRef, bool, *backend.FunctionABI, int64) {
+// prepareCall moves the arguments of the call si where its callee takes them. For a wasm function, that
+// is the module context too, when the callee's is not this function's own: then, and whenever the call
+// may come back with another module's, it saves this function's own into a vreg, which restoreCtx puts
+// back after the call. A call a throw may resume at comes back with the thrower's registers, which may
+// not even hold the execution context, so it saves that too.
+func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value, ssa.FuncRef, bool, *backend.FunctionABI, int64, savedCtx) {
 	var indirectCalleePtr ssa.Value
 	var directCallee ssa.FuncRef
 	var sigID ssa.SignatureID
@@ -2404,7 +2434,8 @@ func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value
 	} else {
 		indirectCalleePtr, sigID, args, isMemmove = si.CallIndirectData()
 	}
-	calleeABI := m.c.GetFunctionABI(m.c.SSABuilder().ResolveSignature(sigID))
+	sig := m.c.SSABuilder().ResolveSignature(sigID)
+	calleeABI := m.c.GetFunctionABI(sig)
 
 	stackSlotSize := int64(calleeABI.AlignedArgResultStackSlotSize())
 	if m.maxRequiredStackSizeForCalls < stackSlotSize+16 {
@@ -2414,12 +2445,59 @@ func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value
 	// Note: See machine.SetupPrologue for the stack layout.
 	// The stack pointer decrease/increase will be inserted later in the compilation.
 
-	for i, arg := range args {
+	first := 0
+	saved := savedCtx{execCtx: regalloc.VRegInvalid, moduleCtx: regalloc.VRegInvalid}
+	if sig.WasmFunction {
+		first = 2
+		moduleCtx := m.c.VRegOf(args[1])
+		// A proper tail call, all of whose arguments are in registers, does not come back.
+		properTailCall := stackSlotSize == 0 && (si.Opcode() == ssa.OpcodeTailCallReturnCall || si.Opcode() == ssa.OpcodeTailCallReturnCallIndirect)
+		if !properTailCall && (moduleCtx != moduleCtxArgVReg || si.TailCallsOut() || si.MayThrow()) {
+			saved.moduleCtx = m.c.AllocateVReg(ssa.TypeI64)
+			m.InsertMove(saved.moduleCtx, moduleCtxArgVReg, ssa.TypeI64)
+		}
+		if si.MayThrow() {
+			saved.execCtx = m.c.AllocateVReg(ssa.TypeI64)
+			m.InsertMove(saved.execCtx, execCtxArgVReg, ssa.TypeI64)
+		}
+		if moduleCtx != moduleCtxArgVReg {
+			m.InsertMove(moduleCtxArgVReg, moduleCtx, ssa.TypeI64)
+			saved.moduleCtxSet = true
+		}
+	}
+	for i := first; i < len(args); i++ {
+		arg := args[i]
 		reg := m.c.VRegOf(arg)
 		def := m.c.ValueDefinition(arg)
 		m.callerGenVRegToFunctionArg(calleeABI, i, reg, def, stackSlotSize)
 	}
-	return indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize
+	return indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize, saved
+}
+
+// savedCtx holds what prepareCall saved of the context registers, or invalid vregs, and whether it set
+// moduleCtxArgVReg to the callee's.
+type savedCtx struct {
+	execCtx, moduleCtx regalloc.VReg
+	moduleCtxSet       bool
+}
+
+// calleePtrOperand is the operand an indirect call takes its callee from: the load of it, where that is
+// not off a module context prepareCall has replaced with the callee's.
+func (m *machine) calleePtrOperand(ptr ssa.Value, saved savedCtx) operand {
+	if saved.moduleCtxSet {
+		return m.getOperand_Reg(m.c.ValueDefinition(ptr))
+	}
+	return m.getOperand_Mem_Reg(m.c.ValueDefinition(ptr))
+}
+
+// restoreCtx puts back the context registers prepareCall saved.
+func (m *machine) restoreCtx(saved savedCtx) {
+	if saved.execCtx.Valid() {
+		m.InsertMove(execCtxArgVReg, saved.execCtx, ssa.TypeI64)
+	}
+	if saved.moduleCtx.Valid() {
+		m.InsertMove(moduleCtxArgVReg, saved.moduleCtx, ssa.TypeI64)
+	}
 }
 
 func (m *machine) insertReturns(si *ssa.Instruction, calleeABI *backend.FunctionABI, stackSlotSize int64) {
@@ -2438,7 +2516,7 @@ func (m *machine) insertReturns(si *ssa.Instruction, calleeABI *backend.Function
 
 func (m *machine) lowerTailCall(si *ssa.Instruction) {
 	isDirectCall := si.Opcode() == ssa.OpcodeTailCallReturnCall
-	indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize := m.prepareCall(si, isDirectCall)
+	indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize, saved := m.prepareCall(si, isDirectCall)
 	if isMemmove {
 		panic("memmove not supported in tail calls")
 	}
@@ -2464,11 +2542,13 @@ func (m *machine) lowerTailCall(si *ssa.Instruction) {
 		call := m.allocateInstr().asCall(directCallee, calleeABI)
 		m.insert(call)
 	case !isDirectCall && !isAllRegs:
-		ptrOp := m.getOperand_Mem_Reg(m.c.ValueDefinition(indirectCalleePtr))
-		callInd := m.allocateInstr().asCallIndirect(ptrOp, calleeABI)
+		callInd := m.allocateInstr().asCallIndirect(m.calleePtrOperand(indirectCalleePtr, saved), calleeABI)
 		m.insert(callInd)
 	}
 
+	// A proper tail call leaves the callee's module context to this function's caller, which
+	// FunctionTailCallsOut has it restore.
+	m.restoreCtx(saved)
 	// If this is a proper tail call, returns will be cleared in the postRegAlloc phase.
 	m.insertReturns(si, calleeABI, stackSlotSize)
 }
@@ -2859,6 +2939,9 @@ func (m *machine) copyTo(src regalloc.VReg, dst regalloc.VReg) {
 }
 
 func (m *machine) copyToTmp(v regalloc.VReg) regalloc.VReg {
+	if v == execCtxArgVReg {
+		return v // Reserved, so never reloaded.
+	}
 	typ := m.c.TypeOf(v)
 	tmp := m.c.AllocateVReg(typ)
 	m.copyTo(v, tmp)

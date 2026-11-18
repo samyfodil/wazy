@@ -51,6 +51,10 @@ func (m mockMachine) RegAlloc() { panic("implement me") }
 
 func (m mockMachine) LowerParams(params []ssa.Value) { panic("implement me") }
 
+func (m mockMachine) PinContext() (regalloc.VReg, regalloc.VReg) {
+	return regalloc.VRegInvalid, regalloc.VRegInvalid
+}
+
 func (m mockMachine) LowerReturns(returns []ssa.Value) { panic("implement me") }
 
 func (m mockMachine) CompileEntryPreamble(signature *ssa.Signature) []byte {

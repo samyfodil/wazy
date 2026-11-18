@@ -107,8 +107,8 @@ func TestMachine_setupPrologue_ehContext(t *testing.T) {
 	pushq %rbp
 	movq %rsp, %rbp
 	sub $16, %rsp
-	mov.q %rax, (%rsp)
-	mov.q %rbx, 8(%rsp)
+	mov.q %r15, (%rsp)
+	mov.q %r14, 8(%rsp)
 	ud2
 `, m.Format())
 }

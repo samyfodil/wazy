@@ -36,6 +36,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 			},
 			needModuleContextPtr: true,
 			exp: `
+	movq %r15, %rax
 	pushq %rbp
 	movq %rsp, %rbp
 	mov.q %rdx, 96(%rax)
@@ -51,7 +52,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 	movdqu %xmm13, 256(%rax)
 	movdqu %xmm14, 272(%rax)
 	movdqu %xmm15, 288(%rax)
-	mov.q %rbx, 608(%rax)
+	mov.q %r14, 608(%rax)
 	sub $32, %rsp
 	movsd %xmm0, (%rsp)
 	pushq $32
@@ -95,6 +96,7 @@ L1:
 			},
 			needModuleContextPtr: true,
 			exp: `
+	movq %r15, %rax
 	pushq %rbp
 	movq %rsp, %rbp
 	mov.q %rdx, 96(%rax)
@@ -110,7 +112,7 @@ L1:
 	movdqu %xmm13, 256(%rax)
 	movdqu %xmm14, 272(%rax)
 	movdqu %xmm15, 288(%rax)
-	mov.q %rbx, 608(%rax)
+	mov.q %r14, 608(%rax)
 	sub $32, %rsp
 	movsd %xmm0, (%rsp)
 	movsd %xmm1, 8(%rsp)
@@ -217,6 +219,7 @@ L1:
 				},
 			},
 			exp: `
+	movq %r15, %rax
 	pushq %rbp
 	movq %rsp, %rbp
 	mov.q %rdx, 96(%rax)
@@ -232,7 +235,7 @@ L1:
 	movdqu %xmm13, 256(%rax)
 	movdqu %xmm14, 272(%rax)
 	movdqu %xmm15, 288(%rax)
-	mov.q %rbx, 608(%rax)
+	mov.q %r14, 608(%rax)
 	sub $240, %rsp
 	movsd %xmm0, (%rsp)
 	movsd %xmm1, 8(%rsp)
@@ -431,6 +434,7 @@ func TestMachine_insertStackBoundsCheck(t *testing.T) {
 	for _, tc := range []struct {
 		exp               string
 		requiredStackSize int64
+		execCtx           regalloc.VReg
 	}{
 		{
 			requiredStackSize: 0x1000,
@@ -465,13 +469,34 @@ L1:
 L2:
 `,
 		},
+		{
+			// A wasm function's prologue, with the execution context in the register it is passed in.
+			requiredStackSize: 0x10,
+			execCtx:           execCtxArgVReg,
+			exp: `
+	cmpq 40(%r15), %rsp
+	jnbe L1
+	pushq %r14
+	movabsq $16, %r14
+	mov.q %r14, 64(%r15)
+	popq %r14
+	movq %r15, %rax
+	callq *80(%rax)
+	jmp L2
+L1:
+L2:
+`,
+		},
 	} {
 		tc := tc
+		if tc.execCtx == 0 {
+			tc.execCtx = raxVReg
+		}
 		t.Run(tc.exp, func(t *testing.T) {
 			_, _, m := newSetupWithMockContext()
 			m.nextLabel = 1
 			m.rootInstr = m.allocateNop()
-			m.insertStackBoundsCheck(tc.requiredStackSize, m.rootInstr)
+			m.insertStackBoundsCheck(tc.requiredStackSize, tc.execCtx, m.rootInstr)
 			err := m.Encode(context.Background())
 			require.NoError(t, err)
 			require.Equal(t, tc.exp, m.Format())

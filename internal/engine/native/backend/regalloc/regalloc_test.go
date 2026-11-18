@@ -545,3 +545,22 @@ func TestAllocator_preloadLoopLiveIns_frees(t *testing.T) {
 		require.Equal(t, RealReg(1), unused.r)
 	})
 }
+
+func TestAllocator_Reserve(t *testing.T) {
+	a := _newAllocator(&RegisterInfo{
+		AllocatableRegisters: [NumRegType][]RealReg{RegTypeInt: {1, 2, 3, 4, 5}},
+		CalleeSavedRegisters: NewRegSet(2, 4),
+	})
+	require.Equal(t, []RealReg{1, 2, 3, 4, 5}, a.allRegs[RegTypeInt])
+	require.Equal(t, []RealReg{1, 3, 5, 2, 4}, a.leafRegs[RegTypeInt])
+
+	a.Reserve(NewRegSet(2, 5))
+	require.Equal(t, []RealReg{1, 3, 4}, a.allRegs[RegTypeInt])
+	require.Equal(t, []RealReg{1, 3, 4}, a.leafRegs[RegTypeInt])
+	require.Equal(t, NewRegSet(1, 3, 4), a.allocatableSet)
+
+	a.Reserve(0)
+	require.Equal(t, []RealReg{1, 2, 3, 4, 5}, a.allRegs[RegTypeInt])
+	require.Equal(t, []RealReg{1, 3, 5, 2, 4}, a.leafRegs[RegTypeInt])
+	require.Equal(t, NewRegSet(1, 2, 3, 4, 5), a.allocatableSet)
+}

@@ -272,7 +272,7 @@ L1 (SSA Block: blk1):
 			name: "block_br_if", m: testcases.BlockBrIf.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
+	mov x128?, x22
 	mov x131?, xzr
 	cbnz w131?, L1
 L2 (SSA Block: blk2):
@@ -294,12 +294,12 @@ L0 (SSA Block: blk0):
 	cbnz w8, #0x34 (L1)
 L2 (SSA Block: blk2):
 	movz x8, #0x3, lsl 0
-	str w8, [x0]
+	str w8, [x22]
 	mov x8, sp
-	str x8, [x0, #0x38]
+	str x8, [x22, #0x38]
 	adr x8, #0x0
-	str x8, [x0, #0x30]
-	exit_sequence x0
+	str x8, [x22, #0x30]
+	exit_sequence x22
 L1 (SSA Block: blk1):
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
@@ -332,7 +332,7 @@ L5 (SSA Block: blk5):
 	ldr x30, [sp], #0x10
 	ret
 L3 (SSA Block: blk3):
-	yield x0
+	yield x22
 	b #-0x40 (L1)
 L8:
 	ldr x27, [x21]
@@ -343,15 +343,15 @@ L8:
 L0 (SSA Block: blk0):
 	pushq %rbp
 	movq %rsp, %rbp
-	xor %rcx, %rcx
+	xor %rax, %rax
 L1 (SSA Block: blk1):
-	testl $4095, %ecx
+	testl $4095, %eax
 	jz L8
 L9:
 L4 (SSA Block: blk4):
-	lea 1(%rcx), %ecx
-	movl $1, %ebx
-	testl %ebx, %ebx
+	lea 1(%rax), %eax
+	movl $1, %ecx
+	testl %ecx, %ecx
 	jnz L1
 	movq %rbp, %rsp
 	popq %rbp
@@ -363,7 +363,7 @@ L5 (SSA Block: blk5):
 	popq %rbp
 	ret
 L3 (SSA Block: blk3):
-	yield *88(%rax)
+	yield *88(%r15)
 	jmp L1
 L8:
 	testb $0x80, 7(%r13)
@@ -397,7 +397,7 @@ L5 (SSA Block: blk5):
 	ldr x30, [sp], #0x10
 	ret
 L6 (SSA Block: blk6):
-	yield x0
+	yield x22
 	load_const_block_arg x8, 0x0
 	mov x8, xzr
 	b #-0x3c (L1)
@@ -425,7 +425,7 @@ L5 (SSA Block: blk5):
 	popq %rbp
 	ret
 L6 (SSA Block: blk6):
-	yield *88(%rax)
+	yield *88(%r15)
 	xor %rax, %rax
 	jmp L1
 `,
@@ -452,10 +452,10 @@ L1 (SSA Block: blk1):
 	ldr x30, [sp], #0x10
 	ret
 L4 (SSA Block: blk4):
-	yield x0
+	yield x22
 	b #-0x2c (L2)
 L7 (SSA Block: blk7):
-	yield x0
+	yield x22
 	b #-0x40 (L2)
 L10:
 	ldr x27, [x21]
@@ -485,10 +485,10 @@ L1 (SSA Block: blk1):
 	popq %rbp
 	ret
 L4 (SSA Block: blk4):
-	yield *88(%rax)
+	yield *88(%r15)
 	jmp L2
 L7 (SSA Block: blk7):
-	yield *88(%rax)
+	yield *88(%r15)
 	jmp L2
 L10:
 	testb $0x80, 7(%r13)
@@ -502,7 +502,7 @@ L10:
 			name: "loop_br", m: testcases.LoopBr.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
+	mov x128?, x22
 L1 (SSA Block: blk1):
 	ldr x131?, [x21]
 	tbnz x131?, #63, L3
@@ -523,7 +523,7 @@ L1 (SSA Block: blk1):
 L5 (SSA Block: blk5):
 L4 (SSA Block: blk4):
 L3 (SSA Block: blk3):
-	yield x0
+	yield x22
 	b #-0x18 (L1)
 `,
 		},
@@ -531,7 +531,7 @@ L3 (SSA Block: blk3):
 			name: "loop_with_param_results", m: testcases.LoopBrWithParamResults.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
+	mov x128?, x22
 	mov x130?, x2
 L1 (SSA Block: blk1):
 	ldr x134?, [x21]
@@ -553,29 +553,29 @@ L3 (SSA Block: blk3):
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	str xzr, [sp, #-0x10]!
+	mov x0, x2
 L1 (SSA Block: blk1):
 	ldr x8, [x21]
-	tbnz x8, #63, #0x1c (L3)
+	tbnz x8, #63, #0x18 (L3)
 L6 (SSA Block: blk6):
 L4 (SSA Block: blk4):
 	orr w8, wzr, #0x1
 	cbnz w8, #-0xc (L1)
 L7 (SSA Block: blk7):
 L5 (SSA Block: blk5):
-	mov x0, x2
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	ret
 L3 (SSA Block: blk3):
-	yield x0
-	b #-0x28 (L4)
+	yield x22
+	b #-0x24 (L4)
 `,
 		},
 		{
 			name: "loop_br_if", m: testcases.LoopBrIf.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
+	mov x128?, x22
 L1 (SSA Block: blk1):
 	ldr x132?, [x21]
 	tbnz x132?, #63, L3
@@ -608,7 +608,7 @@ L5 (SSA Block: blk5):
 	ldr x30, [sp], #0x10
 	ret
 L3 (SSA Block: blk3):
-	yield x0
+	yield x22
 	b #-0x24 (L4)
 `,
 		},
@@ -779,7 +779,7 @@ L4 (SSA Block: blk4):
 			name: "reference_value_from_unsealed_block2", m: testcases.ReferenceValueFromUnsealedBlock2.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
+	mov x128?, x22
 	mov x130?, x2
 L1 (SSA Block: blk1):
 	ldr x133?, [x21]
@@ -814,7 +814,7 @@ L6 (SSA Block: blk6):
 	ldr x30, [sp], #0x10
 	ret
 L3 (SSA Block: blk3):
-	yield x0
+	yield x22
 	b #-0x24 (L4)
 `,
 		},
@@ -823,7 +823,7 @@ L3 (SSA Block: blk3):
 			// TODO: we should be able to invert cbnz in so that L2 can end with fallthrough. investigate builder.LayoutBlocks function.
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
+	mov x128?, x22
 	mov x130?, x2
 	mov x131?, x130?
 L1 (SSA Block: blk1):
@@ -861,7 +861,7 @@ L6 (SSA Block: blk6):
 	orr w2, wzr, #0x1
 	b #-0x1c (L1)
 L3 (SSA Block: blk3):
-	yield x0
+	yield x22
 	b #-0x28 (L4)
 `,
 		},
@@ -869,44 +869,32 @@ L3 (SSA Block: blk3):
 			name: "call", m: testcases.Call.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
-	mov x129?, x1
-	mov x0, x128?
-	mov x1, x129?
 	bl f1
-	mov x130?, x0
-	mov x0, x128?
-	mov x1, x129?
-	mov x2, x130?
-	movz w131?, #0x5, lsl 0
-	mov x3, x131?
+	mov x128?, x0
+	mov x2, x128?
+	movz w129?, #0x5, lsl 0
+	mov x3, x129?
 	bl f2
-	mov x132?, x0
-	mov x0, x128?
-	mov x1, x129?
-	mov x2, x132?
+	mov x130?, x0
+	mov x2, x130?
 	bl f3
-	mov x133?, x0
-	mov x134?, x1
-	mov x1, x134?
-	mov x0, x133?
+	mov x131?, x0
+	mov x132?, x1
+	mov x1, x132?
+	mov x0, x131?
 	ret
 `,
 			afterFinalizeARM64: `
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
-	orr x27, xzr, #0x10
-	str x27, [sp, #-0x20]!
-	stp x0, x1, [sp, #0x10]
+	str xzr, [sp, #-0x10]!
 	bl f1
 	mov x2, x0
-	ldp x0, x1, [sp, #0x10]
 	movz w3, #0x5, lsl 0
 	bl f2
 	mov x2, x0
-	ldp x0, x1, [sp, #0x10]
 	bl f3
-	add sp, sp, #0x20
+	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	ret
 `,
@@ -915,54 +903,50 @@ L0 (SSA Block: blk0):
 			name: "call_many_params", m: testcases.CallManyParams.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
-	mov x129?, x1
-	mov x130?, x2
-	mov x131?, x3
-	mov v132?.8b, v0.8b
-	mov v133?.8b, v1.8b
-	mov x0, x128?
-	mov x1, x129?
-	mov x2, x130?
-	mov x3, x131?
-	mov v0.8b, v132?.8b
-	mov v1.8b, v133?.8b
-	mov x4, x130?
-	mov x5, x131?
-	mov v2.8b, v132?.8b
-	mov v3.8b, v133?.8b
-	mov x6, x130?
-	mov x7, x131?
-	mov v4.8b, v132?.8b
-	mov v5.8b, v133?.8b
-	str w130?, [sp, #-0xd0]
-	str x131?, [sp, #-0xc8]
-	mov v6.8b, v132?.8b
-	mov v7.8b, v133?.8b
-	str w130?, [sp, #-0xc0]
-	str x131?, [sp, #-0xb8]
-	str s132?, [sp, #-0xb0]
-	str d133?, [sp, #-0xa8]
-	str w130?, [sp, #-0xa0]
-	str x131?, [sp, #-0x98]
-	str s132?, [sp, #-0x90]
-	str d133?, [sp, #-0x88]
-	str w130?, [sp, #-0x80]
-	str x131?, [sp, #-0x78]
-	str s132?, [sp, #-0x70]
-	str d133?, [sp, #-0x68]
-	str w130?, [sp, #-0x60]
-	str x131?, [sp, #-0x58]
-	str s132?, [sp, #-0x50]
-	str d133?, [sp, #-0x48]
-	str w130?, [sp, #-0x40]
-	str x131?, [sp, #-0x38]
-	str s132?, [sp, #-0x30]
-	str d133?, [sp, #-0x28]
-	str w130?, [sp, #-0x20]
-	str x131?, [sp, #-0x18]
-	str s132?, [sp, #-0x10]
-	str d133?, [sp, #-0x8]
+	mov x128?, x2
+	mov x129?, x3
+	mov v130?.8b, v0.8b
+	mov v131?.8b, v1.8b
+	mov x2, x128?
+	mov x3, x129?
+	mov v0.8b, v130?.8b
+	mov v1.8b, v131?.8b
+	mov x4, x128?
+	mov x5, x129?
+	mov v2.8b, v130?.8b
+	mov v3.8b, v131?.8b
+	mov x6, x128?
+	mov x7, x129?
+	mov v4.8b, v130?.8b
+	mov v5.8b, v131?.8b
+	str w128?, [sp, #-0xd0]
+	str x129?, [sp, #-0xc8]
+	mov v6.8b, v130?.8b
+	mov v7.8b, v131?.8b
+	str w128?, [sp, #-0xc0]
+	str x129?, [sp, #-0xb8]
+	str s130?, [sp, #-0xb0]
+	str d131?, [sp, #-0xa8]
+	str w128?, [sp, #-0xa0]
+	str x129?, [sp, #-0x98]
+	str s130?, [sp, #-0x90]
+	str d131?, [sp, #-0x88]
+	str w128?, [sp, #-0x80]
+	str x129?, [sp, #-0x78]
+	str s130?, [sp, #-0x70]
+	str d131?, [sp, #-0x68]
+	str w128?, [sp, #-0x60]
+	str x129?, [sp, #-0x58]
+	str s130?, [sp, #-0x50]
+	str d131?, [sp, #-0x48]
+	str w128?, [sp, #-0x40]
+	str x129?, [sp, #-0x38]
+	str s130?, [sp, #-0x30]
+	str d131?, [sp, #-0x28]
+	str w128?, [sp, #-0x20]
+	str x129?, [sp, #-0x18]
+	str s130?, [sp, #-0x10]
+	str d131?, [sp, #-0x8]
 	bl f1
 	ret
 `,
@@ -1025,99 +1009,95 @@ L0 (SSA Block: blk0):
 			name: "call_many_returns", m: testcases.CallManyReturns.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
-	mov x129?, x1
-	mov x130?, x2
-	mov x131?, x3
-	mov v132?.8b, v0.8b
-	mov v133?.8b, v1.8b
-	mov x0, x128?
-	mov x1, x129?
-	mov x2, x130?
-	mov x3, x131?
-	mov v0.8b, v132?.8b
-	mov v1.8b, v133?.8b
+	mov x128?, x2
+	mov x129?, x3
+	mov v130?.8b, v0.8b
+	mov v131?.8b, v1.8b
+	mov x2, x128?
+	mov x3, x129?
+	mov v0.8b, v130?.8b
+	mov v1.8b, v131?.8b
 	bl f1
-	mov x134?, x0
-	mov x135?, x1
-	mov v136?.8b, v0.8b
-	mov v137?.8b, v1.8b
-	mov x138?, x2
-	mov x139?, x3
-	mov v140?.8b, v2.8b
-	mov v141?.8b, v3.8b
-	mov x142?, x4
-	mov x143?, x5
-	mov v144?.8b, v4.8b
-	mov v145?.8b, v5.8b
-	mov x146?, x6
-	mov x147?, x7
-	mov v148?.8b, v6.8b
-	mov v149?.8b, v7.8b
-	ldr w150?, [sp, #-0xc0]
-	ldr x151?, [sp, #-0xb8]
-	ldr s152?, [sp, #-0xb0]
-	ldr d153?, [sp, #-0xa8]
-	ldr w154?, [sp, #-0xa0]
-	ldr x155?, [sp, #-0x98]
-	ldr s156?, [sp, #-0x90]
-	ldr d157?, [sp, #-0x88]
-	ldr w158?, [sp, #-0x80]
-	ldr x159?, [sp, #-0x78]
-	ldr s160?, [sp, #-0x70]
-	ldr d161?, [sp, #-0x68]
-	ldr w162?, [sp, #-0x60]
-	ldr x163?, [sp, #-0x58]
-	ldr s164?, [sp, #-0x50]
-	ldr d165?, [sp, #-0x48]
-	ldr w166?, [sp, #-0x40]
-	ldr x167?, [sp, #-0x38]
-	ldr s168?, [sp, #-0x30]
-	ldr d169?, [sp, #-0x28]
-	ldr w170?, [sp, #-0x20]
-	ldr x171?, [sp, #-0x18]
-	ldr s172?, [sp, #-0x10]
-	ldr d173?, [sp, #-0x8]
-	str d173?, [#ret_space, #0xb8]
-	str s172?, [#ret_space, #0xb0]
-	str x171?, [#ret_space, #0xa8]
-	str w170?, [#ret_space, #0xa0]
-	str d169?, [#ret_space, #0x98]
-	str s168?, [#ret_space, #0x90]
-	str x167?, [#ret_space, #0x88]
-	str w166?, [#ret_space, #0x80]
-	str d165?, [#ret_space, #0x78]
-	str s164?, [#ret_space, #0x70]
-	str x163?, [#ret_space, #0x68]
-	str w162?, [#ret_space, #0x60]
-	str d161?, [#ret_space, #0x58]
-	str s160?, [#ret_space, #0x50]
-	str x159?, [#ret_space, #0x48]
-	str w158?, [#ret_space, #0x40]
-	str d157?, [#ret_space, #0x38]
-	str s156?, [#ret_space, #0x30]
-	str x155?, [#ret_space, #0x28]
-	str w154?, [#ret_space, #0x20]
-	str d153?, [#ret_space, #0x18]
-	str s152?, [#ret_space, #0x10]
-	str x151?, [#ret_space, #0x8]
-	str w150?, [#ret_space, #0x0]
-	mov v7.8b, v149?.8b
-	mov v6.8b, v148?.8b
-	mov x7, x147?
-	mov x6, x146?
-	mov v5.8b, v145?.8b
-	mov v4.8b, v144?.8b
-	mov x5, x143?
-	mov x4, x142?
-	mov v3.8b, v141?.8b
-	mov v2.8b, v140?.8b
-	mov x3, x139?
-	mov x2, x138?
-	mov v1.8b, v137?.8b
-	mov v0.8b, v136?.8b
-	mov x1, x135?
-	mov x0, x134?
+	mov x132?, x0
+	mov x133?, x1
+	mov v134?.8b, v0.8b
+	mov v135?.8b, v1.8b
+	mov x136?, x2
+	mov x137?, x3
+	mov v138?.8b, v2.8b
+	mov v139?.8b, v3.8b
+	mov x140?, x4
+	mov x141?, x5
+	mov v142?.8b, v4.8b
+	mov v143?.8b, v5.8b
+	mov x144?, x6
+	mov x145?, x7
+	mov v146?.8b, v6.8b
+	mov v147?.8b, v7.8b
+	ldr w148?, [sp, #-0xc0]
+	ldr x149?, [sp, #-0xb8]
+	ldr s150?, [sp, #-0xb0]
+	ldr d151?, [sp, #-0xa8]
+	ldr w152?, [sp, #-0xa0]
+	ldr x153?, [sp, #-0x98]
+	ldr s154?, [sp, #-0x90]
+	ldr d155?, [sp, #-0x88]
+	ldr w156?, [sp, #-0x80]
+	ldr x157?, [sp, #-0x78]
+	ldr s158?, [sp, #-0x70]
+	ldr d159?, [sp, #-0x68]
+	ldr w160?, [sp, #-0x60]
+	ldr x161?, [sp, #-0x58]
+	ldr s162?, [sp, #-0x50]
+	ldr d163?, [sp, #-0x48]
+	ldr w164?, [sp, #-0x40]
+	ldr x165?, [sp, #-0x38]
+	ldr s166?, [sp, #-0x30]
+	ldr d167?, [sp, #-0x28]
+	ldr w168?, [sp, #-0x20]
+	ldr x169?, [sp, #-0x18]
+	ldr s170?, [sp, #-0x10]
+	ldr d171?, [sp, #-0x8]
+	str d171?, [#ret_space, #0xb8]
+	str s170?, [#ret_space, #0xb0]
+	str x169?, [#ret_space, #0xa8]
+	str w168?, [#ret_space, #0xa0]
+	str d167?, [#ret_space, #0x98]
+	str s166?, [#ret_space, #0x90]
+	str x165?, [#ret_space, #0x88]
+	str w164?, [#ret_space, #0x80]
+	str d163?, [#ret_space, #0x78]
+	str s162?, [#ret_space, #0x70]
+	str x161?, [#ret_space, #0x68]
+	str w160?, [#ret_space, #0x60]
+	str d159?, [#ret_space, #0x58]
+	str s158?, [#ret_space, #0x50]
+	str x157?, [#ret_space, #0x48]
+	str w156?, [#ret_space, #0x40]
+	str d155?, [#ret_space, #0x38]
+	str s154?, [#ret_space, #0x30]
+	str x153?, [#ret_space, #0x28]
+	str w152?, [#ret_space, #0x20]
+	str d151?, [#ret_space, #0x18]
+	str s150?, [#ret_space, #0x10]
+	str x149?, [#ret_space, #0x8]
+	str w148?, [#ret_space, #0x0]
+	mov v7.8b, v147?.8b
+	mov v6.8b, v146?.8b
+	mov x7, x145?
+	mov x6, x144?
+	mov v5.8b, v143?.8b
+	mov v4.8b, v142?.8b
+	mov x5, x141?
+	mov x4, x140?
+	mov v3.8b, v139?.8b
+	mov v2.8b, v138?.8b
+	mov x3, x137?
+	mov x2, x136?
+	mov v1.8b, v135?.8b
+	mov v0.8b, v134?.8b
+	mov x1, x133?
+	mov x0, x132?
 	ret
 `,
 			afterFinalizeARM64: `
@@ -1332,28 +1312,27 @@ L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	orr x27, xzr, #0x10
 	str x27, [sp, #-0x20]!
-	str x0, [sp, #0x10]
 	fcmp d0, d0
 	b.vs #0x164, (L2)
 	movz x8, #0xc3e0, lsl 48
 	fmov d8, x8
 	fcmp d0, d8
-	b.lt #0x188, (L3)
+	b.lt #0x184, (L3)
 	movz x8, #0x43e0, lsl 48
 	fmov d8, x8
 	fcmp d0, d8
-	b.ge #0x178, (L3)
+	b.ge #0x174, (L3)
 	fcvtzs x0, d0
 	fcmp s1, s1
 	b.vs #0x138, (L2)
 	movz w8, #0xdf00, lsl 16
 	fmov s8, w8
 	fcmp s1, s8
-	b.lt #0x15c, (L3)
+	b.lt #0x158, (L3)
 	movz w8, #0x5f00, lsl 16
 	fmov s8, w8
 	fcmp s1, s8
-	b.ge #0x14c, (L3)
+	b.ge #0x148, (L3)
 	fcvtzs x1, s1
 	fcmp d0, d0
 	b.vs #0x10c, (L2)
@@ -1361,62 +1340,62 @@ L0 (SSA Block: blk0):
 	movk x8, #0xc1e0, lsl 48
 	fmov d8, x8
 	fcmp d0, d8
-	b.le #0x12c, (L3)
+	b.le #0x128, (L3)
 	movz x8, #0x41e0, lsl 48
 	fmov d8, x8
 	fcmp d0, d8
-	b.ge #0x11c, (L3)
+	b.ge #0x118, (L3)
 	fcvtzs w2, d0
 	fcmp s1, s1
 	b.vs #0xdc, (L2)
 	movz w8, #0xcf00, lsl 16
 	fmov s8, w8
 	fcmp s1, s8
-	b.lt #0x100, (L3)
+	b.lt #0xfc, (L3)
 	movz w8, #0x4f00, lsl 16
 	fmov s8, w8
 	fcmp s1, s8
-	b.ge #0xf0, (L3)
+	b.ge #0xec, (L3)
 	fcvtzs w3, s1
 	fcmp d0, d0
 	b.vs #0xb0, (L2)
 	fmov d8, #-1
 	fcmp d0, d8
-	b.le #0xd8, (L3)
+	b.le #0xd4, (L3)
 	movz x8, #0x43f0, lsl 48
 	fmov d8, x8
 	fcmp d0, d8
-	b.ge #0xc8, (L3)
+	b.ge #0xc4, (L3)
 	fcvtzu x4, d0
 	fcmp s1, s1
 	b.vs #0x88, (L2)
 	fmov s8, #-1
 	fcmp s1, s8
-	b.le #0xb0, (L3)
+	b.le #0xac, (L3)
 	movz w8, #0x5f80, lsl 16
 	fmov s8, w8
 	fcmp s1, s8
-	b.ge #0xa0, (L3)
+	b.ge #0x9c, (L3)
 	fcvtzu x5, s1
 	fcmp d0, d0
 	b.vs #0x60, (L2)
 	fmov d8, #-1
 	fcmp d0, d8
-	b.le #0x88, (L3)
+	b.le #0x84, (L3)
 	movz x8, #0x41f0, lsl 48
 	fmov d8, x8
 	fcmp d0, d8
-	b.ge #0x78, (L3)
+	b.ge #0x74, (L3)
 	fcvtzu w6, d0
 	fcmp s1, s1
 	b.vs #0x38, (L2)
 	fmov s8, #-1
 	fcmp s1, s8
-	b.le #0x60, (L3)
+	b.le #0x5c, (L3)
 	movz w8, #0x4f80, lsl 16
 	fmov s8, w8
 	fcmp s1, s8
-	b.ge #0x50, (L3)
+	b.ge #0x4c, (L3)
 	fcvtzu w7, s1
 	fcvt s0, d0
 	fcvt d1, s1
@@ -1424,23 +1403,21 @@ L0 (SSA Block: blk0):
 	ldr x30, [sp], #0x10
 	ret
 L2:
-	ldr x27, [sp, #0x10]
 	movz x17, #0xc, lsl 0
-	str w17, [x27]
+	str w17, [x22]
 	mov x17, sp
-	str x17, [x27, #0x38]
+	str x17, [x22, #0x38]
 	adr x17, #0x0
-	str x17, [x27, #0x30]
-	exit_sequence x27
+	str x17, [x22, #0x30]
+	exit_sequence x22
 L3:
-	ldr x27, [sp, #0x10]
 	movz x17, #0xb, lsl 0
-	str w17, [x27]
+	str w17, [x22]
 	mov x17, sp
-	str x17, [x27, #0x38]
+	str x17, [x22, #0x38]
 	adr x17, #0x0
-	str x17, [x27, #0x30]
-	exit_sequence x27
+	str x17, [x22, #0x30]
+	exit_sequence x22
 `,
 		},
 		{
@@ -1616,26 +1593,25 @@ L0 (SSA Block: blk0):
 			name: "imported_function_call", m: testcases.ImportedFunctionCall.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
-	mov x129?, x1
-	mov x130?, x2
-	ldr x135?, [x21]
-	tbnz x135?, #63, L1
+	mov x128?, x2
+	ldr x133?, [x21]
+	tbnz x133?, #63, L1
 L3 (SSA Block: blk3):
 L2 (SSA Block: blk2):
-	str x129?, [x128?, #0x8]
-	ldr x132?, [x129?, #0x8]
-	ldr x133?, [x129?, #0x10]
-	mov x0, x128?
-	mov x1, x133?
-	mov x2, x130?
-	mov x3, x130?
-	bl x132?
-	mov x134?, x0
-	mov x0, x134?
+	str x23, [x22, #0x8]
+	ldr x130?, [x23, #0x8]
+	ldr x131?, [x23, #0x10]
+	mov x134?, x23
+	mov x23, x131?
+	mov x2, x128?
+	mov x3, x128?
+	bl x130?
+	mov x23, x134?
+	mov x132?, x0
+	mov x0, x132?
 	ret
 L1 (SSA Block: blk1):
-	yield x128?
+	yield x22
 	b L2
 `,
 			afterFinalizeARM64: `
@@ -1644,21 +1620,26 @@ L0 (SSA Block: blk0):
 	orr x27, xzr, #0x10
 	str x27, [sp, #-0x20]!
 	ldr x8, [x21]
-	tbnz x8, #63, #0x28 (L1)
+	tbnz x8, #63, #0x3c (L1)
 L3 (SSA Block: blk3):
 L2 (SSA Block: blk2):
 	str w2, [sp, #0x10]
-	str x1, [x0, #0x8]
-	ldr x8, [x1, #0x8]
-	ldr x1, [x1, #0x10]
+	str x23, [x22, #0x8]
+	ldr x8, [x23, #0x8]
+	ldr x9, [x23, #0x10]
+	mov x10, x23
+	str x10, [sp, #0x18]
+	mov x23, x9
 	ldr w3, [sp, #0x10]
 	bl x8
+	ldr x8, [sp, #0x18]
+	mov x23, x8
 	add sp, sp, #0x20
 	ldr x30, [sp], #0x10
 	ret
 L1 (SSA Block: blk1):
-	yield x0
-	b #-0x34 (L2)
+	yield x22
+	b #-0x48 (L2)
 `,
 		},
 		{
@@ -1677,18 +1658,15 @@ L0 (SSA Block: blk0):
 	movdqu %xmm14, 96(%rsp)
 	movdqu %xmm15, 112(%rsp)
 	pushq %rdx
-	sub $32, %rsp
-	mov.q %rax, (%rsp)
-	mov.q %rax, 16(%rsp)
-	movabsq $1024, %rdx
-	movq 16(%rbx), %rsi
-	lea (%rcx,%rdx,1), %rdi
-	cmpq %rdi, %rsi
+	sub $16, %rsp
+	mov.q %r15, (%rsp)
+	movabsq $1024, %rbx
+	movq 16(%r14), %rax
+	lea (%rcx,%rbx,1), %rdx
+	cmpq %rdx, %rax
 	jb L2
-	movq 8(%rbx), %rbx
-	lea (%rbx,%rcx,1), %rcx
-	movq %rcx, %rax
-	movq %rdx, %rbx
+	movq 8(%r14), %rax
+	lea (%rax,%rcx,1), %rax
 	defineUninitializedReg %xmm0
 	defineUninitializedReg %xmm1
 	defineUninitializedReg %xmm2
@@ -1707,8 +1685,7 @@ L0 (SSA Block: blk0):
 	defineUninitializedReg %xmm15
 	defineUninitializedReg %rdx
 	pxor %xmm15, %xmm15
-	movq 16(%rsp), %rcx
-	callq *728(%rcx)
+	callq *728(%r15)
 	nop_use_reg %xmm0
 	nop_use_reg %xmm1
 	nop_use_reg %xmm2
@@ -1726,7 +1703,7 @@ L0 (SSA Block: blk0):
 	nop_use_reg %xmm14
 	nop_use_reg %xmm15
 	nop_use_reg %rdx
-	add $32, %rsp
+	add $16, %rsp
 	popq %rdx
 	movdqu (%rsp), %xmm8
 	movdqu 16(%rsp), %xmm9
@@ -1741,47 +1718,42 @@ L0 (SSA Block: blk0):
 	popq %rbp
 	ret
 L2:
-	movq (%rsp), %rax
-	mov.q %rsp, 56(%rax)
-	mov.q %rbp, 640(%rax)
+	mov.q %rsp, 56(%r15)
+	mov.q %rbp, 640(%r15)
 	movl $4, %ebp
-	mov.l %rbp, (%rax)
+	mov.l %rbp, (%r15)
 L3:
 	lea L3, %rbp
-	mov.q %rbp, 48(%rax)
-	exit_sequence %rax
+	mov.q %rbp, 48(%r15)
+	exit_sequence %r15
 `,
 			afterFinalizeARM64: `
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	orr x27, xzr, #0x10
 	str x27, [sp, #-0x20]!
-	str x0, [sp, #0x10]
 	orr w8, wzr, #0x400
-	uxtw x8, w8
-	uxtw x9, w2
-	ldr x10, [x1, #0x10]
-	add x11, x9, x8
-	subs xzr, x10, x11
-	b.lo #0x28, (L2)
-	ldr x10, [x1, #0x8]
-	add x9, x10, x9
-	ldr x10, [x0, #0x2d8]
-	mov x0, x9
-	mov x1, x8
-	bl x10
+	uxtw x1, w8
+	uxtw x8, w2
+	ldr x9, [x23, #0x10]
+	add x10, x8, x1
+	subs xzr, x9, x10
+	b.lo #0x20, (L2)
+	ldr x9, [x23, #0x8]
+	add x0, x9, x8
+	ldr x8, [x22, #0x2d8]
+	bl x8
 	add sp, sp, #0x20
 	ldr x30, [sp], #0x10
 	ret
 L2:
-	ldr x27, [sp, #0x10]
 	movz x17, #0x4, lsl 0
-	str w17, [x27]
+	str w17, [x22]
 	mov x17, sp
-	str x17, [x27, #0x38]
+	str x17, [x22, #0x38]
 	adr x17, #0x0
-	str x17, [x27, #0x30]
-	exit_sequence x27
+	str x17, [x22, #0x30]
+	exit_sequence x22
 `,
 		},
 		{
@@ -1791,31 +1763,30 @@ L0 (SSA Block: blk0):
 	pushq %rbp
 	movq %rsp, %rbp
 	sub $16, %rsp
-	mov.q %rax, (%rsp)
-	movq 16(%rbx), %rsi
-	sub $4, %rsi
-	cmpq %rsi, %rcx
+	mov.q %r15, (%rsp)
+	movq 16(%r14), %rax
+	sub $4, %rax
+	cmpq %rax, %rcx
 	jnbe L2
-	movq 8(%rbx), %rbx
-	movzx.lq (%rbx,%rcx,1), %rax
+	movq 8(%r14), %rax
+	movzx.lq (%rax,%rcx,1), %rax
 	movq %rbp, %rsp
 	popq %rbp
 	ret
 L2:
-	movq (%rsp), %rax
-	mov.q %rsp, 56(%rax)
-	mov.q %rbp, 640(%rax)
+	mov.q %rsp, 56(%r15)
+	mov.q %rbp, 640(%r15)
 	movl $4, %ebp
-	mov.l %rbp, (%rax)
+	mov.l %rbp, (%r15)
 L3:
 	lea L3, %rbp
-	mov.q %rbp, 48(%rax)
-	exit_sequence %rax
+	mov.q %rbp, 48(%r15)
+	exit_sequence %r15
 `,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
-	mov x129?, x1
+	mov x128?, x22
+	mov x129?, x23
 	mov x130?, x2
 	uxtw x132?, w130?
 	ldr x133?, [x129?, #0x10]
@@ -1832,26 +1803,24 @@ L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	orr x27, xzr, #0x10
 	str x27, [sp, #-0x20]!
-	str x0, [sp, #0x10]
 	uxtw x8, w2
-	ldr x9, [x1, #0x10]
+	ldr x9, [x23, #0x10]
 	sub x9, x9, #0x4
 	subs xzr, x8, x9
 	b.hi #0x18, (L2)
-	ldr x9, [x1, #0x8]
+	ldr x9, [x23, #0x8]
 	ldr w0, [x9, x8]
 	add sp, sp, #0x20
 	ldr x30, [sp], #0x10
 	ret
 L2:
-	ldr x27, [sp, #0x10]
 	movz x17, #0x4, lsl 0
-	str w17, [x27]
+	str w17, [x22]
 	mov x17, sp
-	str x17, [x27, #0x38]
+	str x17, [x22, #0x38]
 	adr x17, #0x0
-	str x17, [x27, #0x30]
-	exit_sequence x27
+	str x17, [x22, #0x30]
+	exit_sequence x22
 `,
 		},
 		{
@@ -1860,7 +1829,7 @@ L2:
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	str xzr, [sp, #-0x10]!
-	ldr x8, [x1, #0x8]
+	ldr x8, [x23, #0x8]
 	str w2, [x8]
 	str x3, [x8, #0x8]
 	str s0, [x8, #0x10]
@@ -1880,54 +1849,48 @@ L0 (SSA Block: blk0):
 			m:    testcases.GlobalsMutable.Module,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x128?, x0
-	mov x129?, x1
-	ldr w130?, [x129?, #0x10]
-	ldr x131?, [x129?, #0x20]
-	ldr s132?, [x129?, #0x30]
-	ldr d133?, [x129?, #0x40]
-	mov x0, x128?
-	mov x1, x129?
+	ldr w128?, [x23, #0x10]
+	ldr x129?, [x23, #0x20]
+	ldr s130?, [x23, #0x30]
+	ldr d131?, [x23, #0x40]
 	bl f1
-	ldr w134?, [x129?, #0x10]
-	ldr x135?, [x129?, #0x20]
-	ldr s136?, [x129?, #0x30]
-	ldr d137?, [x129?, #0x40]
-	mov v3.8b, v137?.8b
-	mov v2.8b, v136?.8b
-	mov x3, x135?
-	mov x2, x134?
-	mov v1.8b, v133?.8b
-	mov v0.8b, v132?.8b
-	mov x1, x131?
-	mov x0, x130?
+	ldr w132?, [x23, #0x10]
+	ldr x133?, [x23, #0x20]
+	ldr s134?, [x23, #0x30]
+	ldr d135?, [x23, #0x40]
+	mov v3.8b, v135?.8b
+	mov v2.8b, v134?.8b
+	mov x3, x133?
+	mov x2, x132?
+	mov v1.8b, v131?.8b
+	mov v0.8b, v130?.8b
+	mov x1, x129?
+	mov x0, x128?
 	ret
 `,
 			afterFinalizeARM64: `
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
-	orr x27, xzr, #0x30
-	str x27, [sp, #-0x40]!
-	str x1, [sp, #0x10]
-	ldr w8, [x1, #0x10]
-	str w8, [sp, #0x30]
-	ldr x9, [x1, #0x20]
-	str x9, [sp, #0x28]
-	ldr s0, [x1, #0x30]
-	str s0, [sp, #0x20]
-	ldr d1, [x1, #0x40]
-	str d1, [sp, #0x18]
+	orr x27, xzr, #0x20
+	str x27, [sp, #-0x30]!
+	ldr w0, [x23, #0x10]
+	str w0, [sp, #0x28]
+	ldr x1, [x23, #0x20]
+	str x1, [sp, #0x20]
+	ldr s0, [x23, #0x30]
+	str s0, [sp, #0x18]
+	ldr d1, [x23, #0x40]
+	str d1, [sp, #0x10]
 	bl f1
-	ldr x8, [sp, #0x10]
-	ldr w2, [x8, #0x10]
-	ldr x3, [x8, #0x20]
-	ldr s2, [x8, #0x30]
-	ldr d3, [x8, #0x40]
-	ldr d1, [sp, #0x18]
-	ldr s0, [sp, #0x20]
-	ldr x1, [sp, #0x28]
-	ldr w0, [sp, #0x30]
-	add sp, sp, #0x40
+	ldr w2, [x23, #0x10]
+	ldr x3, [x23, #0x20]
+	ldr s2, [x23, #0x30]
+	ldr d3, [x23, #0x40]
+	ldr d1, [sp, #0x10]
+	ldr s0, [sp, #0x18]
+	ldr x1, [sp, #0x20]
+	ldr w0, [sp, #0x28]
+	add sp, sp, #0x30
 	ldr x30, [sp], #0x10
 	ret
 `,
@@ -1938,7 +1901,7 @@ L0 (SSA Block: blk0):
 			targetIndex: 1,
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
-	mov x129?, x1
+	mov x129?, x23
 	orr w137?, wzr, #0x1
 	str w137?, [x129?, #0x10]
 	orr x136?, xzr, #0x2
@@ -1954,13 +1917,13 @@ L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	str xzr, [sp, #-0x10]!
 	orr w8, wzr, #0x1
-	str w8, [x1, #0x10]
+	str w8, [x23, #0x10]
 	orr x8, xzr, #0x2
-	str x8, [x1, #0x20]
+	str x8, [x23, #0x20]
 	fmov s8, #3
-	str s8, [x1, #0x30]
+	str s8, [x23, #0x30]
 	fmov d8, #4
-	str d8, [x1, #0x40]
+	str d8, [x23, #0x40]
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	ret
@@ -2082,37 +2045,8 @@ L2:
 L0 (SSA Block: blk0):
 	pushq %rbp
 	movq %rsp, %rbp
-	pushq %rdx
 	sub $16, %rsp
-	mov.q %rax, (%rsp)
-	movq 8(%rbx), %rbx
-	lock xadd.b %rcx, (%rbx)
-	movzx.bl %rcx, %rcx
-	movabsq $8, %rdx
-	testq $1, %rdx
-	jnz L2
-	lock xadd.w %rdi, 8(%rbx)
-	movzx.wl %rdi, %rdi
-	movabsq $16, %rdx
-	testq $3, %rdx
-	jnz L2
-	lock xadd.l %rsi, 16(%rbx)
-	lock xadd.b %r8, 24(%rbx)
-	movzx.bq %r8, %r8
-	movabsq $32, %rdx
-	testq $1, %rdx
-	jnz L2
-	lock xadd.w %r9, 32(%rbx)
-	movzx.wq %r9, %r9
-	movabsq $40, %rdx
-	testq $3, %rdx
-	jnz L2
-	lock xadd.l %r10, 40(%rbx)
-	movzx.lq %r10, %r10
-	movabsq $48, %rdx
-	testq $7, %rdx
-	jnz L2
-	lock xadd.q %r11, 48(%rbx)
+	mov.q %r15, (%rsp)
 	movl %ecx, %eax
 	movl %edi, %ebx
 	movl %esi, %ecx
@@ -2120,21 +2054,46 @@ L0 (SSA Block: blk0):
 	movq %r9, %rsi
 	movq %r10, %r8
 	movq %r11, %r9
-	add $16, %rsp
-	popq %rdx
+	movq 8(%r14), %r10
+	lock xadd.b %rax, (%r10)
+	movzx.bl %rax, %rax
+	movabsq $8, %r11
+	testq $1, %r11
+	jnz L2
+	lock xadd.w %rbx, 8(%r10)
+	movzx.wl %rbx, %rbx
+	movabsq $16, %r11
+	testq $3, %r11
+	jnz L2
+	lock xadd.l %rcx, 16(%r10)
+	lock xadd.b %rdi, 24(%r10)
+	movzx.bq %rdi, %rdi
+	movabsq $32, %r11
+	testq $1, %r11
+	jnz L2
+	lock xadd.w %rsi, 32(%r10)
+	movzx.wq %rsi, %rsi
+	movabsq $40, %r11
+	testq $3, %r11
+	jnz L2
+	lock xadd.l %r8, 40(%r10)
+	movzx.lq %r8, %r8
+	movabsq $48, %r11
+	testq $7, %r11
+	jnz L2
+	lock xadd.q %r9, 48(%r10)
 	movq %rbp, %rsp
 	popq %rbp
 	ret
 L2:
-	movq (%rsp), %rax
-	mov.q %rsp, 56(%rax)
-	mov.q %rbp, 640(%rax)
+	mov.q %rsp, 56(%r15)
+	mov.q %rbp, 640(%r15)
 	movl $23, %ebp
-	mov.l %rbp, (%rax)
+	mov.l %rbp, (%r15)
 L3:
 	lea L3, %rbp
-	mov.q %rbp, 48(%rax)
-	exit_sequence %rax
+	mov.q %rbp, 48(%r15)
+	exit_sequence %r15
 `,
 			m: testcases.AtomicRmwAdd.Module,
 			afterFinalizeARM64: `
@@ -2144,9 +2103,8 @@ L0 (SSA Block: blk0):
 	stp x30, x27, [sp, #-0x10]!
 	orr x27, xzr, #0x10
 	str x27, [sp, #-0x20]!
-	str x0, [sp, #0x10]
 	ldr x8, [sp, #0x30]
-	ldr x9, [x1, #0x8]
+	ldr x9, [x23, #0x8]
 	mov x10, xzr
 	add x10, x9, w10 UXTW
 	ldaddalb w2, w0, x10
@@ -2193,14 +2151,13 @@ L0 (SSA Block: blk0):
 	add sp, sp, #0x10
 	ret
 L2:
-	ldr x27, [sp, #0x10]
 	movz x17, #0x17, lsl 0
-	str w17, [x27]
+	str w17, [x22]
 	mov x17, sp
-	str x17, [x27, #0x38]
+	str x17, [x22, #0x38]
 	adr x17, #0x0
-	str x17, [x27, #0x30]
-	exit_sequence x27
+	str x17, [x22, #0x30]
+	exit_sequence x22
 `,
 		},
 		{
@@ -2248,7 +2205,8 @@ L2 (SSA Block: blk2):
 L0 (SSA Block: blk0):
 	pushq %rbp
 	movq %rsp, %rbp
-	sub $16, %rsp
+	movl %edi, %eax
+	movl %esi, %edi
 	testb $0x80, 7(%r13)
 	jnz L1
 L9 (SSA Block: blk9):
@@ -2256,7 +2214,6 @@ L2 (SSA Block: blk2):
 	cmpl $0, %ecx
 	jnz L4
 L3 (SSA Block: blk3):
-	movl %edi, %eax
 	movq %rbp, %rsp
 	popq %rbp
 	ret
@@ -2265,59 +2222,52 @@ L4 (SSA Block: blk4):
 	jnz L7
 L6 (SSA Block: blk6):
 L8 (SSA Block: blk8):
-	movl %esi, %eax
+	movl %edi, %eax
 L5 (SSA Block: blk5):
 	movq %rbp, %rsp
 	popq %rbp
 	ret
 L7 (SSA Block: blk7):
 	sub $1, %ecx
-	lea (%rdi,%rsi,1), %edi
-	mov.l %rdi, (%rsp)
-	movl %esi, %edi
-	movzx.lq (%rsp), %rsi
+	lea (%rax,%rdi,1), %esi
 	movq %rbp, %rsp
 	popq %rbp
 	tailCall f0
 L1 (SSA Block: blk1):
-	yield *88(%rax)
+	yield *88(%r15)
 	jmp L2
 `,
 			afterFinalizeARM64: `
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	str xzr, [sp, #-0x10]!
+	mov x0, x3
+	mov x3, x4
 	ldr x8, [x21]
-	tbnz x8, #63, #0x4c (L1)
+	tbnz x8, #63, #0x34 (L1)
 L9 (SSA Block: blk9):
 L2 (SSA Block: blk2):
-	cbnz w2, #0x14 (L4)
+	cbz w2, #0x10 L5
 L3 (SSA Block: blk3):
-	mov x0, x3
-	add sp, sp, #0x10
-	ldr x30, [sp], #0x10
-	ret
 L4 (SSA Block: blk4):
 	subs wzr, w2, #0x1
 	b.ne #0x14, (L7)
 L6 (SSA Block: blk6):
 L8 (SSA Block: blk8):
-	mov x0, x4
+	mov x0, x3
 L5 (SSA Block: blk5):
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	ret
 L7 (SSA Block: blk7):
 	sub w2, w2, #0x1
-	add w8, w3, w4
-	mov x3, x4
-	mov x4, x8
+	add w4, w0, w3
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	b f0
 L1 (SSA Block: blk1):
-	yield x0
-	b #-0x58 (L2)
+	yield x22
+	b #-0x40 (L2)
 `,
 		},
 		{
@@ -2360,9 +2310,10 @@ L0 (SSA Block: blk0):
 	stp q30, q31, [sp, #0x110]
 	movz x27, #0x140, lsl 0
 	str x27, [sp, #-0x20]!
+	mov x0, x22
 L4 (SSA Block: blk4):
 	str x0, [sp, #0x10]
-	str x1, [x0, #0x8]
+	str x23, [x0, #0x8]
 	ldr x8, [x0, #0x2a0]
 	mov x1, xzr
 	bl x8
@@ -2430,15 +2381,16 @@ L0 (SSA Block: blk0):
 	stp q30, q31, [sp, #0x110]
 	movz x27, #0x160, lsl 0
 	str x27, [sp, #-0x40]!
+	mov x0, x22
 L4 (SSA Block: blk4):
-	str x1, [sp, #0x30]
+	str x23, [sp, #0x30]
 	str w6, [sp, #0x28]
 	str w5, [sp, #0x24]
 	str w4, [sp, #0x20]
 	str w3, [sp, #0x1c]
 	str w2, [sp, #0x18]
 	str x0, [sp, #0x10]
-	str x1, [x0, #0x8]
+	str x23, [x0, #0x8]
 	ldr x8, [x0, #0x2a0]
 	mov x1, xzr
 	bl x8
@@ -2537,9 +2489,10 @@ L0 (SSA Block: blk0):
 	stp q30, q31, [sp, #0x110]
 	movz x27, #0x140, lsl 0
 	str x27, [sp, #-0x20]!
+	mov x0, x22
 L4 (SSA Block: blk4):
-	stp x0, x1, [sp, #0x10]
-	str x1, [x0, #0x8]
+	stp x0, x23, [sp, #0x10]
+	str x23, [x0, #0x8]
 	ldr x8, [x0, #0x2a0]
 	mov x1, xzr
 	bl x8

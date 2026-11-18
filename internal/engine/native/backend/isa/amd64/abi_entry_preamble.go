@@ -88,7 +88,13 @@ func (m *machine) compileEntryPreamble(sig *ssa.Signature) *instruction {
 
 	// Now ready to call the real function. Note that at this point stack pointer is already set to the Go-allocated,
 	// which is aligned to 16 bytes.
-	call := m.allocateInstr().asCallIndirect(newOperandReg(functionExecutable), &abi)
+	// Set the context pointers where wasm functions take them (see execCtxArgVReg), the module
+	// context's over the function's address, which RAX, no wasm function's argument, takes over.
+	cur = m.move64(functionExecutable, raxVReg, cur)
+	cur = m.move64(rbxVReg, moduleCtxArgVReg, cur)
+	cur = m.move64(savedExecutionContextPtr, execCtxArgVReg, cur)
+
+	call := m.allocateInstr().asCallIndirect(newOperandReg(raxVReg), &abi)
 	cur = linkInstr(cur, call)
 
 	//// ----------------------------------- epilogue ----------------------------------- ////
