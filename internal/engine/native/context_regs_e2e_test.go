@@ -17,7 +17,8 @@ import (
 // table, a function that return_calls out (directly, through a table or a reference), and a call a throw
 // from the other module resumes at, which then also uses the execution context. Module b's global and
 // memory hold other values than a's, so a context left as b's shows in the result. It also calls a
-// function that takes the context registers for values of its own, which must give them back.
+// function that takes the context registers for values of its own, which must give them back, and
+// calls functions that catch a throw and then return_call out of the module.
 func TestModuleContextAfterCallE2E(t *testing.T) {
 	i32 := wasm.ValueTypeI32
 	mutI32 := func(v int32) wasm.Global {
@@ -73,6 +74,17 @@ func TestModuleContextAfterCallE2E(t *testing.T) {
 		body = append(body, wasm.OpcodeI32Const, 0, wasm.OpcodeMemoryGrow, 0, wasm.OpcodeDrop, wasm.OpcodeI32Const, 0)
 		return then(body...)
 	}
+	// catchThenTail catches what call throws and then return_calls out of the module, which must leave with
+	// the callee's module context even though the catch makes the function save every callee-saved register.
+	catchThenTail := func(call byte, tail ...byte) []byte {
+		body := []byte{
+			wasm.OpcodeBlock, 0x40,
+			wasm.OpcodeTryTable, 0x40, 1, 0x00, 0, 0,
+			wasm.OpcodeCall, call, wasm.OpcodeDrop,
+			wasm.OpcodeEnd, wasm.OpcodeEnd,
+		}
+		return append(append(body, tail...), wasm.OpcodeEnd)
+	}
 	a := &wasm.Module{
 		TypeSection: types,
 		ImportSection: []wasm.Import{
@@ -83,7 +95,7 @@ func TestModuleContextAfterCallE2E(t *testing.T) {
 		},
 		ImportFunctionCount: 3,
 		ImportTagCount:      1,
-		FunctionSection:     []wasm.Index{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		FunctionSection:     []wasm.Index{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 		GlobalSection:       []wasm.Global{mutI32(7)},
 		MemorySection:       []wasm.Memory{{Min: 1}},
 		DataSection:         []wasm.DataSegment{{OffsetExpression: wasm.NewConstantExpressionFromI32(0), Init: []byte{5, 0, 0, 0}}},
@@ -117,6 +129,13 @@ func TestModuleContextAfterCallE2E(t *testing.T) {
 				wasm.OpcodeCall, 16, wasm.OpcodeDrop,
 				wasm.OpcodeI32Const, 0, wasm.OpcodeMemoryGrow, 0, wasm.OpcodeDrop, wasm.OpcodeI32Const, 0,
 			)},
+			// 18: catches a throw, then return_calls the import.
+			{Body: catchThenTail(1, wasm.OpcodeTailCallReturnCall, 0)},
+			// 19: calls the import that does not throw, then return_calls it through the table.
+			{Body: catchThenTail(0, wasm.OpcodeI32Const, 0, wasm.OpcodeTailCallReturnCallIndirect, 0, 0)},
+			// 20: catches a throw, then return_calls the import through a reference.
+			{Body: catchThenTail(1, wasm.OpcodeRefFunc, 0, wasm.OpcodeReturnCallRef, 0)},
+			{Body: then(wasm.OpcodeCall, 18)},
 		},
 		ExportSection: []wasm.Export{
 			{Name: "tail_import", Type: wasm.ExternTypeFunc, Index: 8},
@@ -128,11 +147,16 @@ func TestModuleContextAfterCallE2E(t *testing.T) {
 			{Name: "catch_import", Type: wasm.ExternTypeFunc, Index: 14},
 			{Name: "catch_pressure", Type: wasm.ExternTypeFunc, Index: 15},
 			{Name: "pressure", Type: wasm.ExternTypeFunc, Index: 17},
+			{Name: "catch_tail_import", Type: wasm.ExternTypeFunc, Index: 18},
+			{Name: "catch_tail_table", Type: wasm.ExternTypeFunc, Index: 19},
+			{Name: "catch_tail_ref", Type: wasm.ExternTypeFunc, Index: 20},
+			{Name: "catch_tail_then", Type: wasm.ExternTypeFunc, Index: 21},
 		},
 	}
 	exp := map[string]uint64{
 		"tail_import": 1012, "tail_table": 1012, "tail_ref": 1012, "tail_chain": 1012, "table": 1012,
 		"catch_local": 12, "catch_import": 12, "catch_pressure": 12, "pressure": 12,
+		"catch_tail_import": 1000, "catch_tail_table": 1000, "catch_tail_ref": 1000, "catch_tail_then": 1012,
 	}
 
 	ctx := context.Background()

@@ -1953,8 +1953,11 @@ func (m *machine) lowerExitIfTrueWithCode(execCtx regalloc.VReg, cond ssa.Value,
 	condDef := m.c.ValueDefinition(cond)
 
 	// We need to copy the execution context to a temp register, because if it's spilled,
-	// it might end up being reloaded inside the exiting branch.
-	execCtxTmp := m.copyToTmp(execCtx)
+	// it might end up being reloaded inside the exiting branch. A pinned one is never spilled.
+	execCtxTmp := execCtx
+	if execCtx != execCtxArgVReg {
+		execCtxTmp = m.copyToTmp(execCtx)
+	}
 
 	trapCond := m.lowerTrapCondToFlag(condDef)
 
@@ -2939,9 +2942,6 @@ func (m *machine) copyTo(src regalloc.VReg, dst regalloc.VReg) {
 }
 
 func (m *machine) copyToTmp(v regalloc.VReg) regalloc.VReg {
-	if v == execCtxArgVReg {
-		return v // Reserved, so never reloaded.
-	}
 	typ := m.c.TypeOf(v)
 	tmp := m.c.AllocateVReg(typ)
 	m.copyTo(v, tmp)

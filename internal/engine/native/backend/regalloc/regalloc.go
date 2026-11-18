@@ -579,10 +579,11 @@ func (a *Allocator[I, B, F]) DoAllocation(f F) {
 // determineCalleeSavedRealRegs tells f the callee-saved registers its prologue saves: those it allocated,
 // but of RegisterInfo.CalleeSavedArgRegisters only those it writes (see writtenRegSet), since one that
 // only holds the argument it came in with keeps it for the caller. A function a throw may resume, whose
-// abandoned callees restore nothing, saves them all.
+// abandoned callees restore nothing, saves them all but the reserved ones, which the backend keeps itself:
+// restoring one in an epilogue would undo what it set for a tail call.
 func (a *Allocator[I, B, F]) determineCalleeSavedRealRegs(f F) {
 	a.allocatedCalleeSavedRegs = a.allocatedCalleeSavedRegs[:0]
-	saved := a.state.allocatedRegSet & a.regInfo.CalleeSavedRegisters
+	saved := a.state.allocatedRegSet & a.regInfo.CalleeSavedRegisters &^ a.reserved
 	if !a.state.savesAllCalleeSaved {
 		saved &^= a.regInfo.CalleeSavedArgRegisters &^ a.state.writtenRegSet
 	}
