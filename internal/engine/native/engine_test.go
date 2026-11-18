@@ -2,6 +2,7 @@ package native
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"runtime"
@@ -140,6 +141,38 @@ func TestEngine_mapCode(t *testing.T) {
 			require.Equal(t, &got.entryPreambles[off], got.entryPreamblesPtrs[i])
 		}
 		require.Equal(t, []*compiledModule{got}, e2.sortedCompiledModules)
+	})
+
+	t.Run("a failed mapping is retried", func(t *testing.T) {
+		e := NewEngine(ctx, api.CoreFeaturesV2, nil).(*engine)
+		m := newModule(4)
+		require.NoError(t, e.CompileModule(ctx, m, nil))
+		cm, ok := e.getCompiledModuleFromMemory(m, false)
+		require.True(t, ok)
+		code := append([]byte(nil), cm.unmapped.executable...)
+		offsets := append([]uintptr(nil), cm.sourceMap.executableOffsets...)
+
+		defer func(orig func(int) ([]byte, error)) { mmapCodeSegment = orig }(mmapCodeSegment)
+		errNoMem := errors.New("no memory")
+		mmapCodeSegment = func(int) ([]byte, error) { return nil, errNoMem }
+		_, err := e.NewModuleEngine(m, &wasm.ModuleInstance{})
+		require.ErrorIs(t, err, errNoMem)
+		require.NotNil(t, cm.unmapped)
+		require.Nil(t, cm.executable)
+		require.Equal(t, offsets, cm.sourceMap.executableOffsets)
+		require.Equal(t, 0, len(e.sortedCompiledModules))
+
+		// Compiling again finds the same module, and instantiating it maps it once memory is back.
+		mmapCodeSegment = platform.MmapCodeSegment
+		require.NoError(t, e.CompileModule(ctx, m, nil))
+		again, ok := e.getCompiledModuleFromMemory(m, false)
+		require.True(t, ok)
+		require.Equal(t, cm, again)
+		_, err = e.NewModuleEngine(m, &wasm.ModuleInstance{})
+		require.NoError(t, err)
+		require.Nil(t, cm.unmapped)
+		require.Equal(t, code, cm.executable)
+		require.Equal(t, []*compiledModule{cm}, e.sortedCompiledModules)
 	})
 }
 

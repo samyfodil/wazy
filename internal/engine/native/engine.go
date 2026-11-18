@@ -144,8 +144,10 @@ type (
 		segment []byte
 		// unmapped is the code compileModule left on the heap for mapCode, nil once mapped.
 		unmapped *unmappedCode
-		mapOnce  sync.Once
-		mapErr   error
+		// mapped is set once mapCode succeeds; a failure leaves it unset so the next instantiation
+		// retries.
+		mapped atomic.Bool
+		mapMu  sync.Mutex
 	}
 
 	// unmappedCode is a compiled module's machine code, relocated, and its entry preambles, each at
@@ -310,13 +312,22 @@ const preambleAlignment = 64
 // instantiated, so that a module compiled only to be validated or cached costs no mappings. The code
 // and the entry preambles share one.
 func (cm *compiledModule) mapCode() error {
-	cm.mapOnce.Do(func() {
-		if u := cm.unmapped; u != nil {
-			cm.mapErr = cm.mapUnmapped(u)
+	if cm.mapped.Load() {
+		return nil
+	}
+	cm.mapMu.Lock()
+	defer cm.mapMu.Unlock()
+	if u := cm.unmapped; u != nil {
+		if err := cm.mapUnmapped(u); err != nil {
+			return err
 		}
-	})
-	return cm.mapErr
+	}
+	cm.mapped.Store(true)
+	return nil
 }
+
+// mmapCodeSegment is platform.MmapCodeSegment, a variable so a test can make mapCode fail.
+var mmapCodeSegment = platform.MmapCodeSegment
 
 func (cm *compiledModule) mapUnmapped(u *unmappedCode) error {
 	n := len(u.executable)
@@ -324,7 +335,7 @@ func (cm *compiledModule) mapUnmapped(u *unmappedCode) error {
 	if len(u.preambles) > 0 {
 		at = (n + preambleAlignment - 1) &^ (preambleAlignment - 1)
 	}
-	segment, err := platform.MmapCodeSegment(at + len(u.preambles))
+	segment, err := mmapCodeSegment(at + len(u.preambles))
 	if err != nil {
 		return err
 	}
