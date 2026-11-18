@@ -115,7 +115,7 @@ type (
 		// that use vrState scratch. See computeNextUseDistances.
 		firstUseBuf []int32
 		distBuf     []int32
-		nextUseWork []B
+		nextUseWork []edge[I, B, F]
 		stamp       int32
 		// outStamp and blockLen are, for the block being allocated, the stamp of its live-outs' distances
 		// and how many instructions it has. See evictionCost.
@@ -198,6 +198,8 @@ type (
 		distBegin int32
 		// queued is whether computeNextUseDistances has the block to visit again.
 		queued bool
+		// depth is the block's loop depth, from loopDepth, once computeNextUseDistances has run.
+		depth uint8
 		// instrCount is how many instructions the block has.
 		instrCount int32
 		// instrsBegin and instrsEnd delimit the block's records in Allocator.instrs, whose uses start at
@@ -535,7 +537,7 @@ func resetBlockState[I Instr, B Block[I], F Function[I, B]](b *blockState[I, B, 
 	b.startFromPredIndex = -1
 	b.liveInsBegin, b.liveInsEnd = 0, 0
 	b.loopLiveInsBegin, b.loopLiveInsEnd = 0, 0
-	b.distBegin, b.instrCount = 0, 0
+	b.distBegin, b.instrCount, b.depth = 0, 0, 0
 	b.nSucc = -1
 }
 
@@ -1830,8 +1832,15 @@ const loopExitDistance = 1 << 20
 func (a *Allocator[I, B, F]) computeNextUseDistances(f F) {
 	var nilBlk B
 	dist := a.distBuf[:0]
+	// The blocks are swept in post-order, successors before predecessors, for as long as distances go
+	// down, and a sweep visits only the blocks a successor's distances went down for since they last
+	// were. One sweep settles all but what crosses a back edge, so it takes one more than the loops are
+	// deep: a queue takes the blocks out of order, and visits each many times over.
+	order := a.nextUseWork[:0]
 	for blk := f.PostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.PostOrderBlockIteratorNext() {
 		info := a.getOrAllocateBlockState(blk.ID())
+		order = append(order, edge[I, B, F]{blk: blk, st: info})
+		info.queued, info.depth = true, a.depthOf(blk.ID())
 		info.distBegin = int32(len(dist))
 		for i := info.liveInsBegin; i < info.liveInsEnd; i++ {
 			d := a.firstUseBuf[i]
@@ -1845,19 +1854,10 @@ func (a *Allocator[I, B, F]) computeNextUseDistances(f F) {
 		}
 	}
 	a.distBuf = dist
-	// The blocks are swept in post-order, successors before predecessors, for as long as distances go
-	// down, and a sweep visits only the blocks a successor's distances went down for since they last
-	// were. One sweep settles all but what crosses a back edge, so it takes one more than the loops are
-	// deep: a queue takes the blocks out of order, and visits each many times over.
-	order := a.nextUseWork[:0]
-	for blk := f.PostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.PostOrderBlockIteratorNext() {
-		order = append(order, blk)
-		a.getOrAllocateBlockState(blk.ID()).queued = true
-	}
 	for again := true; again; {
 		again = false
-		for _, blk := range order {
-			info := a.getOrAllocateBlockState(blk.ID())
+		for _, o := range order {
+			blk, info := o.blk, o.st
 			if !info.queued {
 				continue
 			}
@@ -1871,23 +1871,17 @@ func (a *Allocator[I, B, F]) computeNextUseDistances(f F) {
 					st.own, st.ownStamp = d, a.stamp
 				}
 			}
-			live, loop := a.liveIns(info), a.loopLiveIns(info)
-			for k := range len(live) + len(loop) {
-				var st *vrState[I, B, F]
-				if k < len(live) {
-					st = live[k]
-				} else {
-					st = loop[k-len(live)]
+			ds := a.distBuf[info.distBegin:]
+			for k, st := range a.liveIns(info) {
+				if d := a.nextUseOver(st, info.instrCount); d < ds[k] {
+					ds[k] = d
+					changed = true
 				}
-				d := int32(noNextUse)
-				switch {
-				case st.ownStamp == a.stamp:
-					d = st.own
-				case st.distStamp == a.stamp:
-					d = min(info.instrCount+st.dist, noNextUse)
-				}
-				if i := info.distBegin + int32(k); d < a.distBuf[i] {
-					a.distBuf[i] = d
+			}
+			ds = ds[info.liveInsEnd-info.liveInsBegin:]
+			for k, st := range a.loopLiveIns(info) {
+				if d := a.nextUseOver(st, info.instrCount); d < ds[k] {
+					ds[k] = d
 					changed = true
 				}
 			}
@@ -1903,11 +1897,23 @@ func (a *Allocator[I, B, F]) computeNextUseDistances(f F) {
 	a.nextUseWork = order[:0]
 }
 
+// nextUseOver returns the distance from the start of a block of n instructions to the next use of st,
+// a value live into it, as the pass of computeNextUseDistances under way has found it.
+func (a *Allocator[I, B, F]) nextUseOver(st *vrState[I, B, F], n int32) int32 {
+	switch {
+	case st.ownStamp == a.stamp:
+		return st.own
+	case st.distStamp == a.stamp:
+		return min(n+st.dist, noNextUse)
+	}
+	return noNextUse
+}
+
 // nearestAfter leaves, in each value live into a successor of blk, dist with its distance from blk's
 // end to its next use, valid while distStamp is a.stamp.
 func (a *Allocator[I, B, F]) nearestAfter(f F, blk B, blkInfo *blockState[I, B, F]) {
 	var nilBlk B
-	depth := a.depthOf(blk.ID())
+	depth := blkInfo.depth
 	succs, _ := a.edgesOf(f, blk, blkInfo)
 	for _, e := range succs {
 		succ, info := e.blk, e.st
@@ -1915,7 +1921,7 @@ func (a *Allocator[I, B, F]) nearestAfter(f F, blk B, blkInfo *blockState[I, B, 
 			continue
 		}
 		var extra int32
-		if d := a.depthOf(succ.ID()); d < depth {
+		if d := info.depth; d < depth {
 			extra = int32(depth-d) * loopExitDistance
 		}
 		n := len(a.liveIns(info))
