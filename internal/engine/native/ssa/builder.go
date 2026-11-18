@@ -184,6 +184,10 @@ type Builder interface {
 	// CheckOnEntry makes a loop check for preemption once each time it is entered, if it can. See
 	// builder.CheckOnEntry.
 	CheckOnEntry(header, preheader BasicBlock, yield func(target BasicBlock, args Values)) bool
+
+	// Countdown makes a loop check for preemption once every period iterations, if it can. See
+	// builder.Countdown.
+	Countdown(header, preheader, slow BasicBlock, period uint64, yield func(target BasicBlock, args Values)) bool
 }
 
 // NewBuilder returns a new Builder implementation.

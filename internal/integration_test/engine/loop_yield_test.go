@@ -81,6 +81,26 @@ var loopYieldLoops = map[string][]byte{
 		wasm.OpcodeI32Const, 0, wasm.OpcodeLocalSet, 0, wasm.OpcodeBr, 0,
 		wasm.OpcodeEnd, wasm.OpcodeEnd,
 	},
+	// No counter: local 0 is scrambled, not stepped, so the loop counts down to
+	// its check, in two copies of the body. (loop (local.set 0 (i32.rotl
+	// (i32.mul (local.get 0) (i32.const 0x3fffffff)) (i32.const 13))) (br 0))
+	"scramble": {
+		wasm.OpcodeLoop, 0x40,
+		wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Const, 0xff, 0xff, 0xff, 0xff, 0x03, wasm.OpcodeI32Mul,
+		wasm.OpcodeI32Const, 13, wasm.OpcodeI32Rotl, wasm.OpcodeLocalSet, 0,
+		wasm.OpcodeBr, 0,
+		wasm.OpcodeEnd, wasm.OpcodeEnd,
+	},
+	// "scramble" four times over, too long to be unrolled.
+	"scramblelong": func() []byte {
+		b := []byte{wasm.OpcodeLoop, 0x40}
+		for range 4 {
+			b = append(b,
+				wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Const, 0xff, 0xff, 0xff, 0xff, 0x03, wasm.OpcodeI32Mul,
+				wasm.OpcodeI32Const, 13, wasm.OpcodeI32Rotl, wasm.OpcodeLocalSet, 0)
+		}
+		return append(b, wasm.OpcodeBr, 0, wasm.OpcodeEnd, wasm.OpcodeEnd)
+	}(),
 	// An endless loop around a loop of a thousand iterations.
 	"nested": {
 		wasm.OpcodeLoop, 0x40,
@@ -112,6 +132,22 @@ var loopYieldShapes = func() map[string]func() (*wasm.Module, api.CoreFeatures) 
 				ExportSection: []wasm.Export{{Name: "run", Type: wasm.ExternTypeFunc, Index: 0}},
 			}, api.CoreFeaturesV2
 		}
+	}
+	// A pointer chase with no counter, through a word that points at itself:
+	// (loop (local.set 0 (i32.load (local.get 0))) (br 0))
+	shapes["chase"] = func() (*wasm.Module, api.CoreFeatures) {
+		return &wasm.Module{
+			TypeSection:     []wasm.FunctionType{{}},
+			MemorySection:   []wasm.Memory{{Min: 1, Max: 1}},
+			FunctionSection: []wasm.Index{0},
+			CodeSection: []wasm.Code{{LocalTypes: []wasm.ValueType{wasm.ValueTypeI32}, Body: []byte{
+				wasm.OpcodeLoop, 0x40,
+				wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Load, 2, 0, wasm.OpcodeLocalSet, 0,
+				wasm.OpcodeBr, 0,
+				wasm.OpcodeEnd, wasm.OpcodeEnd,
+			}}},
+			ExportSection: []wasm.Export{{Name: "run", Type: wasm.ExternTypeFunc, Index: 0}},
+		}, api.CoreFeaturesV2
 	}
 	i32i32 := wasm.FunctionType{
 		Params: []wasm.ValueType{wasm.ValueTypeI32}, Results: []wasm.ValueType{wasm.ValueTypeI32},

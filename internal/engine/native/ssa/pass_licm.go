@@ -506,19 +506,31 @@ func (blk *basicBlock) pinnedConstLike(instr *Instruction) *Instruction {
 var hoistIntConsts = runtime.GOARCH == "arm64"
 
 // everyIteration reports whether blk, in the loop headed by header, runs on every iteration: it dominates
-// every block the loop branches back from, but for the path that yields to the runtime when it asks. A
+// every block the loop branches back from, but for the paths that check whether the runtime asks it to
+// yield, and yield, after a countdown or strip-mined stretch of iterations (see Countdown). A
 // constant used only in some of a dispatch loop's cases, kept in a register across the whole loop, costs
 // the other cases a register; one taking three instructions or more to make goes before the loop anyway,
 // and so does any constant of a loop of at most smallLoopBlocks blocks, which has no many cases.
 func (b *builder) everyIteration(blk, header *basicBlock) bool {
 	for _, p := range header.preds {
 		pred := p.blk
-		if !b.isDominatedBy(pred, header) || b.isDominatedBy(pred, blk) || pred.yields() {
+		if !b.isDominatedBy(pred, header) || b.isDominatedBy(pred, blk) || pred.yields() || b.checksPreempt(pred) {
 			continue
 		}
 		return false
 	}
 	return true
+}
+
+// checksPreempt reports whether blk ends by checking for preemption and jumping on: the refill of a
+// countdown, say.
+func (b *builder) checksPreempt(blk *basicBlock) bool {
+	jump := blk.currentInstr
+	if jump == nil || jump.opcode != OpcodeJump || jump.prev == nil || jump.prev.opcode != OpcodeBrnz {
+		return false
+	}
+	check := b.InstructionOfValue(jump.prev.v)
+	return check != nil && check.opcode == OpcodePreemptRequested
 }
 
 // multiInstructionConst reports whether the integer constant instr takes more than one instruction to

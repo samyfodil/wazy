@@ -101,6 +101,7 @@ func (c *Compiler) lowerSecondCopy(ctrl *controlFrame) bool {
 		ctrl.copy1Exit = builder.CurrentBlock()
 	}
 	builder.Seal(copy2)
+	ctrl.unrolled = true
 	state.ctrlPush(*ctrl)
 	c.switchTo(ctrl.originalStackLenWithoutParam, copy2)
 	state.pc = ctrl.bodyStart

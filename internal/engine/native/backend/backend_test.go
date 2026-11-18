@@ -503,28 +503,61 @@ L10:
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
 	mov x128?, x0
+	ldr x137?, [x21]
+	tbnz x137?, #63, L7
+L8 (SSA Block: blk8):
+	load_const_block_arg x132?, 0x4001
 L1 (SSA Block: blk1):
-	ldr x131?, [x21]
-	tbnz x131?, #63, L3
-L5 (SSA Block: blk5):
+	sub w134?, w132?, #0x1
+	cbz w134?, (L5)
 L4 (SSA Block: blk4):
+	mov x132?, x134?
 	b L1
-L3 (SSA Block: blk3):
+L5 (SSA Block: blk5):
+	ldr x138?, [x21]
+	tbnz x138?, #63, L6
+L9 (SSA Block: blk9):
+	load_const_block_arg x132?, 0x4001
+	b L1
+L6 (SSA Block: blk6):
 	yield x128?
-	b L4
+	load_const_block_arg x132?, 0x4001
+	b L1
+L7 (SSA Block: blk7):
+	yield x128?
+	load_const_block_arg x132?, 0x4001
+	b L1
 `,
 			afterFinalizeARM64: `
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	str xzr, [sp, #-0x10]!
-L1 (SSA Block: blk1):
 	ldr x8, [x21]
-	tbz x8, #63, #-0x4 (L1)
-L5 (SSA Block: blk5):
+	tbnz x8, #63, #0x38 (L7)
+L8 (SSA Block: blk8):
+	load_const_block_arg x8, 0x4001
+	movz w8, #0x4001, lsl 0
+L1 (SSA Block: blk1):
+	sub w8, w8, #0x1
+	cbnz w8, #-0x4 (L1)
 L4 (SSA Block: blk4):
-L3 (SSA Block: blk3):
+L5 (SSA Block: blk5):
+	ldr x8, [x21]
+	tbnz x8, #63, #0xc (L6)
+L9 (SSA Block: blk9):
+	load_const_block_arg x8, 0x4001
+	movz w8, #0x4001, lsl 0
+	b #-0x14 (L1)
+L6 (SSA Block: blk6):
 	yield x0
-	b #-0x18 (L1)
+	load_const_block_arg x8, 0x4001
+	movz w8, #0x4001, lsl 0
+	b #-0x2c (L1)
+L7 (SSA Block: blk7):
+	yield x0
+	load_const_block_arg x8, 0x4001
+	movz w8, #0x4001, lsl 0
+	b #-0x44 (L1)
 `,
 		},
 		{
@@ -533,42 +566,78 @@ L3 (SSA Block: blk3):
 L0 (SSA Block: blk0):
 	mov x128?, x0
 	mov x130?, x2
+	ldr x140?, [x21]
+	tbnz x140?, #63, L8
+L9 (SSA Block: blk9):
+	load_const_block_arg x134?, 0x2493
 L1 (SSA Block: blk1):
-	ldr x134?, [x21]
-	tbnz x134?, #63, L3
-L6 (SSA Block: blk6):
+	sub w136?, w134?, #0x1
+	cbz w136?, (L6)
 L4 (SSA Block: blk4):
-	orr w135?, wzr, #0x1
-	cbz w135?, (L5)
-L7 (SSA Block: blk7):
+	orr w141?, wzr, #0x1
+	cbnz w141?, L10
+	b L5
+L10 (SSA Block: blk10):
+	mov x134?, x136?
 	b L1
 L5 (SSA Block: blk5):
 	mov x0, x130?
 	ret
-L3 (SSA Block: blk3):
+L6 (SSA Block: blk6):
+	ldr x142?, [x21]
+	tbnz x142?, #63, L7
+L11 (SSA Block: blk11):
+	load_const_block_arg x134?, 0x2493
+	b L1
+L7 (SSA Block: blk7):
 	yield x128?
-	b L4
+	load_const_block_arg x134?, 0x2493
+	b L1
+L8 (SSA Block: blk8):
+	yield x128?
+	load_const_block_arg x134?, 0x2493
+	b L1
 `,
 			afterFinalizeARM64: `
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	str xzr, [sp, #-0x10]!
-L1 (SSA Block: blk1):
 	ldr x8, [x21]
-	tbnz x8, #63, #0x1c (L3)
-L6 (SSA Block: blk6):
+	tbnz x8, #63, #0x58 (L8)
+L9 (SSA Block: blk9):
+	load_const_block_arg x8, 0x2493
+	movz w8, #0x2493, lsl 0
+L1 (SSA Block: blk1):
+	sub w8, w8, #0x1
+	cbz w8, #0x24 L6
 L4 (SSA Block: blk4):
-	orr w8, wzr, #0x1
-	cbnz w8, #-0xc (L1)
-L7 (SSA Block: blk7):
+	orr w9, wzr, #0x1
+	cbnz w9, #-0xc (L1)
+	b #0x8 (L5)
+L10 (SSA Block: blk10):
+	b #-0x14 (L1)
 L5 (SSA Block: blk5):
 	mov x0, x2
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	ret
-L3 (SSA Block: blk3):
+L6 (SSA Block: blk6):
+	ldr x8, [x21]
+	tbnz x8, #63, #0xc (L7)
+L11 (SSA Block: blk11):
+	load_const_block_arg x8, 0x2493
+	movz w8, #0x2493, lsl 0
+	b #-0x34 (L1)
+L7 (SSA Block: blk7):
 	yield x0
-	b #-0x28 (L4)
+	load_const_block_arg x8, 0x2493
+	movz w8, #0x2493, lsl 0
+	b #-0x4c (L1)
+L8 (SSA Block: blk8):
+	yield x0
+	load_const_block_arg x8, 0x2493
+	movz w8, #0x2493, lsl 0
+	b #-0x64 (L1)
 `,
 		},
 		{
@@ -576,40 +645,78 @@ L3 (SSA Block: blk3):
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
 	mov x128?, x0
+	ldr x138?, [x21]
+	tbnz x138?, #63, L8
+L9 (SSA Block: blk9):
+	load_const_block_arg x132?, 0x2493
 L1 (SSA Block: blk1):
-	ldr x132?, [x21]
-	tbnz x132?, #63, L3
-L6 (SSA Block: blk6):
+	sub w134?, w132?, #0x1
+	cbz w134?, (L6)
 L4 (SSA Block: blk4):
-	orr w133?, wzr, #0x1
-	cbz w133?, (L5)
-L7 (SSA Block: blk7):
+	orr w139?, wzr, #0x1
+	cbnz w139?, L10
+	b L5
+L10 (SSA Block: blk10):
+	mov x132?, x134?
 	b L1
 L5 (SSA Block: blk5):
 	ret
-L3 (SSA Block: blk3):
+L6 (SSA Block: blk6):
+	ldr x140?, [x21]
+	tbnz x140?, #63, L7
+L11 (SSA Block: blk11):
+	load_const_block_arg x132?, 0x2493
+	b L1
+L7 (SSA Block: blk7):
 	yield x128?
-	b L4
+	load_const_block_arg x132?, 0x2493
+	b L1
+L8 (SSA Block: blk8):
+	yield x128?
+	load_const_block_arg x132?, 0x2493
+	b L1
 `,
 			afterFinalizeARM64: `
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	str xzr, [sp, #-0x10]!
-L1 (SSA Block: blk1):
 	ldr x8, [x21]
-	tbnz x8, #63, #0x18 (L3)
-L6 (SSA Block: blk6):
+	tbnz x8, #63, #0x5c (L8)
+L9 (SSA Block: blk9):
+	load_const_block_arg x8, 0x2493
+	movz w8, #0x2493, lsl 0
+L1 (SSA Block: blk1):
+	sub w8, w8, #0x1
+	cbz w8, #0x28 L6
 L4 (SSA Block: blk4):
-	orr w8, wzr, #0x1
-	cbnz w8, #-0xc (L1)
-L7 (SSA Block: blk7):
+	orr w9, wzr, #0x1
+	cbnz w9, #-0xc (L1)
+	add sp, sp, #0x10
+	ldr x30, [sp], #0x10
+	ret
+L10 (SSA Block: blk10):
+	b #-0x1c (L1)
 L5 (SSA Block: blk5):
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	ret
-L3 (SSA Block: blk3):
+L6 (SSA Block: blk6):
+	ldr x8, [x21]
+	tbnz x8, #63, #0xc (L7)
+L11 (SSA Block: blk11):
+	load_const_block_arg x8, 0x2493
+	movz w8, #0x2493, lsl 0
+	b #-0x38 (L1)
+L7 (SSA Block: blk7):
 	yield x0
-	b #-0x24 (L4)
+	load_const_block_arg x8, 0x2493
+	movz w8, #0x2493, lsl 0
+	b #-0x50 (L1)
+L8 (SSA Block: blk8):
+	yield x0
+	load_const_block_arg x8, 0x2493
+	movz w8, #0x2493, lsl 0
+	b #-0x68 (L1)
 `,
 		},
 		{
@@ -781,41 +888,77 @@ L4 (SSA Block: blk4):
 L0 (SSA Block: blk0):
 	mov x128?, x0
 	mov x130?, x2
+	ldr x139?, [x21]
+	tbnz x139?, #63, L9
+L10 (SSA Block: blk10):
+	load_const_block_arg x133?, 0x1c72
 L1 (SSA Block: blk1):
-	ldr x133?, [x21]
-	tbnz x133?, #63, L3
-L7 (SSA Block: blk7):
+	sub w135?, w133?, #0x1
+	cbz w135?, (L7)
 L4 (SSA Block: blk4):
-	cbz w130?, (L6)
-L8 (SSA Block: blk8):
+	cbnz w130?, L11
+	b L6
+L11 (SSA Block: blk11):
+	mov x133?, x135?
 	b L1
 L6 (SSA Block: blk6):
-	mov x132?, xzr
-	mov x0, x132?
+	mov x136?, xzr
+	mov x0, x136?
 	ret
-L3 (SSA Block: blk3):
+L7 (SSA Block: blk7):
+	ldr x140?, [x21]
+	tbnz x140?, #63, L8
+L12 (SSA Block: blk12):
+	load_const_block_arg x133?, 0x1c72
+	b L1
+L8 (SSA Block: blk8):
 	yield x128?
-	b L4
+	load_const_block_arg x133?, 0x1c72
+	b L1
+L9 (SSA Block: blk9):
+	yield x128?
+	load_const_block_arg x133?, 0x1c72
+	b L1
 `,
 			afterFinalizeARM64: `
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	str xzr, [sp, #-0x10]!
-L1 (SSA Block: blk1):
 	ldr x8, [x21]
-	tbnz x8, #63, #0x18 (L3)
-L7 (SSA Block: blk7):
+	tbnz x8, #63, #0x54 (L9)
+L10 (SSA Block: blk10):
+	load_const_block_arg x8, 0x1c72
+	movz w8, #0x1c72, lsl 0
+L1 (SSA Block: blk1):
+	sub w8, w8, #0x1
+	cbz w8, #0x20 L7
 L4 (SSA Block: blk4):
 	cbnz w2, #-0x8 (L1)
-L8 (SSA Block: blk8):
+	b #0x8 (L6)
+L11 (SSA Block: blk11):
+	b #-0x10 (L1)
 L6 (SSA Block: blk6):
 	mov x0, xzr
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	ret
-L3 (SSA Block: blk3):
+L7 (SSA Block: blk7):
+	ldr x8, [x21]
+	tbnz x8, #63, #0xc (L8)
+L12 (SSA Block: blk12):
+	load_const_block_arg x8, 0x1c72
+	movz w8, #0x1c72, lsl 0
+	b #-0x30 (L1)
+L8 (SSA Block: blk8):
 	yield x0
-	b #-0x24 (L4)
+	load_const_block_arg x8, 0x1c72
+	movz w8, #0x1c72, lsl 0
+	b #-0x48 (L1)
+L9 (SSA Block: blk9):
+	yield x0
+	load_const_block_arg x8, 0x1c72
+	movz w8, #0x1c72, lsl 0
+	b #-0x60 (L1)
 `,
 		},
 		{
@@ -825,34 +968,58 @@ L3 (SSA Block: blk3):
 L0 (SSA Block: blk0):
 	mov x128?, x0
 	mov x130?, x2
-	mov x131?, x130?
+	ldr x140?, [x21]
+	tbnz x140?, #63, L9
+L10 (SSA Block: blk10):
+	mov x133?, x130?
+	load_const_block_arg x134?, 0x1112
 L1 (SSA Block: blk1):
-	ldr x134?, [x21]
-	tbnz x134?, #63, L3
-L7 (SSA Block: blk7):
+	sub w136?, w134?, #0x1
+	cbz w136?, (L7)
 L4 (SSA Block: blk4):
-	cbnz w131?, L8
+	cbnz w133?, L11
 	b L6
-L8 (SSA Block: blk8):
+L11 (SSA Block: blk11):
 	ret
 L6 (SSA Block: blk6):
-	load_const_block_arg x131?, 0x1
+	mov x134?, x136?
+	load_const_block_arg x133?, 0x1
 	b L1
-L3 (SSA Block: blk3):
+L7 (SSA Block: blk7):
+	ldr x141?, [x21]
+	tbnz x141?, #63, L8
+L12 (SSA Block: blk12):
+	mov x142?, x133?
+	mov x133?, x142?
+	load_const_block_arg x134?, 0x1112
+	b L1
+L8 (SSA Block: blk8):
 	yield x128?
-	b L4
+	mov x143?, x133?
+	mov x133?, x143?
+	load_const_block_arg x134?, 0x1112
+	b L1
+L9 (SSA Block: blk9):
+	yield x128?
+	mov x133?, x130?
+	load_const_block_arg x134?, 0x1112
+	b L1
 `,
 			afterFinalizeARM64: `
 L0 (SSA Block: blk0):
 	stp x30, xzr, [sp, #-0x10]!
 	str xzr, [sp, #-0x10]!
-L1 (SSA Block: blk1):
 	ldr x8, [x21]
-	tbnz x8, #63, #0x1c (L3)
-L7 (SSA Block: blk7):
+	tbnz x8, #63, #0x50 (L9)
+L10 (SSA Block: blk10):
+	load_const_block_arg x8, 0x1112
+	movz w8, #0x1112, lsl 0
+L1 (SSA Block: blk1):
+	sub w8, w8, #0x1
+	cbz w8, #0x1c L7
 L4 (SSA Block: blk4):
 	cbz w2, #0x10 L6
-L8 (SSA Block: blk8):
+L11 (SSA Block: blk11):
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	ret
@@ -860,9 +1027,23 @@ L6 (SSA Block: blk6):
 	load_const_block_arg x2, 0x1
 	orr w2, wzr, #0x1
 	b #-0x1c (L1)
-L3 (SSA Block: blk3):
+L7 (SSA Block: blk7):
+	ldr x8, [x21]
+	tbnz x8, #63, #0xc (L8)
+L12 (SSA Block: blk12):
+	load_const_block_arg x8, 0x1112
+	movz w8, #0x1112, lsl 0
+	b #-0x2c (L1)
+L8 (SSA Block: blk8):
 	yield x0
-	b #-0x28 (L4)
+	load_const_block_arg x8, 0x1112
+	movz w8, #0x1112, lsl 0
+	b #-0x44 (L1)
+L9 (SSA Block: blk9):
+	yield x0
+	load_const_block_arg x8, 0x1112
+	movz w8, #0x1112, lsl 0
+	b #-0x5c (L1)
 `,
 		},
 		{

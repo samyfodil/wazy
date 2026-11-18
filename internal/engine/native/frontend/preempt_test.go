@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -165,12 +166,29 @@ func TestPreemptCheckPlacement(t *testing.T) {
 			params: []wasm.ValueType{i32},
 			body: []byte{
 				wasm.OpcodeBlock, 0x40, wasm.OpcodeNop,
-				wasm.OpcodeLoop, 0x40, wasm.OpcodeLocalGet, 0, wasm.OpcodeBrIf, 0, wasm.OpcodeEnd,
+				wasm.OpcodeLoop, 0x40,
+				wasm.OpcodeLocalGet, 0, wasm.OpcodeIf, 0x40, wasm.OpcodeCall, g, wasm.OpcodeEnd,
+				wasm.OpcodeLocalGet, 0, wasm.OpcodeBrIf, 0,
+				wasm.OpcodeEnd,
 				wasm.OpcodeEnd,
 				wasm.OpcodeLocalGet, 0, wasm.OpcodeCall, self,
 				wasm.OpcodeEnd,
 			},
 			kept: 1,
+		},
+		{
+			// A loop that counts down to its check makes it only once in so many
+			// iterations, its refill's, and counts on the entry check for its first.
+			name:   "leading countdown loop counts on the entry check",
+			params: []wasm.ValueType{i32},
+			body: []byte{
+				wasm.OpcodeBlock, 0x40, wasm.OpcodeNop,
+				wasm.OpcodeLoop, 0x40, wasm.OpcodeLocalGet, 0, wasm.OpcodeBrIf, 0, wasm.OpcodeEnd,
+				wasm.OpcodeEnd,
+				wasm.OpcodeLocalGet, 0, wasm.OpcodeCall, self,
+				wasm.OpcodeEnd,
+			},
+			kept: 1, entry: true,
 		},
 		{
 			// Every way round the outer loop goes through the inner loop's header,
@@ -669,4 +687,82 @@ func TestPreemptCheckCounterPastJoin(t *testing.T) {
 	// every iteration, it would make one at its header and none else.
 	text := lowerLast(t, m, api.CoreFeaturesV2)
 	require.Equal(t, 2, strings.Count(text, "= PreemptRequested\n"), text)
+}
+
+// A loop with no counter to test counts down to its check: it enters the loop
+// with as many iterations as keep the code it runs between two checks within
+// preemptBudget, one more than that being the count its refill resets to. A body
+// too long for that to be worth a register, and a loop in another, keep their
+// full checks.
+func TestPreemptCheckCountdown(t *testing.T) {
+	// short is function 0, and big, a call to which runs most of the budget, is 1.
+	const short, big = 0, 1
+	// chase follows local 0 through memory until it is zero: no counter.
+	chase := func(extra ...byte) []byte {
+		b := append([]byte{wasm.OpcodeLoop, 0x40}, extra...)
+		return append(b,
+			wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Load, 2, 0, wasm.OpcodeLocalTee, 0,
+			wasm.OpcodeBrIf, 0,
+			wasm.OpcodeEnd, wasm.OpcodeEnd)
+	}
+	// nest puts the loop of body, a function body, in a loop of its own.
+	nest := func(body []byte) []byte {
+		b := append([]byte{wasm.OpcodeLoop, 0x40}, body[:len(body)-1]...)
+		return append(b, wasm.OpcodeEnd, wasm.OpcodeEnd)
+	}
+	for _, tc := range []struct {
+		name   string
+		body   []byte
+		unroll bool
+		calls  bool
+		callee int // whose work an iteration adds, if it calls
+		full   bool
+	}{
+		{name: "a pointer chase", body: chase()},
+		{name: "a pointer chase unrolled", body: chase(), unroll: true},
+		{name: "a short call", body: chase(wasm.OpcodeCall, short), unroll: true, calls: true, callee: short},
+		{name: "a call too long", body: chase(wasm.OpcodeCall, big), calls: true, callee: big, full: true},
+		{name: "a loop in another", body: nest(chase(wasm.OpcodeLocalGet, 0, wasm.OpcodeBrIf, 1)), full: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &wasm.Module{
+				TypeSection:     []wasm.FunctionType{{}, {Params: []wasm.ValueType{wasm.ValueTypeI32}, ParamNumInUint64: 1}},
+				MemorySection:   []wasm.Memory{{Min: 1, Max: 1}},
+				FunctionSection: []wasm.Index{0, 0, 1},
+				CodeSection: []wasm.Code{
+					{Body: []byte{wasm.OpcodeNop, wasm.OpcodeEnd}},
+					{Body: append(slices.Repeat([]byte{wasm.OpcodeNop}, preemptBudget/4), wasm.OpcodeEnd)},
+					{Body: tc.body},
+				},
+			}
+			require.NoError(t, m.Validate(api.CoreFeaturesV2))
+			b := ssa.NewBuilder()
+			offset := nativeapi.NewModuleContextOffsetData(m, false)
+			fc := NewFrontendCompiler(m, b, &offset, false, false)
+			fc.SetUnrollLoops(tc.unroll)
+			fc.Init(2, 1, &m.TypeSection[1], nil, tc.body, false, 0)
+			fc.LowerToSSA()
+			ir := fc.formatBuilder()
+
+			work := uint64(len(tc.body) - 2) // from the loop opcode to its end
+			if tc.calls {
+				work += uint64(m.FunctionCallWork[tc.callee])
+			}
+			if tc.unroll && !tc.calls { // a loop that calls is not unrolled
+				work *= 2
+			}
+			period := preemptBudget / work
+			if tc.full {
+				require.False(t, strings.Contains(ir, "0xffffffff"), ir)
+				require.NotEqual(t, 0, strings.Count(ir, "= PreemptRequested\n"), ir)
+				return
+			}
+			reset := fmt.Sprintf("Iconst_32 %#x\n", period+1)
+			// The entry and the refill each pass the count on.
+			require.Equal(t, 2, strings.Count(ir, reset), ir)
+			require.Equal(t, 1, strings.Count(ir, "Iconst_32 0xffffffff\n"), ir)
+			// The refill's, and the check on entry.
+			require.Equal(t, 2, strings.Count(ir, "= PreemptRequested\n"), ir)
+		})
+	}
 }

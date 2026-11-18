@@ -98,6 +98,8 @@ type (
 		copy2, copy1Exit   ssa.BasicBlock
 		bodyStart          int
 		vecSums, ehEntries int
+		// unrolled is set once the second copy is being lowered, so that an iteration runs the body twice.
+		unrolled bool
 		// landingBlk and catches are a controlFrameKindTryTableWithCatch
 		// frame's landing pad and catch clauses; see lowerCatchLanding.
 		landingBlk ssa.BasicBlock
@@ -4636,7 +4638,8 @@ func (c *Compiler) emitPreemptCheck() (slow ssa.BasicBlock, check *ssa.Instructi
 }
 
 // stripMineMaxBody is the largest loop body, in bytes of wasm, that is strip-mined
-// rather than given a masked check. The masked test is one fused uop an iteration,
+// rather than given a masked check, or counted down to its check rather than given a
+// full one (see countdown). The masked test is one fused uop an iteration,
 // a share of the loop that shrinks as the body grows, while the limit a
 // strip-mined loop carries takes a register for the whole loop, which a large
 // body is likelier to be short of. arm64 has registers to spare, and its masked
@@ -4791,7 +4794,9 @@ func (c *Compiler) callYields(fnIndex uint32) bool {
 // the time the loop pays nothing. Otherwise the check first tests w bits of the
 // counter, which an odd step leaves all zero once in every 2^w iterations, so the
 // full check runs that rarely and the rest of the time the loop pays one register
-// test; w is as large as keeps 2^w iterations within the budget. The body counts
+// test; w is as large as keeps 2^w iterations within the budget. A loop with no
+// counter, or none with such bits, counts down to its check instead (see
+// countdown). The body counts
 // the most code each call and bulk operation in it runs (see addLoopWork); inner
 // loops, and calls and bulk operations whose work is unbounded, are excluded,
 // since they leave an iteration's length unbounded. Each of these but the
@@ -4800,11 +4805,15 @@ func (c *Compiler) callYields(fnIndex uint32) bool {
 // check.
 func (c *Compiler) tunePreemptCheck(ctrl *controlFrame) {
 	builder := c.ssaBuilder
+	body := uint64(max(c.loweringState.pc-ctrl.loopStart, 1)) + ctrl.work
+	if ctrl.unrolled {
+		body *= 2
+	}
 	lc, ok := builder.FindLoopCounter(ctrl.blk, ctrl.preheader)
 	if !ok {
+		c.countdown(ctrl, body)
 		return
 	}
-	body := uint64(max(c.loweringState.pc-ctrl.loopStart, 1)) + ctrl.work
 	if trips, bounded := builder.TripBound(lc); bounded && trips <= preemptBudget/body && (trips <= uncheckedTripsMax || c.checkOnEntry(ctrl, trips*body)) {
 		ctrl.preempt.ElidePreemptCheck()
 		return
@@ -4819,6 +4828,7 @@ func (c *Compiler) tunePreemptCheck(ctrl *controlFrame) {
 	mask := ssa.MaskedCheckBits(lc, bits.Len64(preemptBudget/body)-1)
 	switch {
 	case mask == 0:
+		c.countdown(ctrl, body)
 		return
 	case builder.MaskedCheckOnEntry(lc, mask):
 		ctrl.checkedOnEntry = true
@@ -4827,6 +4837,26 @@ func (c *Compiler) tunePreemptCheck(ctrl *controlFrame) {
 	}
 	ctrl.preempt.MaskPreemptCheck(lc.Param, mask)
 	builder.ReturnToHeader(ctrl.checkSlow, ctrl.blk)
+}
+
+// countdown makes the check of a loop that tunePreemptCheck finds no counter to test run only once
+// every so many iterations, as many as keep body, the most code an iteration runs, within
+// preemptBudget between two checks (see ssa.Builder.Countdown). Its first check comes as many in, so
+// it checks on entry too (see checkOnEntry). The count takes a register for the whole loop, which a
+// body larger than stripMineMaxBody is likelier to be short of, while its check is a smaller share of
+// it. A loop in another is left its full check: entered anew each time round that one, it would pay
+// on each entry for a count it seldom runs down, short as such inner loops often are (the failure
+// links of a string search, say).
+func (c *Compiler) countdown(ctrl *controlFrame, body uint64) {
+	period := preemptBudget / body
+	if body > stripMineMaxBody || c.loweringState.loops > 0 ||
+		!c.ssaBuilder.Countdown(ctrl.blk, ctrl.preheader, ctrl.checkSlow, period, c.emitCheckModuleExitCodeCallTo) {
+		return
+	}
+	ctrl.preempt.ElidePreemptCheck()
+	if !c.checkOnEntry(ctrl, period*body) {
+		panic("BUG: Countdown left no preheader to check in")
+	}
 }
 
 // uncheckedTripsMax is the most iterations a loop runs with no check at all, not

@@ -425,17 +425,7 @@ func passRemoveElidedPreemptChecks(b *builder) {
 		blk.removeInstruction(br)
 		slow := b.basicBlock(BasicBlockID(br.rValue))
 		removeEdge(blk, slow, br)
-		if len(slow.preds) == 0 {
-			for _, succ := range slow.success {
-				for i := range succ.preds {
-					if succ.preds[i].blk == slow {
-						succ.preds = append(succ.preds[:i], succ.preds[i+1:]...)
-						break
-					}
-				}
-			}
-			slow.success = slow.success[:0]
-		}
+		detachDead(slow)
 	}
 }
 
