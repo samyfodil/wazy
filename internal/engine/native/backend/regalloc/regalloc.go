@@ -144,6 +144,9 @@ type (
 		outPending bool
 		outBlk     B
 		outF       F
+		// distPending is set while computeNextUseDistances has yet to run for the function being
+		// allocated: it runs when a distance is first needed, and many functions never need one.
+		distPending bool
 		// nextUseAfter is parallel to useBuf: for each use, the program counter of the same value's next
 		// use in the block, programCounterLiveOut if it has none but stays live, or -1 if it dies there.
 		nextUseAfter []programCounter
@@ -628,7 +631,7 @@ func (a *Allocator[I, B, F]) DoAllocation(f F) {
 	a.livenessAnalysis(f)
 	a.propagateCrossings()
 	a.computeLoopClobbers()
-	a.computeNextUseDistances(f)
+	a.distPending = true
 	a.alloc(f)
 	a.determineCalleeSavedRealRegs(f)
 }
@@ -1652,6 +1655,7 @@ func (a *Allocator[I, B, F]) Reset() {
 	var nilB B
 	var nilF F
 	a.outPending, a.outBlk, a.outF = false, nilB, nilF
+	a.distPending = false
 }
 
 // computeNextUses fills nextUseAfter for the block being allocated, and leaves each value it uses
@@ -1856,6 +1860,13 @@ func (a *Allocator[I, B, F]) evictionCost(vs *vrState[I, B, F], r RealReg) int64
 // for the first eviction to need them. It runs before anything moves the stamp on, so that they come out
 // as they would have where allocBlock started.
 func (a *Allocator[I, B, F]) settleOut() {
+	if a.distPending {
+		a.distPending = false
+		a.computeNextUseDistances(a.outF)
+		// That moved the stamp on, so the live-outs' distances take a fresh one.
+		a.stamp++
+		a.outStamp = a.stamp
+	}
 	if a.outPending {
 		a.outPending = false
 		a.nearestAfter(a.outF, a.outBlk, a.getOrAllocateBlockState(a.outBlk.ID()))
