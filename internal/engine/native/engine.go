@@ -952,7 +952,7 @@ func (e *engine) compileHostModule(ctx context.Context, module *wasm.Module, lis
 		if err := be.Finalize(ctx); err != nil {
 			return nil, err
 		}
-		body := be.TakeBuf() // take ownership instead of cloning; be allocates fresh next iteration.
+		body := be.TakeBuf()
 
 		if nativeapi.PerfMapEnabled {
 			name := module.FunctionDefinition(wasm.Index(i)).DebugName()
