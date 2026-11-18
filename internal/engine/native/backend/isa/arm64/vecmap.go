@@ -65,6 +65,7 @@ func (m *machine) lowerVecMap(instr *ssa.Instruction) {
 	}
 	vm := m.allocateInstr()
 	vm.kind = vecMap
+	m.hasVecMaps = true
 	vm.u1 = uint64(n) | uint64(len(prog.Reduces))<<32 | uint64(prog.Ptrs)<<40
 	vm.u2 = mask
 	m.insert(vm)
@@ -115,6 +116,9 @@ func vecArrangementOf(w uint8) vecArrangement {
 
 // expandVecMaps replaces each vecMap with its loop.
 func (m *machine) expandVecMaps() {
+	if !m.hasVecMaps {
+		return
+	}
 	for cur := m.rootInstr; cur != nil; cur = cur.next {
 		if cur.kind == vecMap {
 			cur = m.expandVecMap(cur)

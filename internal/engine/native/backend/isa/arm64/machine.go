@@ -64,9 +64,8 @@ type (
 		// condBrRelocs holds the conditional branches which need offset relocation.
 		condBrRelocs []condBrReloc
 
-		// threadTargets and threadBegins are threadJumps' scratch.
+		// threadTargets is threadJumps' scratch.
 		threadTargets []label
-		threadBegins  map[*instruction]label
 		// threadJumpsBuf is threadJumps' scratch.
 		threadJumpsBuf, threadCondJumpsBuf []*instruction
 		threadReferenced                   []bool
@@ -144,6 +143,8 @@ type (
 		hasEHContext bool
 
 		regAllocStarted bool
+		// hasVecMaps is set once the function being compiled has a vecMap for expandVecMaps to expand.
+		hasVecMaps bool
 	}
 
 	addend32 struct {
@@ -218,7 +219,6 @@ func NewBackend() backend.Machine {
 	m := &machine{
 		spillSlots:        make(map[regalloc.VRegID]int64),
 		remat:             map[regalloc.VRegID]uint64{},
-		threadBegins:      map[*instruction]label{},
 		regAlloc:          regalloc.NewAllocator[*instruction, *labelPosition, *regAllocFn](regInfo),
 		amodePool:         nativeapi.NewPool[addressMode](resetAddressMode),
 		instrPool:         nativeapi.NewPool[instruction](resetInstruction),
@@ -357,6 +357,7 @@ func (m *machine) Reset() {
 	m.clobberedRegs = m.clobberedRegs[:0]
 	m.regAllocStarted = false
 	m.hasEHContext = false
+	m.hasVecMaps = false
 	m.regAlloc.Reset()
 	m.spillSlotSize = 0
 	m.unresolvedAddressModes = m.unresolvedAddressModes[:0]

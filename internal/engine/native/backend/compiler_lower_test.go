@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -165,4 +166,40 @@ func TestCompiler_InitModule(t *testing.T) {
 	require.Equal(t, 2, len(abi.Args))
 	require.Equal(t, 1, len(abi.Rets))
 	require.Equal(t, ssa.TypeF64, abi.Args[0].Type)
+}
+
+func TestCompiler_TakeBuf(t *testing.T) {
+	c := newCompiler(context.Background(), &mockMachine{}, ssa.NewBuilder())
+	emit := func(n int, b byte) []byte {
+		c.buf = c.buf[:0] // As Init does.
+		for range n {
+			c.EmitByte(b)
+		}
+		return c.TakeBuf()
+	}
+
+	first := emit(10, 1)
+	second := emit(20, 2)
+	require.Equal(t, bytes.Repeat([]byte{1}, 10), first)
+	require.Equal(t, bytes.Repeat([]byte{2}, 20), second)
+	// Both come from the same chunk, and appending to one does not write over the other.
+	require.Equal(t, &c.bodies[0], &first[0])
+	require.Equal(t, 10, cap(first))
+	first = append(first, 9)
+	require.Equal(t, bytes.Repeat([]byte{2}, 20), second)
+
+	// A large body has an allocation of its own, which the compiler does not keep.
+	large := emit(bodiesChunk/4+1, 3)
+	require.Equal(t, bytes.Repeat([]byte{3}, bodiesChunk/4+1), large)
+	require.Equal(t, 30, len(c.bodies))
+
+	// A chunk that runs out is replaced, leaving what it holds as it was.
+	var taken [][]byte
+	for i := range 2 * bodiesChunk / (bodiesChunk / 4) {
+		taken = append(taken, emit(bodiesChunk/4, byte(i)))
+	}
+	for i, b := range taken {
+		require.Equal(t, bytes.Repeat([]byte{byte(i)}, bodiesChunk/4), b)
+	}
+	require.Equal(t, bytes.Repeat([]byte{1}, 10), first[:10])
 }

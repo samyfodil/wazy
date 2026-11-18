@@ -115,7 +115,7 @@ type (
 		// that use vrState scratch. See computeNextUseDistances.
 		firstUseBuf []int32
 		distBuf     []int32
-		nextUseWork []B
+		nextUseWork []edge[I, B, F]
 		stamp       int32
 		// outStamp and blockLen are, for the block being allocated, the stamp of its live-outs' distances
 		// and how many instructions it has. See evictionCost.
@@ -131,10 +131,34 @@ type (
 		// spills collects the vrStates that recordReload marked spilled, so that scheduleSpills does not
 		// have to rescan every VRegID the function allocated to find the few percent that were.
 		spills []*vrState[I, B, F]
+		// edges holds, for each block edgesOf was asked about, its successors as f.Succ gives them and then
+		// its predecessors as f.Pred does, each with its blockState: both go through the backend's block
+		// wrappers on every call, and the passes over the CFG ask for the same edges over and over.
+		edges     []edge[I, B, F]
+		edgeStack []edge[I, B, F]
+		// instrs records, for each block from instrsBegin, what livenessAnalysis found of its instructions,
+		// from the last: what allocBlock's first walk needs, without asking the instructions again. Each
+		// one's uses end at usesEnd in instrUses.
+		instrs    []instrRecord
+		instrUses []VReg
 
 		// Following two fields are updated while iterating the blocks in the reverse postorder.
 		state       state[I, B, F]
 		blockStates nativeapi.IDedPool[blockState[I, B, F]]
+	}
+
+	// instrRecord is what livenessAnalysis records of an instruction: whether it is a call, and an
+	// indirect one, and whether it is a copy, defining def.
+	instrRecord struct {
+		usesEnd              int32
+		call, indirect, copy bool
+		def                  VReg
+	}
+
+	// edge is a block at the other end of an edge, nil for the return block, and its blockState.
+	edge[I Instr, B Block[I], F Function[I, B]] struct {
+		blk B
+		st  *blockState[I, B, F]
 	}
 
 	// _copy represents a source and destination pair of a copy instruction.
@@ -174,8 +198,16 @@ type (
 		distBegin int32
 		// queued is whether computeNextUseDistances has the block to visit again.
 		queued bool
+		// depth is the block's loop depth, from loopDepth, once computeNextUseDistances has run.
+		depth uint8
 		// instrCount is how many instructions the block has.
 		instrCount int32
+		// instrsBegin and instrsEnd delimit the block's records in Allocator.instrs, whose uses start at
+		// instrUsesBegin in Allocator.instrUses.
+		instrsBegin, instrsEnd, instrUsesBegin int32
+		// edgesBegin indexes Allocator.edges: the block's nSucc successors, then its nPred predecessors.
+		// nSucc is -1 until edgesOf records them.
+		edgesBegin, nSucc, nPred int32
 		// seen is true if the block is visited during the liveness analysis.
 		seen bool
 		// visited is true if the block is visited during the allocation phase.
@@ -505,7 +537,31 @@ func resetBlockState[I Instr, B Block[I], F Function[I, B]](b *blockState[I, B, 
 	b.startFromPredIndex = -1
 	b.liveInsBegin, b.liveInsEnd = 0, 0
 	b.loopLiveInsBegin, b.loopLiveInsEnd = 0, 0
-	b.distBegin, b.instrCount = 0, 0
+	b.distBegin, b.instrCount, b.depth = 0, 0, 0
+	b.nSucc = -1
+}
+
+// edgesOf returns the successors and the predecessors of blk, whose blockState is info.
+func (a *Allocator[I, B, F]) edgesOf(f F, blk B, info *blockState[I, B, F]) (succs, preds []edge[I, B, F]) {
+	if info.nSucc < 0 {
+		var nilBlk B
+		info.edgesBegin = int32(len(a.edges))
+		ns, np := blk.Succs(), blk.Preds()
+		for i := 0; i < ns; i++ {
+			e := edge[I, B, F]{blk: f.Succ(blk, i)}
+			if e.blk != nilBlk {
+				e.st = a.getOrAllocateBlockState(e.blk.ID())
+			}
+			a.edges = append(a.edges, e)
+		}
+		for i := 0; i < np; i++ {
+			p := f.Pred(blk, i)
+			a.edges = append(a.edges, edge[I, B, F]{blk: p, st: a.getOrAllocateBlockState(p.ID())})
+		}
+		info.nSucc, info.nPred = int32(ns), int32(np)
+	}
+	b, m := info.edgesBegin, info.edgesBegin+info.nSucc
+	return a.edges[b:m:m], a.edges[m : m+info.nPred : m+info.nPred]
 }
 
 // liveIns returns the block's own live-in set.
@@ -528,6 +584,7 @@ func (b *blockState[I, B, F]) dump(a *RegisterInfo) {
 
 // DoAllocation performs register allocation on the given Function.
 func (a *Allocator[I, B, F]) DoAllocation(f F) {
+	a.edges = a.edges[:0]
 	a.computeLoopDepths(f)
 	a.livenessAnalysis(f)
 	a.propagateCrossings()
@@ -572,6 +629,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 
 	a.liveInsBuf = a.liveInsBuf[:0]
 	a.firstUseBuf = a.firstUseBuf[:0]
+	a.instrs, a.instrUses = a.instrs[:0], a.instrUses[:0]
 	a.feeders = a.feeders[:0]
 
 	for i := range s.realRegStates {
@@ -599,15 +657,12 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 			flagDeleted = false
 			flagLive    = true
 		)
-		ns := blk.Succs()
-		for i := 0; i < ns; i++ {
-			succ := f.Succ(blk, i)
+		succs, _ := a.edgesOf(f, blk, info)
+		for _, e := range succs {
+			succ, succInfo := e.blk, e.st
 			if succ == nilBlk {
 				continue
 			}
-
-			succID := succ.ID()
-			succInfo := a.getOrAllocateBlockState(succID)
 			if !succInfo.seen { // This means the back edge.
 				continue
 			}
@@ -624,21 +679,27 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 
 		var n int32
 		var clobbers RegSet
+		info.instrsBegin, info.instrUsesBegin = int32(len(a.instrs)), int32(len(a.instrUses))
 		for instr := blk.InstrRevIteratorBegin(); instr != nilInstr; instr = blk.InstrRevIteratorNext() {
 			n++
-			if instr.IsCopy() {
-				a.recordFeed(instr)
-			}
+			isCopy := instr.IsCopy()
 
 			var use, def VReg
 			var defIsPhi bool
-			call := instr.IsCall() || instr.IsIndirectCall()
+			indirect := instr.IsIndirectCall()
+			call := instr.IsCall() || indirect
 			if call {
 				clobbers |= a.regInfo.CallerSavedRegisters
 			}
 			calls = calls || call || instr.ClobbersAllRegisters()
 			var fixed RegSet
-			for _, def = range instr.Defs(&a.vs) {
+			defs := instr.Defs(&a.vs)
+			rec := instrRecord{call: call, indirect: indirect, copy: isCopy}
+			if isCopy {
+				rec.def = defs[0]
+			}
+			ndefs := len(defs)
+			for _, def = range defs {
 				if def.IsRealReg() {
 					fixed = fixed.add(def.RealReg())
 				}
@@ -652,14 +713,15 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 			clobbers |= fixed
 			// A copy into a fixed register sets up the instruction after it, a call's arguments say, which
 			// is the one that counts.
-			if fixed != 0 && !call && !instr.IsCopy() {
+			if fixed != 0 && !call && !isCopy {
 				for _, st := range a.ss {
 					if st.spilled == flagLive { //nolint:gosimple
 						st.crosses |= fixed
 					}
 				}
 			}
-			for _, use = range instr.Uses(&a.vs) {
+			uses := instr.Uses(&a.vs)
+			for _, use = range uses {
 				if !use.IsRealReg() {
 					st := s.getOrAllocateVRegState(use)
 					st.firstUse, st.firstUseBlk = n, int32(blkID)
@@ -670,6 +732,12 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 					}
 				}
 			}
+			if isCopy {
+				a.recordFeed(rec.def, ndefs, uses)
+			}
+			a.instrUses = append(a.instrUses, uses...)
+			rec.usesEnd = int32(len(a.instrUses))
+			a.instrs = append(a.instrs, rec)
 
 			if defIsPhi {
 				if use.Valid() && use.IsRealReg() {
@@ -680,6 +748,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 		}
 
 		info.instrCount = n
+		info.instrsEnd = int32(len(a.instrs))
 		for int(blkID) >= len(a.blockClobbers) {
 			a.blockClobbers = append(a.blockClobbers, 0)
 		}
@@ -833,20 +902,18 @@ func (a *Allocator[I, B, F]) finalizeStartReg(f F, blk B) {
 	s.currentBlockID = bID
 	a.updateLiveInVRState(currentBlkState)
 
-	preds := blk.Preds()
+	_, preds := a.edgesOf(f, blk, currentBlkState)
 	var predState *blockState[I, B, F]
-	switch preds {
+	switch len(preds) {
 	case 0: // This is the entry block.
 	case 1:
-		predID := f.Pred(blk, 0).ID()
-		predState = a.getOrAllocateBlockState(predID)
+		predState = preds[0].st
 		currentBlkState.startFromPredIndex = 0
 	default:
 		// TODO: there should be some better heuristic to choose the predecessor.
-		for i := 0; i < preds; i++ {
-			predID := f.Pred(blk, i).ID()
-			if _predState := a.getOrAllocateBlockState(predID); _predState.visited {
-				predState = _predState
+		for i, p := range preds {
+			if p.st.visited {
+				predState = p.st
 				currentBlkState.startFromPredIndex = i
 				break
 			}
@@ -863,11 +930,11 @@ func (a *Allocator[I, B, F]) finalizeStartReg(f F, blk B) {
 	} else {
 		if nativeapi.RegAllocLoggingEnabled {
 			fmt.Printf("allocating blk%d starting from blk%d (on index=%d) \n",
-				bID, f.Pred(blk, currentBlkState.startFromPredIndex).ID(), currentBlkState.startFromPredIndex)
+				bID, preds[currentBlkState.startFromPredIndex].blk.ID(), currentBlkState.startFromPredIndex)
 		}
 		s.resetAt(predState)
 		if blk.LoopHeader() {
-			a.preloadLoopLiveIns(f, f.Pred(blk, currentBlkState.startFromPredIndex), blk, currentBlkState, a.loopClobbers[int32(bID)])
+			a.preloadLoopLiveIns(f, preds[currentBlkState.startFromPredIndex].blk, blk, currentBlkState, a.loopClobbers[int32(bID)])
 		}
 	}
 
@@ -905,12 +972,19 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 	a.callPCs = a.callPCs[:0]
 	var pc programCounter
 	var nilInstr I
-	for instr := blk.InstrIteratorBegin(); instr != nilInstr; instr = blk.InstrIteratorNext() {
-		if instr.IsCall() || instr.IsIndirectCall() {
+	// Liveness recorded the block's instructions from the last; nothing has changed them since.
+	recs := a.instrs[currentBlkState.instrsBegin:currentBlkState.instrsEnd]
+	for k := len(recs) - 1; k >= 0; k-- {
+		rec := &recs[k]
+		if rec.call {
 			a.callPCs = append(a.callPCs, pc)
 		}
+		begin := currentBlkState.instrUsesBegin
+		if k > 0 {
+			begin = recs[k-1].usesEnd
+		}
 		var useState *vrState[I, B, F]
-		uses := instr.Uses(&a.vs)
+		uses := a.instrUses[begin:rec.usesEnd]
 		a.useBuf = append(a.useBuf, uses...)
 		a.useEnds = append(a.useEnds, int32(len(a.useBuf)))
 		for _, use := range uses {
@@ -920,8 +994,8 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			}
 		}
 
-		if instr.IsCopy() {
-			def := instr.Defs(&a.vs)[0]
+		if rec.copy {
+			def := rec.def
 			a.copies = append(a.copies, _copy[I, B, F]{src: useState, dstID: def.ID()})
 			r := def.RealReg()
 			if r != RealRegInvalid {
@@ -942,14 +1016,15 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 	// While doing so, we also update the desired register values.
 	var succ B
 	var nilBlk B
-	for i, ns := 0, blk.Succs(); i < ns; i++ {
-		succ = f.Succ(blk, i)
+	succs, _ := a.edgesOf(f, blk, currentBlkState)
+	for _, e := range succs {
+		succ = e.blk
 		if succ == nilBlk {
 			continue
 		}
 
 		succID := succ.ID()
-		succState := a.getOrAllocateBlockState(succID)
+		succState := e.st
 		// A value succ starts with lives out of this block, whether it came in or was defined here. So
 		// does a phi of succ this block neither receives nor reads: the copy feeding it defines it here.
 		for _, st := range a.liveIns(succState) {
@@ -1007,6 +1082,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 
 		// Gather the set of registers that will be used in the current instruction.
 		uses := a.useBuf[useBegin:a.useEnds[instrIndex]]
+		rec := &recs[len(recs)-1-instrIndex]
 		useBegin = a.useEnds[instrIndex]
 		instrIndex++
 		for _, use := range uses {
@@ -1064,8 +1140,8 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			}
 		}
 
-		isIndirect := instr.IsIndirectCall()
-		if instr.IsCall() || isIndirect {
+		isIndirect := rec.indirect
+		if rec.call {
 			addr := RealRegInvalid
 			if isIndirect {
 				addr = uses[0].RealReg()
@@ -1228,13 +1304,12 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 	}
 	a.ss = desiredUpdated[:0]
 
-	for i := 0; i < blk.Succs(); i++ {
-		succ := f.Succ(blk, i)
-		if succ == nilBlk {
+	for _, e := range succs {
+		if e.blk == nilBlk {
 			continue
 		}
 		// If the successor is not visited yet, finalize the start state.
-		a.finalizeStartReg(f, succ)
+		a.finalizeStartReg(f, e.blk)
 	}
 }
 
@@ -1278,8 +1353,7 @@ func (a *Allocator[I, B, F]) releaseCalleeSavedRegs(addrReg RealReg) {
 }
 
 func (a *Allocator[I, B, F]) fixMergeState(f F, blk B) {
-	preds := blk.Preds()
-	if preds <= 1 {
+	if blk.Preds() <= 1 {
 		return
 	}
 
@@ -1288,6 +1362,7 @@ func (a *Allocator[I, B, F]) fixMergeState(f F, blk B) {
 	// Restores the state at the beginning of the block.
 	bID := blk.ID()
 	blkSt := a.getOrAllocateBlockState(bID)
+	_, preds := a.edgesOf(f, blk, blkSt)
 	desiredOccupants := &blkSt.startRegs
 	desiredOccupantsSet := RegSet(desiredOccupants.mask)
 
@@ -1298,13 +1373,12 @@ func (a *Allocator[I, B, F]) fixMergeState(f F, blk B) {
 	s.currentBlockID = bID
 	a.updateLiveInVRState(blkSt)
 
-	for i := 0; i < preds; i++ {
+	for i, e := range preds {
 		if i == blkSt.startFromPredIndex {
 			continue
 		}
 
-		pred := f.Pred(blk, i)
-		predSt := a.getOrAllocateBlockState(pred.ID())
+		pred, predSt := e.blk, e.st
 
 		s.resetAt(predSt)
 
@@ -1731,7 +1805,7 @@ func (a *Allocator[I, B, F]) evictionCost(vs *vrState[I, B, F], r RealReg) int64
 func (a *Allocator[I, B, F]) settleOut() {
 	if a.outPending {
 		a.outPending = false
-		a.nearestAfter(a.outF, a.outBlk)
+		a.nearestAfter(a.outF, a.outBlk, a.getOrAllocateBlockState(a.outBlk.ID()))
 	}
 }
 
@@ -1758,8 +1832,15 @@ const loopExitDistance = 1 << 20
 func (a *Allocator[I, B, F]) computeNextUseDistances(f F) {
 	var nilBlk B
 	dist := a.distBuf[:0]
+	// The blocks are swept in post-order, successors before predecessors, for as long as distances go
+	// down, and a sweep visits only the blocks a successor's distances went down for since they last
+	// were. One sweep settles all but what crosses a back edge, so it takes one more than the loops are
+	// deep: a queue takes the blocks out of order, and visits each many times over.
+	order := a.nextUseWork[:0]
 	for blk := f.PostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.PostOrderBlockIteratorNext() {
 		info := a.getOrAllocateBlockState(blk.ID())
+		order = append(order, edge[I, B, F]{blk: blk, st: info})
+		info.queued, info.depth = true, a.depthOf(blk.ID())
 		info.distBegin = int32(len(dist))
 		for i := info.liveInsBegin; i < info.liveInsEnd; i++ {
 			d := a.firstUseBuf[i]
@@ -1773,55 +1854,41 @@ func (a *Allocator[I, B, F]) computeNextUseDistances(f F) {
 		}
 	}
 	a.distBuf = dist
-	// The blocks are swept in post-order, successors before predecessors, for as long as distances go
-	// down, and a sweep visits only the blocks a successor's distances went down for since they last
-	// were. One sweep settles all but what crosses a back edge, so it takes one more than the loops are
-	// deep: a queue takes the blocks out of order, and visits each many times over.
-	order := a.nextUseWork[:0]
-	for blk := f.PostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.PostOrderBlockIteratorNext() {
-		order = append(order, blk)
-		a.getOrAllocateBlockState(blk.ID()).queued = true
-	}
 	for again := true; again; {
 		again = false
-		for _, blk := range order {
-			info := a.getOrAllocateBlockState(blk.ID())
+		for _, o := range order {
+			blk, info := o.blk, o.st
 			if !info.queued {
 				continue
 			}
 			info.queued = false
 			changed := false
 			a.stamp++
-			a.nearestAfter(f, blk)
+			a.nearestAfter(f, blk, info)
 			// A loop live-in the block also has among its own live-ins is used where that one says.
 			for k, st := range a.liveIns(info) {
 				if d := a.firstUseBuf[info.liveInsBegin+int32(k)]; d >= 0 {
 					st.own, st.ownStamp = d, a.stamp
 				}
 			}
-			live, loop := a.liveIns(info), a.loopLiveIns(info)
-			for k := range len(live) + len(loop) {
-				var st *vrState[I, B, F]
-				if k < len(live) {
-					st = live[k]
-				} else {
-					st = loop[k-len(live)]
+			ds := a.distBuf[info.distBegin:]
+			for k, st := range a.liveIns(info) {
+				if d := a.nextUseOver(st, info.instrCount); d < ds[k] {
+					ds[k] = d
+					changed = true
 				}
-				d := int32(noNextUse)
-				switch {
-				case st.ownStamp == a.stamp:
-					d = st.own
-				case st.distStamp == a.stamp:
-					d = min(info.instrCount+st.dist, noNextUse)
-				}
-				if i := info.distBegin + int32(k); d < a.distBuf[i] {
-					a.distBuf[i] = d
+			}
+			ds = ds[info.liveInsEnd-info.liveInsBegin:]
+			for k, st := range a.loopLiveIns(info) {
+				if d := a.nextUseOver(st, info.instrCount); d < ds[k] {
+					ds[k] = d
 					changed = true
 				}
 			}
 			if changed {
-				for i, n := 0, blk.Preds(); i < n; i++ {
-					a.getOrAllocateBlockState(f.Pred(blk, i).ID()).queued = true
+				_, preds := a.edgesOf(f, blk, info)
+				for _, p := range preds {
+					p.st.queued = true
 				}
 				again = true
 			}
@@ -1830,19 +1897,31 @@ func (a *Allocator[I, B, F]) computeNextUseDistances(f F) {
 	a.nextUseWork = order[:0]
 }
 
+// nextUseOver returns the distance from the start of a block of n instructions to the next use of st,
+// a value live into it, as the pass of computeNextUseDistances under way has found it.
+func (a *Allocator[I, B, F]) nextUseOver(st *vrState[I, B, F], n int32) int32 {
+	switch {
+	case st.ownStamp == a.stamp:
+		return st.own
+	case st.distStamp == a.stamp:
+		return min(n+st.dist, noNextUse)
+	}
+	return noNextUse
+}
+
 // nearestAfter leaves, in each value live into a successor of blk, dist with its distance from blk's
 // end to its next use, valid while distStamp is a.stamp.
-func (a *Allocator[I, B, F]) nearestAfter(f F, blk B) {
+func (a *Allocator[I, B, F]) nearestAfter(f F, blk B, blkInfo *blockState[I, B, F]) {
 	var nilBlk B
-	depth := a.depthOf(blk.ID())
-	for i, ns := 0, blk.Succs(); i < ns; i++ {
-		succ := f.Succ(blk, i)
+	depth := blkInfo.depth
+	succs, _ := a.edgesOf(f, blk, blkInfo)
+	for _, e := range succs {
+		succ, info := e.blk, e.st
 		if succ == nilBlk {
 			continue
 		}
-		info := a.getOrAllocateBlockState(succ.ID())
 		var extra int32
-		if d := a.depthOf(succ.ID()); d < depth {
+		if d := info.depth; d < depth {
 			extra = int32(depth-d) * loopExitDistance
 		}
 		n := len(a.liveIns(info))
@@ -1913,6 +1992,7 @@ func (a *Allocator[I, B, F]) computeLoopDepths(f F) {
 		return false
 	}
 	var loop int32
+	stack := a.edgeStack[:0]
 	for blk := f.ReversePostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.ReversePostOrderBlockIteratorNext() {
 		if !blk.LoopHeader() {
 			continue
@@ -1923,27 +2003,28 @@ func (a *Allocator[I, B, F]) computeLoopDepths(f F) {
 		depths[h] = min(depths[h]+1, 255)
 		begin := int32(len(a.loopBlocks))
 		a.loopBlocks = append(a.loopBlocks, h)
-		for i := 0; i < blk.Preds(); i++ {
-			if p := f.Pred(blk, i); p.ID() != h && dominates(h, p.ID()) {
-				blks = append(blks, p)
+		_, preds := a.edgesOf(f, blk, a.getOrAllocateBlockState(h))
+		for _, p := range preds {
+			if id := p.blk.ID(); id != h && dominates(h, id) {
+				stack = append(stack, p)
 			}
 		}
-		for len(blks) > 0 {
-			b := blks[len(blks)-1]
-			blks = blks[:len(blks)-1]
-			if inLoop[b.ID()] == loop {
+		for len(stack) > 0 {
+			e := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			id := e.blk.ID()
+			if inLoop[id] == loop {
 				continue
 			}
-			inLoop[b.ID()] = loop
-			depths[b.ID()] = min(depths[b.ID()]+1, 255)
-			a.loopBlocks = append(a.loopBlocks, b.ID())
-			for i := 0; i < b.Preds(); i++ {
-				blks = append(blks, f.Pred(b, i))
-			}
+			inLoop[id] = loop
+			depths[id] = min(depths[id]+1, 255)
+			a.loopBlocks = append(a.loopBlocks, id)
+			_, preds := a.edgesOf(f, e.blk, e.st)
+			stack = append(stack, preds...)
 		}
 		a.loopBlocksOf[h] = [2]int32{begin, int32(len(a.loopBlocks))}
 	}
-	a.loopDepth, a.forestParent, a.inLoop, a.blks = depths, parent, inLoop, blks
+	a.loopDepth, a.forestParent, a.inLoop, a.blks, a.edgeStack = depths, parent, inLoop, blks, stack
 }
 
 // computeLoopClobbers gathers, for each loop, the registers the blocks in it overwrite at fixed places.
@@ -1972,13 +2053,10 @@ func (a *Allocator[I, B, F]) depthOf(id int32) uint8 {
 // to one (see lowerBlockArguments). Liveness walks blocks in post-order, which reaches a loop's back edge
 // before its header has marked its parameters, so the chain is only followed once allocation needs it:
 // see homeOf.
-func (a *Allocator[I, B, F]) recordFeed(instr I) {
-	defs := instr.Defs(&a.vs)
-	if len(defs) != 1 {
+func (a *Allocator[I, B, F]) recordFeed(def VReg, ndefs int, uses []VReg) {
+	if ndefs != 1 {
 		return
 	}
-	def := defs[0] // Uses reuses the slice Defs returned.
-	uses := instr.Uses(&a.vs)
 	if len(uses) != 1 || uses[0].IsRealReg() {
 		return
 	}

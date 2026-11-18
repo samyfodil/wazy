@@ -67,12 +67,12 @@ func (a ABIArgKind) String() string {
 
 // Init initializes the abiImpl for the given signature.
 func (a *FunctionABI) Init(sig *ssa.Signature, argResultInts, argResultFloats []regalloc.RealReg) {
-	if len(a.Rets) < len(sig.Results) {
+	if cap(a.Rets) < len(sig.Results) {
 		a.Rets = make([]ABIArg, len(sig.Results))
 	}
 	a.Rets = a.Rets[:len(sig.Results)]
 	a.RetStackSize = a.setABIArgs(a.Rets, sig.Results, argResultInts, argResultFloats)
-	if argsNum := len(sig.Params); len(a.Args) < argsNum {
+	if argsNum := len(sig.Params); cap(a.Args) < argsNum {
 		a.Args = make([]ABIArg, argsNum)
 	}
 	a.Args = a.Args[:len(sig.Params)]
@@ -114,6 +114,7 @@ func (a *FunctionABI) setABIArgs(s []ABIArg, types []ssa.Type, ints, floats []re
 	intParamIndex, floatParamIndex := 0, 0
 	for i, typ := range types {
 		arg := &s[i]
+		*arg = ABIArg{}
 		arg.Index = i
 		arg.Type = typ
 		if typ.IsInt() {

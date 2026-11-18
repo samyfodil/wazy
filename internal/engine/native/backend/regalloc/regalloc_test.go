@@ -387,6 +387,45 @@ func TestAllocator_livenessAnalysis_copy(t *testing.T) {
 	a.livenessAnalysis(f)
 }
 
+// TestAllocator_livenessAnalysis_records requires liveness to record each block's instructions, from
+// the last, as allocBlock replays them: uses, calls and copies with what they define.
+func TestAllocator_livenessAnalysis_records(t *testing.T) {
+	v := func(id VRegID) VReg { return VReg(id).SetRegType(RegTypeInt) }
+	b0 := newMockBlock(0,
+		newMockInstr().def(v(1)),
+		newMockInstr().use(v(1)).def(v(2)).asCopy(),
+	).entry()
+	call, indirect := newMockInstr().use(v(2)).asCall(), newMockInstr().use(v(1), v(2)).asIndirectCall()
+	b1 := newMockBlock(1, call, indirect)
+	b1.addPred(b0)
+	f := newMockFunction(b0, b1)
+	a := _newAllocator(&RegisterInfo{})
+	a.livenessAnalysis(f)
+
+	type rec struct {
+		uses                 []VReg
+		call, indirect, copy bool
+		def                  VReg
+	}
+	recorded := func(id int32) (out []rec) {
+		info := a.getOrAllocateBlockState(id)
+		begin := info.instrUsesBegin
+		for _, r := range a.instrs[info.instrsBegin:info.instrsEnd] {
+			out = append(out, rec{uses: a.instrUses[begin:r.usesEnd], call: r.call, indirect: r.indirect, copy: r.copy, def: r.def})
+			begin = r.usesEnd
+		}
+		return
+	}
+	require.Equal(t, []rec{
+		{uses: []VReg{v(1), v(2)}, call: true, indirect: true},
+		{uses: []VReg{v(2)}, call: true},
+	}, recorded(1))
+	require.Equal(t, []rec{
+		{uses: []VReg{v(1)}, copy: true, def: v(2)},
+		{uses: []VReg{}},
+	}, recorded(0))
+}
+
 func Test_findOrSpillAllocatable_prefersSpill(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
 		a := &_allocator{}
@@ -544,4 +583,35 @@ func TestAllocator_preloadLoopLiveIns_frees(t *testing.T) {
 		a.preloadLoopLiveIns(nil, nil, blk, header, 0)
 		require.Equal(t, RealReg(1), unused.r)
 	})
+}
+
+func TestAllocator_edgesOf(t *testing.T) {
+	b0, b1, b2 := newMockBlock(0), newMockBlock(1), newMockBlock(2)
+	b1.addPred(b0)
+	b2.addPred(b0)
+	b2.addPred(b1)
+	b2.succs = append(b2.succs, nil) // The return block.
+	f := newMockFunction(b0, b1, b2)
+
+	a := _newAllocator(&RegisterInfo{})
+	st := func(b *mockBlock) *blockState[*mockInstr, *mockBlock, *mockFunction] {
+		return a.getOrAllocateBlockState(b.ID())
+	}
+	type e = edge[*mockInstr, *mockBlock, *mockFunction]
+	succs, preds := a.edgesOf(f, b0, st(b0))
+	require.Equal(t, []e{{blk: b1, st: st(b1)}, {blk: b2, st: st(b2)}}, succs)
+	require.Equal(t, 0, len(preds))
+	succs, preds = a.edgesOf(f, b2, st(b2))
+	require.Equal(t, []e{{}}, succs)
+	require.Equal(t, []e{{blk: b0, st: st(b0)}, {blk: b1, st: st(b1)}}, preds)
+
+	// They are recorded once: the CFG does not change while it is allocated.
+	b0.succs = nil
+	succs, _ = a.edgesOf(f, b0, st(b0))
+	require.Equal(t, 2, len(succs))
+	// Appending to what one returns does not overwrite the next block's.
+	grown := append(succs, e{blk: b2})
+	require.Equal(t, b2, grown[2].blk)
+	_, preds = a.edgesOf(f, b2, st(b2))
+	require.Equal(t, b0, preds[0].blk)
 }

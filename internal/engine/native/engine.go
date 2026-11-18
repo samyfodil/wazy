@@ -139,6 +139,23 @@ type (
 		executable         []byte
 		entryPreambles     []byte
 		entryPreamblesPtrs []*byte
+		// segment is the one mapping mapCode put executable and entryPreambles in, or nil where each
+		// has its own, as from the file cache.
+		segment []byte
+		// unmapped is the code compileModule left on the heap for mapCode, nil once mapped.
+		unmapped *unmappedCode
+		// mapped is set once mapCode succeeds; a failure leaves it unset so the next instantiation
+		// retries.
+		mapped atomic.Bool
+		mapMu  sync.Mutex
+	}
+
+	// unmappedCode is a compiled module's machine code, relocated, and its entry preambles, each at
+	// its offset in preambles.
+	unmappedCode struct {
+		executable      []byte
+		preambles       []byte
+		preambleOffsets []int
 	}
 )
 
@@ -268,40 +285,104 @@ func (e *engine) CompileModule(ctx context.Context, module *wasm.Module, listene
 	return nil
 }
 
-func (exec *executables) compileEntryPreambles(m *wasm.Module, machine backend.Machine, be backend.Compiler) {
+// compileEntryPreambles returns the entry preamble of each of m's types, one after another, and where
+// each starts.
+func compileEntryPreambles(m *wasm.Module, machine backend.Machine, be backend.Compiler) (preambles []byte, offsets []int) {
 	if len(m.TypeSection) == 0 {
-		return
+		return nil, nil
 	}
-
-	var preambles []byte
-	sizes := make([]int, len(m.TypeSection))
-
-	for i := range sizes {
+	offsets = make([]int, len(m.TypeSection))
+	for i := range offsets {
 		typ := &m.TypeSection[i]
 		sig := frontend.SignatureForWasmFunctionType(typ)
 		be.Init()
-		buf := machine.CompileEntryPreamble(&sig)
-		preambles = append(preambles, buf...)
+		offsets[i] = len(preambles)
+		preambles = append(preambles, machine.CompileEntryPreamble(&sig)...)
 		align := 15 & -len(preambles) // Align 16-bytes boundary.
 		preambles = append(preambles, make([]byte, align)...)
-		sizes[i] = len(buf) + align
 	}
+	return preambles, offsets
+}
 
-	exec.entryPreambles = mmapExecutable(preambles)
-	exec.entryPreamblesPtrs = make([]*byte, len(sizes))
+// preambleAlignment aligns where the entry preambles start in the segment they share with the
+// executable, as much as any code is compiled to expect.
+const preambleAlignment = 64
 
-	offset := 0
-	for i, size := range sizes {
-		ptr := &exec.entryPreambles[offset]
-		exec.entryPreamblesPtrs[i] = ptr
-		offset += size
-
-		if nativeapi.PerfMapEnabled {
-			typ := &m.TypeSection[i]
-			nativeapi.PerfMap.AddEntry(uintptr(unsafe.Pointer(ptr)),
-				uint64(size), fmt.Sprintf("entry_preamble::type=%s", typ.String()))
+// mapCode maps the machine code compileModule left on the heap, the first time the module is
+// instantiated, so that a module compiled only to be validated or cached costs no mappings. The code
+// and the entry preambles share one.
+func (cm *compiledModule) mapCode() error {
+	if cm.mapped.Load() {
+		return nil
+	}
+	cm.mapMu.Lock()
+	defer cm.mapMu.Unlock()
+	if u := cm.unmapped; u != nil {
+		if err := cm.mapUnmapped(u); err != nil {
+			return err
 		}
 	}
+	cm.mapped.Store(true)
+	return nil
+}
+
+// mmapCodeSegment is platform.MmapCodeSegment, a variable so a test can make mapCode fail.
+var mmapCodeSegment = platform.MmapCodeSegment
+
+func (cm *compiledModule) mapUnmapped(u *unmappedCode) error {
+	n := len(u.executable)
+	at := n
+	if len(u.preambles) > 0 {
+		at = (n + preambleAlignment - 1) &^ (preambleAlignment - 1)
+	}
+	segment, err := mmapCodeSegment(at + len(u.preambles))
+	if err != nil {
+		return err
+	}
+	copy(segment, u.executable)
+	copy(segment[at:], u.preambles)
+	if err = platform.MprotectCodeSegment(segment); err != nil {
+		if uerr := platform.MunmapCodeSegment(segment); uerr != nil {
+			panic(uerr)
+		}
+		return err
+	}
+	executable := segment[:n:n]
+	base := uintptr(unsafe.Pointer(&executable[0]))
+	for i := range cm.sourceMap.executableOffsets {
+		cm.sourceMap.executableOffsets[i] += base
+	}
+	var preambles []byte
+	var ptrs []*byte
+	if len(u.preambles) > 0 {
+		preambles = segment[at:]
+		ptrs = make([]*byte, len(u.preambleOffsets))
+		for i, off := range u.preambleOffsets {
+			ptrs[i] = &preambles[off]
+		}
+	}
+	if nativeapi.PerfMapEnabled { // compileModule maps the code at once, under the lock CompileModule holds.
+		nativeapi.PerfMap.Flush(base, cm.functionOffsets)
+		for i, off := range u.preambleOffsets {
+			end := len(u.preambles)
+			if i+1 < len(u.preambleOffsets) {
+				end = u.preambleOffsets[i+1]
+			}
+			nativeapi.PerfMap.AddEntry(uintptr(unsafe.Pointer(ptrs[i])),
+				uint64(end-off), fmt.Sprintf("entry_preamble::type=%s", cm.module.TypeSection[i].String()))
+		}
+	}
+
+	e := cm.parent
+	e.mux.Lock()
+	defer e.mux.Unlock()
+	cm.segment, cm.executable, cm.entryPreambles, cm.entryPreamblesPtrs, cm.unmapped = segment, executable, preambles, ptrs, nil
+	rebaseEhTables(cm)
+	// A module deleted since it was looked up is no longer the engine's to find by address.
+	if c, ok := e.compiledModules[cm.module.ID]; ok && c.compiledModule == cm {
+		e.addCompiledModuleToSortedList(cm)
+	}
+	return nil
 }
 
 // compileUnit is the state one goroutine needs to compile functions: a Machine, its ssa.Builder,
@@ -379,7 +460,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 
 	needSourceInfo := module.DWARFLines != nil
 
-	cm.executables.compileEntryPreambles(module, machine, be)
+	preambles, preambleOffsets := compileEntryPreambles(module, machine, be)
 	cm.functionOffsets = make([]int, localFns)
 	cm.ehTables = make([][]nativeapi.EhEntry, localFns)
 	cm.functionFrameSizes = make([]int64, localFns)
@@ -471,36 +552,18 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 		relocator.appendFunction(fn.fctx, module, cm, i, wasm.Index(i+importedFns), fn.body, fn.relsPerFunc, fn.offsPerFunc, fn.ehEntries, fn.frameSize)
 	}
 
-	// Allocate executable memory and then copy the generated machine code.
-	executable, err := platform.MmapCodeSegment(relocator.totalSize)
-	if err != nil {
-		panic(err)
-	}
-	cm.executable = executable
-
+	executable := make([]byte, relocator.totalSize)
 	for i, b := range relocator.bodies {
-		offset := cm.functionOffsets[i]
-		copy(executable[offset:], b)
+		copy(executable[cm.functionOffsets[i]:], b)
 	}
-
+	relocator.resolveRelocations(machine, executable, importedFns)
+	cm.unmapped = &unmappedCode{executable: executable, preambles: preambles, preambleOffsets: preambleOffsets}
+	cm.sharedFunctions = e.sharedFunctions
 	if nativeapi.PerfMapEnabled {
-		nativeapi.PerfMap.Flush(uintptr(unsafe.Pointer(&executable[0])), cm.functionOffsets)
-	}
-
-	if needSourceInfo {
-		for i := range cm.sourceMap.executableOffsets {
-			cm.sourceMap.executableOffsets[i] += uintptr(unsafe.Pointer(&cm.executable[0]))
+		if err := cm.mapCode(); err != nil {
+			return nil, err
 		}
 	}
-
-	rebaseEhTables(cm)
-
-	relocator.resolveRelocations(machine, executable, importedFns)
-
-	if err = platform.MprotectCodeSegment(executable); err != nil {
-		return nil, err
-	}
-	cm.sharedFunctions = e.sharedFunctions
 	e.setFinalizer(cm.executables, executablesFinalizer)
 	return cm, nil
 }
@@ -626,7 +689,7 @@ func (r *engineRelocator) appendFunction(
 	// function-relative to executable-relative (module-relative) offsets,
 	// same pattern as the source map above; a further absolute-address
 	// rebase happens once cm.executable's base address is known (see
-	// compileModule, mirroring sourceMap.executableOffsets there).
+	// mapCode, mirroring sourceMap.executableOffsets there).
 	if len(ehEntries) > 0 {
 		rebased := make([]nativeapi.EhEntry, len(ehEntries))
 		for i, e := range ehEntries {
@@ -743,7 +806,9 @@ func (e *engine) compileLocalWasmFunction(
 	// of try_table body ranges and catch-clause landing pads) now, while
 	// the backend's post-compile block-offset bookkeeping for this specific
 	// function is still valid (i.e. before the next be.Init()/Reset()).
-	ehEntries = buildEhEntries(fe.PendingEhEntries(), be.CompiledBlockOffsets(), int64(len(original)))
+	if pending := fe.PendingEhEntries(); len(pending) > 0 {
+		ehEntries = buildEhEntries(pending, be.CompiledBlockOffsets(), int64(len(original)))
+	}
 	frameSize = be.FrameSize()
 
 	// Take ownership of the backend's buffer (== original) instead of cloning it:
@@ -900,7 +965,7 @@ func (e *engine) compileHostModule(ctx context.Context, module *wasm.Module, lis
 		if err := be.Finalize(ctx); err != nil {
 			return nil, err
 		}
-		body := be.TakeBuf() // take ownership instead of cloning; be allocates fresh next iteration.
+		body := be.TakeBuf()
 
 		if nativeapi.PerfMapEnabled {
 			name := module.FunctionDefinition(wasm.Index(i)).DebugName()
@@ -1034,6 +1099,9 @@ func (e *engine) NewModuleEngine(m *wasm.Module, mi *wasm.ModuleInstance) (wasm.
 	compiled, ok := e.getCompiledModuleFromMemory(m, false)
 	if !ok {
 		return nil, errors.New("source module must be compiled before instantiation")
+	}
+	if err := compiled.mapCode(); err != nil {
+		return nil, err
 	}
 	me.parent = compiled
 	me.module = mi
@@ -1216,6 +1284,13 @@ func sharedFunctionsFinalizer(sf *sharedFunctions) {
 }
 
 func executablesFinalizer(exec *executables) {
+	if exec.segment != nil {
+		if err := platform.MunmapCodeSegment(exec.segment); err != nil {
+			panic(err)
+		}
+		exec.segment, exec.executable, exec.entryPreambles, exec.entryPreamblesPtrs = nil, nil, nil, nil
+		return
+	}
 	if len(exec.executable) > 0 {
 		if err := platform.MunmapCodeSegment(exec.executable); err != nil {
 			panic(err)

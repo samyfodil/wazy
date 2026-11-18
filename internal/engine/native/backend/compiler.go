@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
@@ -57,10 +58,8 @@ type Compiler interface {
 	// Buf returns the buffer of the encoded machine code. This is only used for testing purpose.
 	Buf() []byte
 
-	// TakeBuf returns the encoded machine-code buffer and relinquishes ownership:
-	// the next Compile/Finalize allocates a fresh buffer instead of reusing this
-	// one. This lets the caller retain the buffer without copying it (it would
-	// otherwise be overwritten when the next function is compiled).
+	// TakeBuf returns the encoded machine code, the caller's to keep: the next function
+	// compiled does not overwrite it.
 	TakeBuf() []byte
 
 	BufPtr() *[]byte
@@ -172,8 +171,11 @@ type compiler struct {
 	tmpVals         []ssa.Value
 	ssaTypeOfVRegID [] /* VRegID to */ ssa.Type
 	buf             []byte
-	relocations     []RelocationInfo
-	sourceOffsets   []SourceOffsetInfo
+	// bodies is where TakeBuf copies the code to, a chunk at a time, which spares each function
+	// growing a buffer of its own from nothing.
+	bodies        []byte
+	relocations   []RelocationInfo
+	sourceOffsets []SourceOffsetInfo
 	// abis maps ssa.SignatureID to the ABI implementation.
 	abis                           []FunctionABI
 	argResultInts, argResultFloats []regalloc.RealReg
@@ -309,9 +311,10 @@ func (c *compiler) Init() {
 
 // InitModule implements Compiler.InitModule.
 func (c *compiler) InitModule() {
-	// GetFunctionABI re-initializes an entry whenever it is not Initialized, and append writes
-	// zeroes over the retained backing array, so truncating is a complete reset.
-	c.abis = c.abis[:0]
+	// GetFunctionABI re-initializes an entry that is not Initialized, into the slices it already has.
+	for i := range c.abis {
+		c.abis[i].Initialized = false
+	}
 }
 
 // ValueDefinition implements Compiler.ValueDefinition.
@@ -420,10 +423,21 @@ func (c *compiler) EmitByte(b byte) {
 
 // Buf implements Compiler.Buf.
 func (c *compiler) TakeBuf() []byte {
-	buf := c.buf
-	c.buf = nil // next Compile/Finalize allocates fresh; caller now owns buf.
-	return buf
+	n := len(c.buf)
+	if n > bodiesChunk/4 {
+		return slices.Clone(c.buf)
+	}
+	if cap(c.bodies)-len(c.bodies) < n {
+		c.bodies = make([]byte, 0, max(n, bodiesChunk))
+	}
+	at := len(c.bodies)
+	c.bodies = append(c.bodies, c.buf...)
+	return c.bodies[at : at+n : at+n]
 }
+
+// bodiesChunk is how much code TakeBuf makes room for at once. A function with more than a
+// quarter of it gets its own, which the compiler does not keep.
+const bodiesChunk = 16 << 10
 
 func (c *compiler) Buf() []byte {
 	return c.buf
