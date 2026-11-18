@@ -222,8 +222,7 @@ type (
 		// Allocator.liveInsBuf, as computed by the block-wise pass of livenessAnalysis.
 		liveInsBegin, liveInsEnd int32
 		// loopLiveInsBegin/loopLiveInsEnd delimit the extra live-ins that loopTreeDFS propagates down the
-		// loop nesting forest. Every child of a loop gets the very same set, so they all point at one
-		// range instead of each holding a copy. Empty until loopTreeDFS runs.
+		// loop nesting forest: those of the loop not among the block's own. Empty until loopTreeDFS runs.
 		loopLiveInsBegin, loopLiveInsEnd int32
 		// distBegin indexes Allocator.distBuf: from there, one next-use distance for each of the block's
 		// live-ins and then each of its loop live-ins. See computeNextUseDistances.
@@ -272,6 +271,9 @@ type (
 		// crosses is the fixed registers instructions overwrite while this value is live across them, other
 		// than a call's: in one of those, the value would be moved out of the way there.
 		crosses RegSet
+		// loopMark is the ID of the block loopTreeDFS last found this value live into, from its own
+		// live-ins or from what it propagated there.
+		loopMark int32
 		// firstUse is, while firstUseBlk is that block's ID, where livenessAnalysis found this value first
 		// used in a block, counting instructions from the end.
 		firstUse, firstUseBlk int32
@@ -384,7 +386,7 @@ func resetVrState[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) {
 	vs.lastUseUpdatedAtBlockID = -1
 	vs.nextUseBlockID = -1
 	vs.crosses = 0
-	vs.firstUseBlk, vs.distStamp, vs.ownStamp = -1, -1, -1
+	vs.firstUseBlk, vs.distStamp, vs.ownStamp, vs.loopMark = -1, -1, -1, -1
 	vs.homeReg = RealRegInvalid
 	vs.feedsReg = RealRegInvalid
 	if vs.feeds != nil {
@@ -844,57 +846,41 @@ func (a *Allocator[I, B, F]) loopTreeDFS(f F, entry B) {
 		loop := a.blks[tail]
 		a.blks = a.blks[:tail]
 		a.ss = a.ss[:0]
-		const (
-			flagDone    = false
-			flagPending = true
-		)
 		info := a.getOrAllocateBlockState(loop.ID())
 		for _, st := range a.liveIns(info) {
 			if st.phiBlk() != loop {
 				a.ss = append(a.ss, st)
-				// We use .spilled field to store the flag.
-				st.spilled = flagPending
 			}
 		}
 		for _, st := range a.loopLiveIns(info) {
 			if st.phiBlk() != loop {
 				a.ss = append(a.ss, st)
-				st.spilled = flagPending
 			}
 		}
 
-		var begin, end int32
 		cn := loop.LoopNestingForestChildren()
 		for i := 0; i < cn; i++ {
 			child := f.LoopNestingForestChild(loop, i)
 			childID := child.ID()
 			childInfo := a.getOrAllocateBlockState(childID)
-
-			if i == 0 {
-				begin = int32(len(a.liveInsBuf))
-				for _, st := range a.ss {
-					// We use .spilled field to store the flag.
-					if st.spilled == flagPending { //nolint:gosimple
-						st.spilled = flagDone
-						// TODO: deduplicate, though I don't think it has much impact.
-						a.liveInsBuf = append(a.liveInsBuf, st)
-						a.firstUseBuf = append(a.firstUseBuf, -1)
-					}
-				}
-				end = int32(len(a.liveInsBuf))
+			// A value among the child's own live-ins is there already, with where the child uses it, so
+			// what the loop propagates leaves it out: every pass over the child's live-ins would find it
+			// twice, to the same effect.
+			for _, st := range a.liveIns(childInfo) {
+				st.loopMark = childID
 			}
-			// Every child gets the very same set, so they all point at the one range.
-			childInfo.loopLiveInsBegin, childInfo.loopLiveInsEnd = begin, end
+			childInfo.loopLiveInsBegin = int32(len(a.liveInsBuf))
+			for _, st := range a.ss {
+				if st.loopMark != childID {
+					st.loopMark = childID
+					a.liveInsBuf = append(a.liveInsBuf, st)
+					a.firstUseBuf = append(a.firstUseBuf, -1)
+				}
+			}
+			childInfo.loopLiveInsEnd = int32(len(a.liveInsBuf))
 
 			if child.LoopHeader() {
 				a.blks = append(a.blks, child)
-			}
-		}
-
-		if cn == 0 {
-			// If there's no forest child, we haven't cleared the .spilled field at this point.
-			for _, st := range a.ss {
-				st.spilled = false
 			}
 		}
 	}

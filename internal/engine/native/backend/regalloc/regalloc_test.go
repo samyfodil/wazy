@@ -449,33 +449,33 @@ func Test_findOrSpillAllocatable_prefersSpill(t *testing.T) {
 	})
 }
 
-func TestAllocator_loopTreeDFS_siblingsShareLiveIns(t *testing.T) {
-	// A loop header with three forest children: every child gets the identical propagated set,
-	// so they must all point at one range of liveInsBuf instead of each holding a copy.
+func TestAllocator_loopTreeDFS_leavesOutOwnLiveIns(t *testing.T) {
+	// A loop header with three forest children: each gets what is live into the loop, but not what is
+	// among its own live-ins already, and nothing twice.
 	loop, c0, c1, c2 := newMockBlock(0), newMockBlock(1), newMockBlock(2), newMockBlock(3)
 	loop.loop(c0, c1, c2)
 	f := newMockFunction(loop, c0, c1, c2)
 
 	a := _newAllocator(&RegisterInfo{})
-	v := &_vrState{v: VReg(4444).SetRegType(RegTypeInt)}
+	v := &_vrState{v: VReg(4444).SetRegType(RegTypeInt), loopMark: -1}
+	w := &_vrState{v: VReg(5555).SetRegType(RegTypeInt), loopMark: -1}
 	loopState := a.getOrAllocateBlockState(0)
-	a.liveInsBuf = append(a.liveInsBuf, v)
-	loopState.liveInsBegin, loopState.liveInsEnd = 0, 1
+	a.liveInsBuf = append(a.liveInsBuf, v, w, w)
+	a.firstUseBuf = append(a.firstUseBuf, -1, -1, -1)
+	loopState.liveInsBegin, loopState.liveInsEnd = 0, 2
+	loopState.loopLiveInsBegin, loopState.loopLiveInsEnd = 2, 3
 	for _, id := range []int32{1, 2, 3} {
 		a.getOrAllocateBlockState(id)
 	}
+	// c1 has w among its own live-ins.
+	c1State := a.blockStates.Get(2)
+	c1State.liveInsBegin, c1State.liveInsEnd = 1, 2
 	a.loopTreeDFS(f, loop)
 
-	first := a.blockStates.Get(1)
-	require.Equal(t, []*_vrState{v}, a.loopLiveIns(first), "propagated live ins")
-	for _, id := range []int{2, 3} {
-		sibling := a.blockStates.Get(id)
-		require.Equal(t, first.loopLiveInsBegin, sibling.loopLiveInsBegin)
-		require.Equal(t, first.loopLiveInsEnd, sibling.loopLiveInsEnd)
-	}
-	// Only the one shared range was appended: v itself plus the loop's own live-in.
-	require.Equal(t, 2, len(a.liveInsBuf))
-	// loopTreeDFS borrows vrState.spilled as its work flag and must hand it back cleared.
+	require.Equal(t, []*_vrState{v, w}, a.loopLiveIns(a.blockStates.Get(1)))
+	require.Equal(t, []*_vrState{v}, a.loopLiveIns(c1State))
+	require.Equal(t, []*_vrState{v, w}, a.loopLiveIns(a.blockStates.Get(3)))
+	require.Equal(t, len(a.liveInsBuf), len(a.firstUseBuf))
 	require.False(t, v.spilled)
 }
 
