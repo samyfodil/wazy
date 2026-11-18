@@ -387,6 +387,45 @@ func TestAllocator_livenessAnalysis_copy(t *testing.T) {
 	a.livenessAnalysis(f)
 }
 
+// TestAllocator_livenessAnalysis_records requires liveness to record each block's instructions, from
+// the last, as allocBlock replays them: uses, calls and copies with what they define.
+func TestAllocator_livenessAnalysis_records(t *testing.T) {
+	v := func(id VRegID) VReg { return VReg(id).SetRegType(RegTypeInt) }
+	b0 := newMockBlock(0,
+		newMockInstr().def(v(1)),
+		newMockInstr().use(v(1)).def(v(2)).asCopy(),
+	).entry()
+	call, indirect := newMockInstr().use(v(2)).asCall(), newMockInstr().use(v(1), v(2)).asIndirectCall()
+	b1 := newMockBlock(1, call, indirect)
+	b1.addPred(b0)
+	f := newMockFunction(b0, b1)
+	a := _newAllocator(&RegisterInfo{})
+	a.livenessAnalysis(f)
+
+	type rec struct {
+		uses                 []VReg
+		call, indirect, copy bool
+		def                  VReg
+	}
+	recorded := func(id int32) (out []rec) {
+		info := a.getOrAllocateBlockState(id)
+		begin := info.instrUsesBegin
+		for _, r := range a.instrs[info.instrsBegin:info.instrsEnd] {
+			out = append(out, rec{uses: a.instrUses[begin:r.usesEnd], call: r.call, indirect: r.indirect, copy: r.copy, def: r.def})
+			begin = r.usesEnd
+		}
+		return
+	}
+	require.Equal(t, []rec{
+		{uses: []VReg{v(1), v(2)}, call: true, indirect: true},
+		{uses: []VReg{v(2)}, call: true},
+	}, recorded(1))
+	require.Equal(t, []rec{
+		{uses: []VReg{v(1)}, copy: true, def: v(2)},
+		{uses: []VReg{}},
+	}, recorded(0))
+}
+
 func Test_findOrSpillAllocatable_prefersSpill(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
 		a := &_allocator{}

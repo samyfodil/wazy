@@ -136,10 +136,23 @@ type (
 		// wrappers on every call, and the passes over the CFG ask for the same edges over and over.
 		edges     []edge[I, B, F]
 		edgeStack []edge[I, B, F]
+		// instrs records, for each block from instrsBegin, what livenessAnalysis found of its instructions,
+		// from the last: what allocBlock's first walk needs, without asking the instructions again. Each
+		// one's uses end at usesEnd in instrUses.
+		instrs    []instrRecord
+		instrUses []VReg
 
 		// Following two fields are updated while iterating the blocks in the reverse postorder.
 		state       state[I, B, F]
 		blockStates nativeapi.IDedPool[blockState[I, B, F]]
+	}
+
+	// instrRecord is what livenessAnalysis records of an instruction: whether it is a call, and an
+	// indirect one, and whether it is a copy, defining def.
+	instrRecord struct {
+		usesEnd              int32
+		call, indirect, copy bool
+		def                  VReg
 	}
 
 	// edge is a block at the other end of an edge, nil for the return block, and its blockState.
@@ -187,6 +200,9 @@ type (
 		queued bool
 		// instrCount is how many instructions the block has.
 		instrCount int32
+		// instrsBegin and instrsEnd delimit the block's records in Allocator.instrs, whose uses start at
+		// instrUsesBegin in Allocator.instrUses.
+		instrsBegin, instrsEnd, instrUsesBegin int32
 		// edgesBegin indexes Allocator.edges: the block's nSucc successors, then its nPred predecessors.
 		// nSucc is -1 until edgesOf records them.
 		edgesBegin, nSucc, nPred int32
@@ -611,6 +627,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 
 	a.liveInsBuf = a.liveInsBuf[:0]
 	a.firstUseBuf = a.firstUseBuf[:0]
+	a.instrs, a.instrUses = a.instrs[:0], a.instrUses[:0]
 	a.feeders = a.feeders[:0]
 
 	for i := range s.realRegStates {
@@ -660,21 +677,27 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 
 		var n int32
 		var clobbers RegSet
+		info.instrsBegin, info.instrUsesBegin = int32(len(a.instrs)), int32(len(a.instrUses))
 		for instr := blk.InstrRevIteratorBegin(); instr != nilInstr; instr = blk.InstrRevIteratorNext() {
 			n++
-			if instr.IsCopy() {
-				a.recordFeed(instr)
-			}
+			isCopy := instr.IsCopy()
 
 			var use, def VReg
 			var defIsPhi bool
-			call := instr.IsCall() || instr.IsIndirectCall()
+			indirect := instr.IsIndirectCall()
+			call := instr.IsCall() || indirect
 			if call {
 				clobbers |= a.regInfo.CallerSavedRegisters
 			}
 			calls = calls || call || instr.ClobbersAllRegisters()
 			var fixed RegSet
-			for _, def = range instr.Defs(&a.vs) {
+			defs := instr.Defs(&a.vs)
+			rec := instrRecord{call: call, indirect: indirect, copy: isCopy}
+			if isCopy {
+				rec.def = defs[0]
+			}
+			ndefs := len(defs)
+			for _, def = range defs {
 				if def.IsRealReg() {
 					fixed = fixed.add(def.RealReg())
 				}
@@ -688,14 +711,15 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 			clobbers |= fixed
 			// A copy into a fixed register sets up the instruction after it, a call's arguments say, which
 			// is the one that counts.
-			if fixed != 0 && !call && !instr.IsCopy() {
+			if fixed != 0 && !call && !isCopy {
 				for _, st := range a.ss {
 					if st.spilled == flagLive { //nolint:gosimple
 						st.crosses |= fixed
 					}
 				}
 			}
-			for _, use = range instr.Uses(&a.vs) {
+			uses := instr.Uses(&a.vs)
+			for _, use = range uses {
 				if !use.IsRealReg() {
 					st := s.getOrAllocateVRegState(use)
 					st.firstUse, st.firstUseBlk = n, int32(blkID)
@@ -706,6 +730,12 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 					}
 				}
 			}
+			if isCopy {
+				a.recordFeed(rec.def, ndefs, uses)
+			}
+			a.instrUses = append(a.instrUses, uses...)
+			rec.usesEnd = int32(len(a.instrUses))
+			a.instrs = append(a.instrs, rec)
 
 			if defIsPhi {
 				if use.Valid() && use.IsRealReg() {
@@ -716,6 +746,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 		}
 
 		info.instrCount = n
+		info.instrsEnd = int32(len(a.instrs))
 		for int(blkID) >= len(a.blockClobbers) {
 			a.blockClobbers = append(a.blockClobbers, 0)
 		}
@@ -939,12 +970,19 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 	a.callPCs = a.callPCs[:0]
 	var pc programCounter
 	var nilInstr I
-	for instr := blk.InstrIteratorBegin(); instr != nilInstr; instr = blk.InstrIteratorNext() {
-		if instr.IsCall() || instr.IsIndirectCall() {
+	// Liveness recorded the block's instructions from the last; nothing has changed them since.
+	recs := a.instrs[currentBlkState.instrsBegin:currentBlkState.instrsEnd]
+	for k := len(recs) - 1; k >= 0; k-- {
+		rec := &recs[k]
+		if rec.call {
 			a.callPCs = append(a.callPCs, pc)
 		}
+		begin := currentBlkState.instrUsesBegin
+		if k > 0 {
+			begin = recs[k-1].usesEnd
+		}
 		var useState *vrState[I, B, F]
-		uses := instr.Uses(&a.vs)
+		uses := a.instrUses[begin:rec.usesEnd]
 		a.useBuf = append(a.useBuf, uses...)
 		a.useEnds = append(a.useEnds, int32(len(a.useBuf)))
 		for _, use := range uses {
@@ -954,8 +992,8 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			}
 		}
 
-		if instr.IsCopy() {
-			def := instr.Defs(&a.vs)[0]
+		if rec.copy {
+			def := rec.def
 			a.copies = append(a.copies, _copy[I, B, F]{src: useState, dstID: def.ID()})
 			r := def.RealReg()
 			if r != RealRegInvalid {
@@ -1042,6 +1080,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 
 		// Gather the set of registers that will be used in the current instruction.
 		uses := a.useBuf[useBegin:a.useEnds[instrIndex]]
+		rec := &recs[len(recs)-1-instrIndex]
 		useBegin = a.useEnds[instrIndex]
 		instrIndex++
 		for _, use := range uses {
@@ -1099,8 +1138,8 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			}
 		}
 
-		isIndirect := instr.IsIndirectCall()
-		if instr.IsCall() || isIndirect {
+		isIndirect := rec.indirect
+		if rec.call {
 			addr := RealRegInvalid
 			if isIndirect {
 				addr = uses[0].RealReg()
@@ -2008,13 +2047,10 @@ func (a *Allocator[I, B, F]) depthOf(id int32) uint8 {
 // to one (see lowerBlockArguments). Liveness walks blocks in post-order, which reaches a loop's back edge
 // before its header has marked its parameters, so the chain is only followed once allocation needs it:
 // see homeOf.
-func (a *Allocator[I, B, F]) recordFeed(instr I) {
-	defs := instr.Defs(&a.vs)
-	if len(defs) != 1 {
+func (a *Allocator[I, B, F]) recordFeed(def VReg, ndefs int, uses []VReg) {
+	if ndefs != 1 {
 		return
 	}
-	def := defs[0] // Uses reuses the slice Defs returned.
-	uses := instr.Uses(&a.vs)
 	if len(uses) != 1 || uses[0].IsRealReg() {
 		return
 	}
