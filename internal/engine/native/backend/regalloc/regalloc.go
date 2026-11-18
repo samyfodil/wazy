@@ -923,8 +923,8 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 		if instr.IsCopy() {
 			def := instr.Defs(&a.vs)[0]
 			a.copies = append(a.copies, _copy[I, B, F]{src: useState, dstID: def.ID()})
-			r := def.RealReg()
-			if r != RealRegInvalid {
+			// A reserved register is written behind the allocator's back, so no value may live in it.
+			if r := def.RealReg(); r != RealRegInvalid && a.allocatableSet.has(r) {
 				if !useState.isPhi { // TODO: no idea why do we need this.
 					useState.desiredLoc = newDesiredLocReg(r)
 					desiredUpdated = append(desiredUpdated, useState)
