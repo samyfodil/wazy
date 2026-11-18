@@ -545,3 +545,34 @@ func TestAllocator_preloadLoopLiveIns_frees(t *testing.T) {
 		require.Equal(t, RealReg(1), unused.r)
 	})
 }
+
+func TestAllocator_edgesOf(t *testing.T) {
+	b0, b1, b2 := newMockBlock(0), newMockBlock(1), newMockBlock(2)
+	b1.addPred(b0)
+	b2.addPred(b0)
+	b2.addPred(b1)
+	b2.succs = append(b2.succs, nil) // The return block.
+	f := newMockFunction(b0, b1, b2)
+
+	a := _newAllocator(&RegisterInfo{})
+	st := func(b *mockBlock) *blockState[*mockInstr, *mockBlock, *mockFunction] {
+		return a.getOrAllocateBlockState(b.ID())
+	}
+	type e = edge[*mockInstr, *mockBlock, *mockFunction]
+	succs, preds := a.edgesOf(f, b0, st(b0))
+	require.Equal(t, []e{{blk: b1, st: st(b1)}, {blk: b2, st: st(b2)}}, succs)
+	require.Equal(t, 0, len(preds))
+	succs, preds = a.edgesOf(f, b2, st(b2))
+	require.Equal(t, []e{{}}, succs)
+	require.Equal(t, []e{{blk: b0, st: st(b0)}, {blk: b1, st: st(b1)}}, preds)
+
+	// They are recorded once: the CFG does not change while it is allocated.
+	b0.succs = nil
+	succs, _ = a.edgesOf(f, b0, st(b0))
+	require.Equal(t, 2, len(succs))
+	// Appending to what one returns does not overwrite the next block's.
+	grown := append(succs, e{blk: b2})
+	require.Equal(t, b2, grown[2].blk)
+	_, preds = a.edgesOf(f, b2, st(b2))
+	require.Equal(t, b0, preds[0].blk)
+}
