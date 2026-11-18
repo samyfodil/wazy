@@ -311,9 +311,10 @@ func (c *compiler) Init() {
 
 // InitModule implements Compiler.InitModule.
 func (c *compiler) InitModule() {
-	// GetFunctionABI re-initializes an entry whenever it is not Initialized, and append writes
-	// zeroes over the retained backing array, so truncating is a complete reset.
-	c.abis = c.abis[:0]
+	// GetFunctionABI re-initializes an entry that is not Initialized, into the slices it already has.
+	for i := range c.abis {
+		c.abis[i].Initialized = false
+	}
 }
 
 // ValueDefinition implements Compiler.ValueDefinition.
@@ -436,7 +437,7 @@ func (c *compiler) TakeBuf() []byte {
 
 // bodiesChunk is how much code TakeBuf makes room for at once. A function with more than a
 // quarter of it gets its own, which the compiler does not keep.
-const bodiesChunk = 64 << 10
+const bodiesChunk = 16 << 10
 
 func (c *compiler) Buf() []byte {
 	return c.buf

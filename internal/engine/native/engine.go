@@ -795,7 +795,9 @@ func (e *engine) compileLocalWasmFunction(
 	// of try_table body ranges and catch-clause landing pads) now, while
 	// the backend's post-compile block-offset bookkeeping for this specific
 	// function is still valid (i.e. before the next be.Init()/Reset()).
-	ehEntries = buildEhEntries(fe.PendingEhEntries(), be.CompiledBlockOffsets(), int64(len(original)))
+	if pending := fe.PendingEhEntries(); len(pending) > 0 {
+		ehEntries = buildEhEntries(pending, be.CompiledBlockOffsets(), int64(len(original)))
+	}
 	frameSize = be.FrameSize()
 
 	// Take ownership of the backend's buffer (== original) instead of cloning it:
