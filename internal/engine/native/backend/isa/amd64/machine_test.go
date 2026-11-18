@@ -562,3 +562,78 @@ L2:
 		})
 	}
 }
+
+// A branch on an add of a constant right before it takes the flag the add sets; one with anything in
+// between, or an add that is not of a constant that fits, tests the sum as usual.
+func Test_machine_lowerAddConstToFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		typ     ssa.Type
+		konst   uint64
+		noConst bool
+		apart   bool
+		exp     string
+	}{
+		{
+			name: "i32 countdown", typ: ssa.TypeI32, konst: 0xffffffff,
+			exp: `
+	movq %rax, %r1?
+	add $-1, %r1d?
+	movq %r1?, %rdx
+`,
+		},
+		{
+			name: "i64", typ: ssa.TypeI64, konst: 2,
+			exp: `
+	movq %rax, %r1?
+	add $2, %r1?
+	movq %r1?, %rdx
+`,
+		},
+		{name: "i64 constant too wide", typ: ssa.TypeI64, konst: 1 << 40},
+		{name: "not a constant", typ: ssa.TypeI32, noConst: true},
+		{name: "not right before the branch", typ: ssa.TypeI32, konst: 1, apart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, b, m := newSetupWithMockContext()
+			x := b.CurrentBlock().AddParam(b, tc.typ)
+			ctx.vRegMap[x] = raxVReg
+			ctx.typeOf[raxVReg.ID()] = tc.typ
+			var y ssa.Value
+			if tc.noConst {
+				y = b.CurrentBlock().AddParam(b, tc.typ)
+			} else {
+				c := b.AllocateInstruction()
+				if tc.typ == ssa.TypeI32 {
+					c.AsIconst32(uint32(tc.konst))
+				} else {
+					c.AsIconst64(tc.konst)
+				}
+				b.InsertInstruction(c)
+				y = c.Return()
+				ctx.definitions[y] = backend.SSAValueDefinition{Instr: c}
+			}
+			ctx.vRegMap[y] = rcxVReg
+			add := b.AllocateInstruction().AsIadd(x, y)
+			b.InsertInstruction(add)
+			sum := add.Return()
+			ctx.vRegMap[sum] = rdxVReg
+			ctx.definitions[sum] = backend.SSAValueDefinition{Instr: add}
+			if tc.apart {
+				b.InsertInstruction(b.AllocateInstruction().AsIconst32(0))
+			}
+			br := b.AllocateInstruction()
+			br.AsBrz(sum, ssa.ValuesNil, b.AllocateBasicBlock())
+			b.InsertInstruction(br)
+
+			ok := m.lowerAddConstToFlag(ctx.definitions[sum], br)
+			require.Equal(t, tc.exp != "", ok)
+			require.Equal(t, ok, add.Lowered())
+			if ok {
+				m.FlushPendingInstructions()
+				m.rootInstr = m.perBlockHead
+				require.Equal(t, tc.exp, m.Format())
+			}
+		})
+	}
+}

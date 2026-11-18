@@ -625,20 +625,49 @@ func (m *machine) LowerConditionalBranch(b *ssa.Instruction) {
 
 		cvalDef.Instr.MarkLowered()
 	default:
-		v := m.getOperand_Reg(cvalDef)
-
 		var cc cond
 		if b.Opcode() == ssa.OpcodeBrz {
 			cc = condZ
 		} else {
 			cc = condNZ
 		}
+		if m.lowerAddConstToFlag(cvalDef, b) {
+			m.insert(m.allocateInstr().asJmpIf(cc, newOperandLabel(target)))
+			return
+		}
+		v := m.getOperand_Reg(cvalDef)
 
 		// Perform test %v, %v to set the flag.
 		cmp := m.allocateInstr().asCmpRmiR(false, v, v.reg(), false)
 		m.insert(cmp)
 		m.insert(m.allocateInstr().asJmpIf(cc, newOperandLabel(target)))
 	}
+}
+
+// lowerAddConstToFlag lowers def, the value branch tests against zero, when it is an add of a
+// constant made right before branch: the add sets the flag itself, and fuses with the jump, rather than
+// leaving it to a test of its own. A loop counting down to its preemption check is one (see
+// ssa.Builder.Countdown). The sum may have other uses, so it is made as usual, into its own register.
+func (m *machine) lowerAddConstToFlag(def backend.SSAValueDefinition, branch *ssa.Instruction) bool {
+	if !def.IsFromInstr() || def.Instr.Opcode() != ssa.OpcodeIadd || def.Instr.Next() != branch || def.Instr.Lowered() {
+		return false
+	}
+	x, y := def.Instr.Arg2()
+	yDef := m.c.ValueDefinition(y)
+	if !yDef.IsFromInstr() || !yDef.Instr.Constant() {
+		return false
+	}
+	_64 := x.Type().Bits() == 64
+	imm, ok := asImm32Operand(yDef.Instr.ConstantVal(), !_64)
+	if !ok {
+		return false
+	}
+	rn := m.getOperand_Reg(m.c.ValueDefinition(x))
+	tmp := m.copyToTmp(rn.reg())
+	m.insert(m.allocateInstr().asAluRmiR(aluRmiROpcodeAdd, imm, tmp, _64))
+	m.copyTo(tmp, m.c.VRegOf(def.Instr.Return()))
+	def.Instr.MarkLowered()
+	return true
 }
 
 // LowerInstr implements backend.Machine.
