@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/samyfodil/wazy/api"
+	"github.com/samyfodil/wazy/internal/filecache"
 	"github.com/samyfodil/wazy/internal/platform"
 	"github.com/samyfodil/wazy/internal/testing/require"
 	"github.com/samyfodil/wazy/internal/wasm"
@@ -35,6 +36,111 @@ func Test_executablesFinalizer(t *testing.T) {
 	exec.executable = b
 	executablesFinalizer(exec)
 	require.Nil(t, exec.executable)
+}
+
+func Test_executablesFinalizer_segment(t *testing.T) {
+	b, err := platform.MmapCodeSegment(200)
+	require.NoError(t, err)
+
+	exec := &executables{segment: b, executable: b[:100:100], entryPreambles: b[128:], entryPreamblesPtrs: []*byte{&b[128]}}
+	executablesFinalizer(exec)
+	require.Nil(t, exec.segment)
+	require.Nil(t, exec.executable)
+	require.Nil(t, exec.entryPreambles)
+	require.Nil(t, exec.entryPreamblesPtrs)
+}
+
+// TestEngine_mapCode compiles a module, which leaves its code on the heap, and requires the first
+// instantiation to map it once, the code and the entry preambles in one segment, and the engine to find
+// the module by address from then on.
+func TestEngine_mapCode(t *testing.T) {
+	ctx := context.Background()
+	newModule := func(id byte) *wasm.Module {
+		return &wasm.Module{
+			TypeSection:     []wasm.FunctionType{{}, {Params: []wasm.ValueType{wasm.ValueTypeI32}}},
+			FunctionSection: []wasm.Index{0, 1},
+			CodeSection: []wasm.Code{
+				{Body: []byte{wasm.OpcodeI32Const, 0, wasm.OpcodeCall, 1, wasm.OpcodeEnd}},
+				{Body: []byte{wasm.OpcodeEnd}},
+			},
+			ID: wasm.ModuleID{id},
+		}
+	}
+
+	t.Run("instantiation maps", func(t *testing.T) {
+		e := NewEngine(ctx, api.CoreFeaturesV2, nil).(*engine)
+		m := newModule(1)
+		require.NoError(t, e.CompileModule(ctx, m, nil))
+		cm, ok := e.getCompiledModuleFromMemory(m, false)
+		require.True(t, ok)
+		require.Nil(t, cm.executable)
+		require.Nil(t, cm.entryPreamblesPtrs)
+		require.Equal(t, 0, len(e.sortedCompiledModules))
+		code := append([]byte(nil), cm.unmapped.executable...)
+		preambles := append([]byte(nil), cm.unmapped.preambles...)
+		offsets := cm.unmapped.preambleOffsets
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := e.NewModuleEngine(m, &wasm.ModuleInstance{})
+				require.NoError(t, err)
+			}()
+		}
+		wg.Wait()
+
+		require.Nil(t, cm.unmapped)
+		require.Equal(t, code, cm.executable)
+		require.Equal(t, preambles, cm.entryPreambles)
+		require.Equal(t, &cm.segment[0], &cm.executable[0])
+		require.True(t, uintptr(unsafe.Pointer(&cm.entryPreambles[0]))&(preambleAlignment-1) == 0)
+		for i, ptr := range cm.entryPreamblesPtrs {
+			require.Equal(t, &cm.entryPreambles[offsets[i]], ptr)
+		}
+		require.Equal(t, []*compiledModule{cm}, e.sortedCompiledModules)
+		require.Equal(t, cm, e.compiledModuleOfAddr(uintptr(unsafe.Pointer(&cm.executable[len(code)-1]))))
+
+		e.DeleteCompiledModule(m)
+		require.Equal(t, 0, len(e.sortedCompiledModules))
+	})
+
+	t.Run("deleted before it maps", func(t *testing.T) {
+		e := NewEngine(ctx, api.CoreFeaturesV2, nil).(*engine)
+		m := newModule(2)
+		require.NoError(t, e.CompileModule(ctx, m, nil))
+		cm, ok := e.getCompiledModuleFromMemory(m, false)
+		require.True(t, ok)
+		e.DeleteCompiledModule(m)
+		require.NoError(t, cm.mapCode())
+		require.NotNil(t, cm.executable)
+		require.Equal(t, 0, len(e.sortedCompiledModules))
+	})
+
+	t.Run("cached before anything maps", func(t *testing.T) {
+		e := NewEngine(ctx, api.CoreFeaturesV2, filecache.New(t.TempDir())).(*engine)
+		m := newModule(3)
+		require.NoError(t, e.CompileModule(ctx, m, nil))
+		cm, ok := e.getCompiledModuleFromMemory(m, false)
+		require.True(t, ok)
+		require.NotNil(t, cm.unmapped)
+		code, preambles := cm.unmapped.executable, cm.unmapped.preambles
+
+		// Another engine on the same cache loads it mapped, as compiled.
+		e2 := NewEngine(ctx, api.CoreFeaturesV2, e.fileCache).(*engine)
+		got, hit, err := e2.getCompiledModule(m, nil)
+		require.NoError(t, err)
+		require.True(t, hit)
+		require.Nil(t, got.unmapped)
+		require.Equal(t, code, got.executable)
+		require.Equal(t, preambles, got.entryPreambles)
+		require.Equal(t, len(cm.unmapped.preambleOffsets), len(got.entryPreamblesPtrs))
+		for i, off := range cm.unmapped.preambleOffsets {
+			require.Equal(t, &got.entryPreambles[off], got.entryPreamblesPtrs[i])
+		}
+		require.Equal(t, []*compiledModule{got}, e2.sortedCompiledModules)
+	})
 }
 
 type fakeFinalizer map[*executables]func(module *executables)
@@ -154,7 +260,7 @@ func TestEngine_CompileModule_workers(t *testing.T) {
 	several, err := e.compileModule(context.Background(), m, nil)
 	require.NoError(t, err)
 	require.Equal(t, one.functionOffsets, several.functionOffsets)
-	require.Equal(t, one.executable, several.executable)
+	require.Equal(t, one.unmapped.executable, several.unmapped.executable)
 }
 
 func TestEngine_CompileModule_alignment(t *testing.T) {
@@ -178,6 +284,7 @@ func TestEngine_CompileModule_alignment(t *testing.T) {
 
 	cm, ok := e.getCompiledModuleFromMemory(okModule, false)
 	require.True(t, ok)
+	require.NoError(t, cm.mapCode())
 
 	for _, offset := range cm.functionOffsets {
 		require.True(t, offset&15 == 0)
@@ -406,7 +513,7 @@ func TestEngine_CompileModule_concurrent(t *testing.T) {
 	for i, m := range mods {
 		cm, err := e.compileModule(ctx, m, nil)
 		require.NoError(t, err)
-		want[i] = append([]byte(nil), cm.executable...)
+		want[i] = append([]byte(nil), cm.unmapped.executable...)
 	}
 
 	got := make([][]byte, len(mods))
@@ -421,7 +528,7 @@ func TestEngine_CompileModule_concurrent(t *testing.T) {
 				errs[i] = err
 				return
 			}
-			got[i] = append([]byte(nil), cm.executable...)
+			got[i] = append([]byte(nil), cm.unmapped.executable...)
 		}()
 	}
 	wg.Wait()
