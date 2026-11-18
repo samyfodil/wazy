@@ -178,6 +178,12 @@ func (m *machine) constructEntryPreamble(sig *ssa.Signature) (root *instruction)
 	// 		ldr preempt, [savedExecutionContextPtr, #PreemptWordAddress]
 	cur = m.loadOrStoreAtExecutionContext(preemptVReg, nativeapi.ExecutionContextOffsetPreemptWordAddress, false, cur)
 
+	// And the context pointers into the registers wasm functions take them in: see execCtxArgVReg.
+	// 		mov execCtx, x0
+	// 		mov moduleCtx, x1
+	cur = m.move64(execCtxArgVReg, executionContextPtrReg, cur)
+	cur = m.move64(moduleCtxArgVReg, x1VReg, cur)
+
 	prReg := paramResultSlicePtr
 	if len(abi.Args) > 2 && len(abi.Rets) > 0 {
 		// paramResultSlicePtr is modified during the execution of goEntryPreamblePassArg,

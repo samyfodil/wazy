@@ -27,7 +27,8 @@ func (m *machine) CompileGoFunctionTrampoline(exitCode nativeapi.ExitCode, sig *
 	cur.asNop0()
 	m.rootInstr = cur
 
-	// Execution context is always the first argument.
+	// Execution context is the first argument, but of a host function, which wasm functions call, in
+	// execCtxArgVReg.
 	execCtrPtr := x0VReg
 
 	// In the following, we create the following stack layout:
@@ -59,6 +60,10 @@ func (m *machine) CompileGoFunctionTrampoline(exitCode nativeapi.ExitCode, sig *
 	// therefore will be accessed as the usual []uint64. So that's where we need to pass/receive
 	// the arguments/return values.
 
+	if needModuleContextPtr {
+		cur = m.move64(execCtrPtr, execCtxArgVReg, cur)
+	}
+
 	// First of all, to update the SP, and create "ReturnAddress + size_of_arg_ret".
 	cur = m.createReturnAddrAndSizeOfArgRetSlot(cur)
 
@@ -77,7 +82,7 @@ func (m *machine) CompileGoFunctionTrampoline(exitCode nativeapi.ExitCode, sig *
 	// signatures keep the full check, exactly as before.
 	requiredStackSizeForGoCall := goCallStackSize + frameInfoSize
 	if requiredStackSizeForGoCall > backend.StackBoundsCheckMarginBytes {
-		cur = m.insertStackBoundsCheck(requiredStackSizeForGoCall, cur)
+		cur = m.insertStackBoundsCheck(requiredStackSizeForGoCall, execCtrPtr, cur)
 	}
 
 	originalArg0Reg := x17VReg // Caller save, so we can use it for whatever we want.
@@ -95,8 +100,7 @@ func (m *machine) CompileGoFunctionTrampoline(exitCode nativeapi.ExitCode, sig *
 			panic("BUG: too large or un-aligned offset for goFunctionCallCalleeModuleContextOpaque in execution context")
 		}
 
-		// Module context is always the second argument.
-		moduleCtrPtr := x1VReg
+		moduleCtrPtr := moduleCtxArgVReg
 		store := m.allocateInstr()
 		amode := m.amodePool.Allocate()
 		*amode = addressMode{kind: addressModeKindRegUnsignedImm12, rn: execCtrPtr, imm: offset}

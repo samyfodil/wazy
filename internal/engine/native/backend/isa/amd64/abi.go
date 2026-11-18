@@ -27,6 +27,28 @@ var (
 // right there.
 var preemptVReg = r13VReg
 
+// execCtxArgVReg and moduleCtxArgVReg are where a wasm function takes the execution and module context
+// pointers, in place of the first two argument registers, which a call to a wasm function leaves unset.
+// Both are callee-saved.
+//
+// A function that calls wasm functions pins them there (see PinContext): they are reserved out of the
+// registers it allocates, like preemptVReg, so its calls pass them on without moving or saving them. One
+// that does not can allocate them, and its prologue saves them like any callee-saved register.
+//
+// The execution context is the same for every frame of a call engine. The module context changes at a
+// call that may reach another module's function: the caller sets moduleCtxArgVReg to the callee's, and
+// puts its own back after the call (see prepareCall). That covers calls through a table or a reference,
+// to an import, to a function that may return_call out of the module (ssa.Instruction.TailCallsOut), and
+// a call a throw may resume at, whose registers are the thrower's (ssa.Instruction.MayThrow).
+//
+// r15 and r14 are the last two registers allocated, and no instruction writes either implicitly.
+var (
+	execCtxArgVReg   = r15VReg
+	moduleCtxArgVReg = r14VReg
+	// ctxRegs is the set of both, which a function that pins them reserves.
+	ctxRegs = regalloc.NewRegSet(r15, r14)
+)
+
 var regInfo = &regalloc.RegisterInfo{
 	AllocatableRegisters: [regalloc.NumRegType][]regalloc.RealReg{
 		regalloc.RegTypeInt: {
@@ -41,6 +63,7 @@ var regInfo = &regalloc.RegisterInfo{
 		rdx, r12, r13, r14, r15,
 		xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15,
 	),
+	CalleeSavedArgRegisters: ctxRegs,
 	CallerSavedRegisters: regalloc.NewRegSet(
 		rax, rcx, rbx, rsi, rdi, r8, r9, r10, r11,
 		xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7,
@@ -61,6 +84,12 @@ var regInfo = &regalloc.RegisterInfo{
 	},
 }
 
+// PinContext implements backend.Machine.
+func (m *machine) PinContext() (execCtx, moduleCtx regalloc.VReg) {
+	m.ctxPinned = true
+	return execCtxArgVReg, moduleCtxArgVReg
+}
+
 // ArgsResultsRegs implements backend.Machine.
 func (m *machine) ArgsResultsRegs() (argResultInts, argResultFloats []regalloc.RealReg) {
 	return intArgResultRegs, floatArgResultRegs
@@ -75,6 +104,12 @@ func (m *machine) LowerParams(args []ssa.Value) {
 			continue
 		}
 		reg := m.c.VRegOf(ssaArg)
+		if i < 2 && m.c.SSABuilder().Signature().WasmFunction {
+			if !m.ctxPinned {
+				m.InsertMove(reg, [2]regalloc.VReg{execCtxArgVReg, moduleCtxArgVReg}[i], ssa.TypeI64)
+			}
+			continue
+		}
 		arg := &a.Args[i]
 		if arg.Kind == backend.ABIArgKindReg {
 			m.InsertMove(reg, arg.Reg, arg.Type)

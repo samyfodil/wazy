@@ -2883,7 +2883,6 @@ func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.E
 	condDef := m.compiler.ValueDefinition(cond)
 	trapCond := m.lowerTrapCond(condDef)
 
-	// The island reloads the execution context from the slot the prologue fills: see needsCtxSlot.
 	cbr := m.allocateInstr()
 	cbr.asCondBr(trapCond, m.getOrCreateTrapIsland(code), false /* ignored */)
 	m.insert(cbr)
@@ -3195,6 +3194,9 @@ func (m *machine) lowerAtomicStoreImpl(rn, rt operand, size uint64) {
 // copyToTmp copies the given regalloc.VReg to a temporary register. This is called before cbr to avoid the regalloc issue
 // e.g. reload happening in the middle of the exit sequence which is not the path the normal path executes
 func (m *machine) copyToTmp(v regalloc.VReg) regalloc.VReg {
+	if v == execCtxArgVReg {
+		return v // Reserved, so never reloaded.
+	}
 	typ := m.compiler.TypeOf(v)
 	mov := m.allocateInstr()
 	tmp := m.compiler.AllocateVReg(typ)

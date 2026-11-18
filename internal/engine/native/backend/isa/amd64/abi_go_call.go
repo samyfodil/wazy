@@ -26,8 +26,12 @@ func (m *machine) CompileGoFunctionTrampoline(exitCode nativeapi.ExitCode, sig *
 	cur := m.allocateNop()
 	m.rootInstr = cur
 
-	// Execution context is always the first argument.
+	// Execution context is the first argument, but of a host function, which wasm functions call, in
+	// execCtxArgVReg.
 	execCtrPtr := raxVReg
+	if needModuleContextPtr {
+		cur = linkInstr(cur, m.allocateInstr().asMovRR(execCtxArgVReg, execCtrPtr, true))
+	}
 
 	// First we update RBP and RSP just like the normal prologue.
 	//
@@ -59,14 +63,14 @@ func (m *machine) CompileGoFunctionTrampoline(exitCode nativeapi.ExitCode, sig *
 	// signatures keep the full check, exactly as before.
 	requiredStackSizeForGoCall := goSliceSizeAligned + 8 // size of the Go slice, incl. the pushed slice-size field.
 	if requiredStackSizeForGoCall > backend.StackBoundsCheckMarginBytes {
-		cur = m.insertStackBoundsCheck(requiredStackSizeForGoCall, cur)
+		cur = m.insertStackBoundsCheck(requiredStackSizeForGoCall, execCtrPtr, cur)
 	}
 
 	// Save the callee saved registers.
 	cur = m.saveRegistersInExecutionContext(cur, execCtrPtr, calleeSavedVRegs)
 
 	if needModuleContextPtr {
-		moduleCtrPtr := rbxVReg // Module context is always the second argument.
+		moduleCtrPtr := moduleCtxArgVReg
 		mem := m.newAmodeImmReg(
 			nativeapi.ExecutionContextOffsetGoFunctionCallCalleeModuleContextOpaque.U32(),
 			execCtrPtr)
@@ -356,7 +360,7 @@ func (m *machine) storeReturnAddressAndExit(cur *instruction, execCtx regalloc.V
 
 // saveRequiredRegs is the set of registers that must be saved/restored during growing stack when there's insufficient
 // stack space left. Basically this is the all allocatable registers except for RSP and RBP, and RAX which contains the
-// execution context pointer. ExecCtx pointer is always the first argument so we don't need to save it.
+// execution context pointer whenever the sequence is entered, and which no wasm function takes an argument in.
 var stackGrowSaveVRegs = []regalloc.VReg{
 	rdxVReg, r12VReg, r13VReg, r14VReg, r15VReg,
 	rcxVReg, rbxVReg, rsiVReg, rdiVReg, r8VReg, r9VReg, r10VReg, r11VReg,
@@ -503,7 +507,7 @@ func (m *machine) CompileThrowTransferRegisterRestore() []byte {
 // insertStackBoundsCheck will insert the instructions after `cur` to check the
 // stack bounds, and if there's no sufficient spaces required for the function,
 // exit the execution and try growing it in Go world.
-func (m *machine) insertStackBoundsCheck(requiredStackSize int64, cur *instruction) *instruction {
+func (m *machine) insertStackBoundsCheck(requiredStackSize int64, execCtx regalloc.VReg, cur *instruction) *instruction {
 	//		add $requiredStackSize, %rsp ;; Temporarily update the sp.
 	// 		cmp ExecutionContextOffsetStackBottomPtr(%rax), %rsp ;; Compare the stack bottom and the sp.
 	// 		ja .ok
@@ -523,7 +527,7 @@ func (m *machine) insertStackBoundsCheck(requiredStackSize int64, cur *instructi
 		cur = m.addRSP(-int32(adjust), cur)
 	}
 	cur = linkInstr(cur, m.allocateInstr().asCmpRmiR(true,
-		newOperandMem(m.newAmodeImmReg(nativeapi.ExecutionContextOffsetStackBottomPtr.U32(), raxVReg)),
+		newOperandMem(m.newAmodeImmReg(nativeapi.ExecutionContextOffsetStackBottomPtr.U32(), execCtx)),
 		rspVReg, true))
 
 	ja := m.allocateInstr()
@@ -534,15 +538,23 @@ func (m *machine) insertStackBoundsCheck(requiredStackSize int64, cur *instructi
 	}
 
 	// Save the temporary.
-
-	cur = linkInstr(cur, m.allocateInstr().asPush64(newOperandReg(r15VReg)))
+	tmp := r15VReg
+	if execCtx == tmp {
+		tmp = r14VReg
+	}
+	cur = linkInstr(cur, m.allocateInstr().asPush64(newOperandReg(tmp)))
 	// Load the required size to the temporary.
-	cur = linkInstr(cur, m.allocateInstr().asImm(r15VReg, uint64(requiredStackSize), true))
+	cur = linkInstr(cur, m.allocateInstr().asImm(tmp, uint64(requiredStackSize), true))
 	// Set the required size in the execution context.
-	cur = linkInstr(cur, m.allocateInstr().asMovRM(r15VReg,
-		newOperandMem(m.newAmodeImmReg(nativeapi.ExecutionContextOffsetStackGrowRequiredSize.U32(), raxVReg)), 8))
+	cur = linkInstr(cur, m.allocateInstr().asMovRM(tmp,
+		newOperandMem(m.newAmodeImmReg(nativeapi.ExecutionContextOffsetStackGrowRequiredSize.U32(), execCtx)), 8))
 	// Restore the temporary.
-	cur = linkInstr(cur, m.allocateInstr().asPop64(r15VReg))
+	cur = linkInstr(cur, m.allocateInstr().asPop64(tmp))
+	// The stack grow call sequence takes the execution context in RAX, which no wasm function takes
+	// an argument in.
+	if execCtx != raxVReg {
+		cur = linkInstr(cur, m.allocateInstr().asMovRR(execCtx, raxVReg, true))
+	}
 	// Call the Go function to grow the stack.
 	cur = linkInstr(cur, m.allocateInstr().asCallIndirect(newOperandMem(m.newAmodeImmReg(
 		nativeapi.ExecutionContextOffsetStackGrowCallTrampolineAddress.U32(), raxVReg)), nil))

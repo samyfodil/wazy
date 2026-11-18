@@ -52,6 +52,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 				},
 			},
 			exp: `
+	mov x0, x22
 	movz x27, #0xa0, lsl 0
 	sub sp, sp, x27
 	stp x30, x27, [sp, #-0x10]!
@@ -68,7 +69,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 	stp q26, q27, [x0, #0x130]
 	stp q28, q29, [x0, #0x150]
 	stp q30, q31, [x0, #0x170]
-	str x1, [x0, #0x260]
+	str x23, [x0, #0x260]
 	sub sp, sp, #0x120
 	mov x15, sp
 	str q0, [x15], #0x10
@@ -166,6 +167,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 			},
 			needModuleContextPtr: true,
 			exp: `
+	mov x0, x22
 	stp x30, xzr, [sp, #-0x10]!
 	stp x19, x20, [x0, #0x60]
 	stp x21, x22, [x0, #0x70]
@@ -179,7 +181,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 	stp q26, q27, [x0, #0x130]
 	stp q28, q29, [x0, #0x150]
 	stp q30, q31, [x0, #0x170]
-	str x1, [x0, #0x260]
+	str x23, [x0, #0x260]
 	sub sp, sp, #0x20
 	mov x15, sp
 	str d0, [x15], #0x8
@@ -224,6 +226,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 			},
 			needModuleContextPtr: true,
 			exp: `
+	mov x0, x22
 	stp x30, xzr, [sp, #-0x10]!
 	stp x19, x20, [x0, #0x60]
 	stp x21, x22, [x0, #0x70]
@@ -237,7 +240,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 	stp q26, q27, [x0, #0x130]
 	stp q28, q29, [x0, #0x150]
 	stp q30, q31, [x0, #0x170]
-	str x1, [x0, #0x260]
+	str x23, [x0, #0x260]
 	sub sp, sp, #0x20
 	mov x15, sp
 	str d0, [x15], #0x8

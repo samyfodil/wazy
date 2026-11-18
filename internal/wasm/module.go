@@ -26,10 +26,21 @@ import (
 type Module struct {
 	// FunctionMayThrow is indexed by function index (imports first) and is false for a function that can
 	// never throw a wasm exception, so a caller's try_table need not be ready to catch at its call. It is
-	// set by validation when exception handling is enabled, and nil otherwise. See mayThrowBuilder.
+	// set by validation when exception handling is enabled, and nil otherwise. See reachBuilder.
 	FunctionMayThrow []bool
 	// mayThrow collects FunctionMayThrow's inputs while the functions are validated.
-	mayThrow *mayThrowBuilder
+	mayThrow *reachBuilder
+
+	// FunctionTailCallsOut is indexed by function index (imports first) and true for a function a call
+	// to which may return from another module's function: an import, or a function that makes, or
+	// return_calls one that makes, a return_call that can leave the module (to an import, or through a
+	// table or a reference). Such a call can come back with that module's context in place of the
+	// caller's. Set by validation: a function past its end does not, and it is empty in a module with no
+	// return_call, which is most. Nil where validation has not set it.
+	FunctionTailCallsOut []bool
+	// tailCallsOut collects FunctionTailCallsOut's inputs while the functions are validated, from the
+	// first return_call on. See tailCalls.
+	tailCallsOut *reachBuilder
 
 	// FunctionCallEffects is indexed by local function index and holds what a call to the function may
 	// change that its caller has cached, so the native compiler reloads only that after the call. See
@@ -558,10 +569,11 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 	vs := &stacks{}
 	m.FunctionMayThrow = nil
 	if enabledFeatures.IsEnabled(api.CoreFeatureExceptionHandling) {
-		m.mayThrow = &mayThrowBuilder{direct: make([]bool, len(functions)), imports: m.ImportFunctionCount}
+		m.mayThrow = &reachBuilder{direct: make([]bool, len(functions)), imports: m.ImportFunctionCount}
 	}
 	m.FunctionNeedsEntryCheck, m.FunctionCallWork = nil, nil
 	m.FunctionCallEffects = nil
+	m.FunctionTailCallsOut, m.tailCallsOut = nil, nil
 	m.callEffects = newCallEffectsBuilder(m, uint32(len(functions)-len(m.FunctionSection)))
 	m.ForeignFuncRefs = m.foreignFuncRefs(declaredFuncIndexes, functions, globals, tags)
 	m.entryChecks = newEntryCheckBuilder(m, uint32(len(functions)-len(m.FunctionSection)))
@@ -571,12 +583,12 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 		}
 		c := &m.CodeSection[idx]
 		if c.GoFunc != nil {
-			m.mayThrow.throws(Index(idx))
+			m.mayThrow.mark(Index(idx))
 			m.callEffects.mark(Index(idx), callEffectsAll)
 			continue
 		}
 		if err = m.validateFunction(vs, enabledFeatures, Index(idx), functions, globals, memories, tables, tags, declaredFuncIndexes, br); err != nil {
-			m.mayThrow, m.entryChecks, m.callEffects = nil, nil, nil
+			m.mayThrow, m.entryChecks, m.callEffects, m.tailCallsOut = nil, nil, nil, nil
 			return fmt.Errorf("invalid %s: %w", m.funcDesc(SectionIDFunction, Index(idx)), err)
 		}
 	}
@@ -584,11 +596,28 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 	m.entryChecks = nil
 	m.FunctionCallEffects = m.callEffects.solve()
 	m.callEffects = nil
+	m.FunctionTailCallsOut = noTailCallsOut
+	if m.tailCallsOut != nil {
+		m.FunctionTailCallsOut = m.tailCallsOut.solve()
+		m.tailCallsOut = nil
+	}
 	if m.mayThrow != nil {
 		m.FunctionMayThrow = m.mayThrow.solve()
 		m.mayThrow = nil
 	}
 	return nil
+}
+
+// noTailCallsOut is FunctionTailCallsOut of a module with no return_call.
+var noTailCallsOut = []bool{}
+
+// tailCalls returns the builder of FunctionTailCallsOut, made when validation meets the first return_call
+// of the module, whose function index space has n functions.
+func (m *Module) tailCalls(n int) *reachBuilder {
+	if m.tailCallsOut == nil {
+		m.tailCallsOut = &reachBuilder{direct: make([]bool, n), imports: m.ImportFunctionCount}
+	}
+	return m.tailCallsOut
 }
 
 // declaredFunctionIndexes returns a set of function indexes that can be used as an immediate for OpcodeRefFunc instruction.

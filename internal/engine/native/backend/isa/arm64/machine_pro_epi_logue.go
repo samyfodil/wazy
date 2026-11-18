@@ -170,8 +170,8 @@ func (m *machine) emitFpConstPool() {
 // lowerExitIfTrueWithCodeShared at the end of the function body. Islands are
 // only ever branched to (never fallen into) and never return, so they can be
 // emitted after register allocation using real registers only: the execution
-// context arrives in the reserved tmp register and x17 serves as scratch,
-// which is fine to clobber on a path that exits the function.
+// context is in execCtxArgVReg or the reserved tmp register, and x17 serves as
+// scratch, which is fine to clobber on a path that exits the function.
 func (m *machine) emitTrapIslands() {
 	if len(m.trapIslands) == 0 {
 		return
@@ -192,13 +192,18 @@ func (m *machine) emitTrapIslands() {
 		pos.begin, pos.end = nop, nop
 		cur = linkInstr(cur, nop)
 
-		// Reload the execution context from the reserved ctx slot.
-		execOff, _ := m.EhCtxSlotOffsets()
-		reloadMode := m.amodePool.Allocate()
-		*reloadMode = addressMode{kind: addressModeKindRegUnsignedImm12, rn: spVReg, imm: execOff}
-		reload := m.allocateInstr()
-		reload.asULoad(tmpRegVReg, reloadMode, 64)
-		cur = linkInstr(cur, reload)
+		// A function that writes the register the execution context came in reloads it from the slot the
+		// prologue fills.
+		ctx := execCtxArgVReg
+		if !m.execCtxKept() {
+			execOff, _ := m.EhCtxSlotOffsets()
+			reloadMode := m.amodePool.Allocate()
+			*reloadMode = addressMode{kind: addressModeKindRegUnsignedImm12, rn: spVReg, imm: execOff}
+			reload := m.allocateInstr()
+			reload.asULoad(tmpRegVReg, reloadMode, 64)
+			cur = linkInstr(cur, reload)
+			ctx = tmpRegVReg
+		}
 
 		// Set the exit code in the execution context.
 		movz := m.allocateInstr()
@@ -214,7 +219,7 @@ func (m *machine) emitTrapIslands() {
 		mode := m.amodePool.Allocate()
 		*mode = addressMode{
 			kind: addressModeKindRegUnsignedImm12,
-			rn:   tmpRegVReg, imm: nativeapi.ExecutionContextOffsetExitCodeOffset.I64(),
+			rn:   ctx, imm: nativeapi.ExecutionContextOffsetExitCodeOffset.I64(),
 		}
 		setExitCode.asStore(operandNR(x17VReg), mode, 32)
 		cur = linkInstr(cur, setExitCode)
@@ -228,7 +233,7 @@ func (m *machine) emitTrapIslands() {
 		mode2 := m.amodePool.Allocate()
 		*mode2 = addressMode{
 			kind: addressModeKindRegUnsignedImm12,
-			rn:   tmpRegVReg, imm: nativeapi.ExecutionContextOffsetStackPointerBeforeGoCall.I64(),
+			rn:   ctx, imm: nativeapi.ExecutionContextOffsetStackPointerBeforeGoCall.I64(),
 		}
 		strSp.asStore(operandNR(x17VReg), mode2, 64)
 		cur = linkInstr(cur, strSp)
@@ -242,13 +247,13 @@ func (m *machine) emitTrapIslands() {
 		mode3 := m.amodePool.Allocate()
 		*mode3 = addressMode{
 			kind: addressModeKindRegUnsignedImm12,
-			rn:   tmpRegVReg, imm: nativeapi.ExecutionContextOffsetGoCallReturnAddress.I64(),
+			rn:   ctx, imm: nativeapi.ExecutionContextOffsetGoCallReturnAddress.I64(),
 		}
 		strAddr.asStore(operandNR(x17VReg), mode3, 64)
 		cur = linkInstr(cur, strAddr)
 
 		exitSeq := m.allocateInstr()
-		exitSeq.asExitSequence(tmpRegVReg)
+		exitSeq.asExitSequence(ctx)
 		cur = linkInstr(cur, exitSeq)
 	}
 
@@ -283,7 +288,7 @@ func (m *machine) setupPrologue() {
 	cur = m.createReturnAddrAndSizeOfArgRetSlot(cur)
 
 	if !m.stackBoundsCheckDisabled && !m.canSkipStackBoundsCheck() {
-		cur = m.insertStackBoundsCheck(m.requiredStackSize(), cur)
+		cur = m.insertStackBoundsCheck(m.requiredStackSize(), execCtxArgVReg, cur)
 	}
 
 	// Decrement SP if spillSlotSize > 0.
@@ -408,22 +413,19 @@ func (m *machine) setupPrologue() {
 	}
 	cur = m.createFrameSizeSlot(cur, m.frameSize(), below)
 
-	// P3.0: for functions with an EH context, store the entry-ABI context
-	// registers (execCtx in x0, moduleCtx in x1) into the reserved fixed
-	// slots at the bottom of the spill region ([SP+16]/[SP+24]). RegAlloc
-	// reserved ehCtxReservedSlotSize bytes there, and SP is now at its final
-	// value (below the frame-size slot). x0/x1 still hold execCtx/moduleCtx
-	// here: x0 always points at the execution context whenever native code is
-	// entered from Go (including after the stack-grow re-entry, see
-	// saveRequiredRegs), and x1 is saved/restored across that re-entry -- the
-	// same invariant that lets the function body read them after the prologue.
-	// Nothing reads these slots yet (P3.0), so runtime behavior is unchanged.
-	// A function with trap islands stores the execution context too: they reload it from there.
-	if m.needsCtxSlot() {
+	// P3.0: for functions with an EH context, store the context registers
+	// into the reserved fixed slots at the bottom of the spill region
+	// ([SP+16]/[SP+24]). RegAlloc reserved ehCtxReservedSlotSize bytes there,
+	// and SP is now at its final value (below the frame-size slot). The
+	// context registers still hold the context pointers here: nothing before
+	// the function's body writes them. Nothing reads the EH slots yet (P3.0).
+	// A function with trap islands stores the execution context too where it
+	// writes its register: they reload it from there.
+	if m.hasEHContext || len(m.trapIslands) > 0 && !m.execCtxKept() {
 		execOff, modOff := m.EhCtxSlotOffsets()
-		cur = m.storeEhCtxSlot(cur, x0VReg, execOff)
+		cur = m.storeEhCtxSlot(cur, execCtxArgVReg, execOff)
 		if m.hasEHContext {
-			cur = m.storeEhCtxSlot(cur, x1VReg, modOff)
+			cur = m.storeEhCtxSlot(cur, moduleCtxArgVReg, modOff)
 		}
 	}
 
@@ -643,7 +645,8 @@ func (m *machine) removeUntilRet(cur *instruction) {
 
 // saveRequiredRegs is the set of registers that must be saved/restored during growing stack when there's insufficient
 // stack space left. Basically this is the combination of CalleeSavedRegisters plus argument registers execpt for x0,
-// which always points to the execution context whenever the native code is entered from Go.
+// which no wasm function takes an argument in, and which holds the execution context whenever the sequence is
+// entered, as when Go comes back.
 var saveRequiredRegs = []regalloc.VReg{
 	x1VReg, x2VReg, x3VReg, x4VReg, x5VReg, x6VReg, x7VReg,
 	x19VReg, x20VReg, x21VReg, x22VReg, x23VReg, x24VReg, x25VReg, x26VReg, x28VReg, lrVReg,
@@ -656,7 +659,7 @@ var saveRequiredRegs = []regalloc.VReg{
 // exit the execution and try growing it in Go world.
 //
 // TODO: we should be able to share the instructions across all the functions to reduce the size of compiled executable.
-func (m *machine) insertStackBoundsCheck(requiredStackSize int64, cur *instruction) *instruction {
+func (m *machine) insertStackBoundsCheck(requiredStackSize int64, execCtx regalloc.VReg, cur *instruction) *instruction {
 	if requiredStackSize%16 != 0 {
 		panic("BUG")
 	}
@@ -686,7 +689,7 @@ func (m *machine) insertStackBoundsCheck(requiredStackSize int64, cur *instructi
 	amode := m.amodePool.Allocate()
 	*amode = addressMode{
 		kind: addressModeKindRegUnsignedImm12,
-		rn:   x0VReg, // execution context is always the first argument.
+		rn:   execCtx,
 		imm:  nativeapi.ExecutionContextOffsetStackBottomPtr.I64(),
 	}
 	ldr.asULoad(tmp2, amode, 64)
@@ -714,8 +717,7 @@ func (m *machine) insertStackBoundsCheck(requiredStackSize int64, cur *instructi
 		amode := m.amodePool.Allocate()
 		*amode = addressMode{
 			kind: addressModeKindRegUnsignedImm12,
-			// Execution context is always the first argument.
-			rn: x0VReg, imm: nativeapi.ExecutionContextOffsetStackGrowRequiredSize.I64(),
+			rn:   execCtx, imm: nativeapi.ExecutionContextOffsetStackGrowRequiredSize.I64(),
 		}
 		setRequiredStackSize.asStore(operandNR(tmpRegVReg), amode, 64)
 
@@ -726,11 +728,17 @@ func (m *machine) insertStackBoundsCheck(requiredStackSize int64, cur *instructi
 	amode2 := m.amodePool.Allocate()
 	*amode2 = addressMode{
 		kind: addressModeKindRegUnsignedImm12,
-		rn:   x0VReg, // execution context is always the first argument
+		rn:   execCtx,
 		imm:  nativeapi.ExecutionContextOffsetStackGrowCallTrampolineAddress.I64(),
 	}
 	ldrAddress.asULoad(tmpRegVReg, amode2, 64)
 	cur = linkInstr(cur, ldrAddress)
+
+	// The stack grow call sequence takes the execution context in x0, which no wasm function takes an
+	// argument in.
+	if execCtx != x0VReg {
+		cur = m.move64(x0VReg, execCtx, cur)
+	}
 
 	// Then jumps to the stack grow call sequence's address, meaning
 	// transferring the control to the code compiled by CompileStackGrowCallSequence.

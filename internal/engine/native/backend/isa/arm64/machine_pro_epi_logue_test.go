@@ -141,8 +141,8 @@ func TestMachine_setupPrologue_ehContext(t *testing.T) {
 	stp x30, xzr, [sp, #-0x10]!
 	orr x27, xzr, #0x10
 	str x27, [sp, #-0x20]!
-	str x0, [sp, #0x10]
-	str x1, [sp, #0x18]
+	str x22, [sp, #0x10]
+	str x23, [sp, #0x18]
 	udf
 `, m.Format())
 }
@@ -264,24 +264,26 @@ func TestMachine_insertStackBoundsCheck(t *testing.T) {
 			exp: `
 	movz x27, #0xfef0, lsl 0
 	sub x27, sp, x27
-	ldr x11, [x0, #0x28]
+	ldr x11, [x22, #0x28]
 	subs xzr, x27, x11
-	b.ge #0x14
+	b.ge #0x18
 	movz x27, #0xfff0, lsl 0
-	str x27, [x0, #0x40]
-	ldr x27, [x0, #0x50]
+	str x27, [x22, #0x40]
+	ldr x27, [x22, #0x50]
+	mov x0, x22
 	bl x27
 `,
 		},
 		{
 			requiredStackSize: 0x10,
 			exp: `
-	ldr x11, [x0, #0x28]
+	ldr x11, [x22, #0x28]
 	subs xzr, sp, x11
-	b.ge #0x14
+	b.ge #0x18
 	orr x27, xzr, #0x10
-	str x27, [x0, #0x40]
-	ldr x27, [x0, #0x50]
+	str x27, [x22, #0x40]
+	ldr x27, [x22, #0x50]
+	mov x0, x22
 	bl x27
 `,
 		},
@@ -291,7 +293,7 @@ func TestMachine_insertStackBoundsCheck(t *testing.T) {
 			_, _, m := newSetupWithMockContext()
 			m.rootInstr = m.allocateInstr()
 			m.rootInstr.asNop0()
-			m.insertStackBoundsCheck(tc.requiredStackSize, m.rootInstr)
+			m.insertStackBoundsCheck(tc.requiredStackSize, execCtxArgVReg, m.rootInstr)
 			err := m.Encode(context.Background())
 			require.NoError(t, err)
 			require.Equal(t, tc.exp, m.Format())

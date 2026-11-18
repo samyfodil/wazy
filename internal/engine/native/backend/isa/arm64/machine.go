@@ -141,6 +141,8 @@ type (
 		// backend.Machine.EhCtxSlotOffsets. P3.0 groundwork; nothing reads
 		// the slots yet.
 		hasEHContext bool
+		// ctxPinned is set by PinContext: see execCtxArgVReg.
+		ctxPinned bool
 
 		regAllocStarted bool
 		// hasVecMaps is set once the function being compiled has a vecMap for expandVecMaps to expand.
@@ -322,11 +324,26 @@ func (m *machine) EhCtxSlotOffsets() (execCtxOffset, moduleCtxOffset int64) {
 }
 
 // needsCtxSlot reports whether this function reserves the fixed exec-context slot at the bottom of the
-// spill region: for the EH path, and for the shared conditional-trap islands, which reload the execution
-// context from it rather than have every trap site copy it to a register (see lowerExitIfTrueWithCodeShared
-// and emitTrapIslands). Trap islands are created during lowering, so len(trapIslands) is final by RegAlloc.
+// spill region: for the EH path, and for the shared conditional-trap islands of a function that does not
+// pin the execution context, which reload it from there rather than have every trap site copy it to a
+// register (see lowerExitIfTrueWithCodeShared and emitTrapIslands). Trap islands are created during
+// lowering, so len(trapIslands) is final by RegAlloc.
 func (m *machine) needsCtxSlot() bool {
-	return m.hasEHContext || len(m.trapIslands) > 0
+	return m.hasEHContext || len(m.trapIslands) > 0 && !m.ctxPinned
+}
+
+// execCtxKept reports whether execCtxArgVReg holds the execution context throughout the function, which
+// is known once registers are allocated: it does if the function pins it, or never writes it.
+func (m *machine) execCtxKept() bool {
+	if m.ctxPinned {
+		return true
+	}
+	for _, r := range m.clobberedRegs {
+		if r == execCtxArgVReg {
+			return false
+		}
+	}
+	return true
 }
 
 // RegAlloc implements backend.Machine Function.
@@ -339,6 +356,11 @@ func (m *machine) RegAlloc() {
 		m.spillSlotSize = ehCtxReservedSlotSize
 	}
 	m.regAllocStarted = true
+	if m.ctxPinned {
+		m.regAlloc.Reserve(ctxRegs)
+	} else {
+		m.regAlloc.Reserve(0)
+	}
 	m.regAlloc.DoAllocation(&m.regAllocFn)
 	// Now that we know the final spill slot size, we must align spillSlotSize to 16 bytes.
 	m.spillSlotSize = (m.spillSlotSize + 15) &^ 15
@@ -358,6 +380,7 @@ func (m *machine) Reset() {
 	m.regAllocStarted = false
 	m.hasEHContext = false
 	m.hasVecMaps = false
+	m.ctxPinned = false
 	m.regAlloc.Reset()
 	m.spillSlotSize = 0
 	m.unresolvedAddressModes = m.unresolvedAddressModes[:0]

@@ -28,6 +28,26 @@ var (
 // registers from elsewhere in the callee-saved range.
 var preemptVReg = x21VReg
 
+// execCtxArgVReg and moduleCtxArgVReg are where a wasm function takes the execution and module context
+// pointers, in place of the first two argument registers, which a call to a wasm function leaves unset.
+// Both are callee-saved.
+//
+// A function that calls wasm functions pins them there (see PinContext): they are reserved out of the
+// registers it allocates, like preemptVReg, so its calls pass them on without moving or saving them. One
+// that does not can allocate them, and its prologue saves them like any callee-saved register.
+//
+// The execution context is the same for every frame of a call engine. The module context changes at a
+// call that may reach another module's function: the caller sets moduleCtxArgVReg to the callee's, and puts
+// its own back after the call (see prepareCall). That covers calls through a table or a reference, to an
+// import, to a function that may return_call out of the module (ssa.Instruction.TailCallsOut), and a call
+// a throw may resume at, whose registers are the thrower's (ssa.Instruction.MayThrow).
+var (
+	execCtxArgVReg   = x22VReg
+	moduleCtxArgVReg = x23VReg
+	// ctxRegs is the set of both, which a function that pins them reserves.
+	ctxRegs = regalloc.NewRegSet(x22, x23)
+)
+
 var regInfo = &regalloc.RegisterInfo{
 	AllocatableRegisters: [regalloc.NumRegType][]regalloc.RealReg{
 		// We don't allocate:
@@ -53,6 +73,7 @@ var regInfo = &regalloc.RegisterInfo{
 		x19, x20, x21, x22, x23, x24, x25, x26, x28,
 		v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31,
 	),
+	CalleeSavedArgRegisters: ctxRegs,
 	CallerSavedRegisters: regalloc.NewRegSet(
 		x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x29, x30,
 		v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17,
@@ -70,6 +91,12 @@ var regInfo = &regalloc.RegisterInfo{
 	},
 }
 
+// PinContext implements backend.Machine.
+func (m *machine) PinContext() (execCtx, moduleCtx regalloc.VReg) {
+	m.ctxPinned = true
+	return execCtxArgVReg, moduleCtxArgVReg
+}
+
 // ArgsResultsRegs implements backend.Machine.
 func (m *machine) ArgsResultsRegs() (argResultInts, argResultFloats []regalloc.RealReg) {
 	return intParamResultRegs, floatParamResultRegs
@@ -84,6 +111,12 @@ func (m *machine) LowerParams(args []ssa.Value) {
 			continue
 		}
 		reg := m.compiler.VRegOf(ssaArg)
+		if i < 2 && m.compiler.SSABuilder().Signature().WasmFunction {
+			if !m.ctxPinned {
+				m.InsertMove(reg, [2]regalloc.VReg{execCtxArgVReg, moduleCtxArgVReg}[i], ssa.TypeI64)
+			}
+			continue
+		}
 		arg := &a.Args[i]
 		if arg.Kind == backend.ABIArgKindReg {
 			m.InsertMove(reg, arg.Reg, arg.Type)
@@ -275,7 +308,7 @@ func (m *machine) resolveAddressModeForOffset(offset int64, dstBits byte, rn reg
 
 func (m *machine) lowerCall(si *ssa.Instruction) {
 	isDirectCall := si.Opcode() == ssa.OpcodeCall
-	indirectCalleePtr, directCallee, calleeABI, stackSlotSize := m.prepareCall(si, isDirectCall)
+	indirectCalleePtr, directCallee, calleeABI, stackSlotSize, saved := m.prepareCall(si, isDirectCall)
 
 	if isDirectCall {
 		call := m.allocateInstr()
@@ -291,10 +324,16 @@ func (m *machine) lowerCall(si *ssa.Instruction) {
 		m.insert(callInd)
 	}
 
+	m.restoreCtx(saved)
 	m.insertReturns(si, calleeABI, stackSlotSize)
 }
 
-func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value, ssa.FuncRef, *backend.FunctionABI, int64) {
+// prepareCall moves the arguments of the call si where its callee takes them. For a wasm function, that
+// is the module context too, when the callee's is not this function's own: then, and whenever the call
+// may come back with another module's, it saves this function's own into a vreg, which restoreCtx puts
+// back after the call. A call a throw may resume at comes back with the thrower's registers, which may
+// not even hold the execution context, so it saves that too.
+func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value, ssa.FuncRef, *backend.FunctionABI, int64, savedCtx) {
 	var indirectCalleePtr ssa.Value
 	var directCallee ssa.FuncRef
 	var sigID ssa.SignatureID
@@ -304,19 +343,53 @@ func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value
 	} else {
 		indirectCalleePtr, sigID, args, _ /* on arm64, the calling convention is compatible with the Go runtime */ = si.CallIndirectData()
 	}
-	calleeABI := m.compiler.GetFunctionABI(m.compiler.SSABuilder().ResolveSignature(sigID))
+	sig := m.compiler.SSABuilder().ResolveSignature(sigID)
+	calleeABI := m.compiler.GetFunctionABI(sig)
 
 	stackSlotSize := int64(calleeABI.AlignedArgResultStackSlotSize())
 	if m.maxRequiredStackSizeForCalls < stackSlotSize+16 {
 		m.maxRequiredStackSizeForCalls = stackSlotSize + 16 // return address frame.
 	}
 
-	for i, arg := range args {
+	first := 0
+	saved := savedCtx{regalloc.VRegInvalid, regalloc.VRegInvalid}
+	if sig.WasmFunction {
+		first = 2
+		moduleCtx := m.compiler.VRegOf(args[1])
+		// A proper tail call, all of whose arguments are in registers, does not come back.
+		properTailCall := stackSlotSize == 0 && (si.Opcode() == ssa.OpcodeTailCallReturnCall || si.Opcode() == ssa.OpcodeTailCallReturnCallIndirect)
+		if !properTailCall && (moduleCtx != moduleCtxArgVReg || si.TailCallsOut() || si.MayThrow()) {
+			saved.moduleCtx = m.compiler.AllocateVReg(ssa.TypeI64)
+			m.InsertMove(saved.moduleCtx, moduleCtxArgVReg, ssa.TypeI64)
+		}
+		if si.MayThrow() {
+			saved.execCtx = m.compiler.AllocateVReg(ssa.TypeI64)
+			m.InsertMove(saved.execCtx, execCtxArgVReg, ssa.TypeI64)
+		}
+		if moduleCtx != moduleCtxArgVReg {
+			m.InsertMove(moduleCtxArgVReg, moduleCtx, ssa.TypeI64)
+		}
+	}
+	for i := first; i < len(args); i++ {
+		arg := args[i]
 		reg := m.compiler.VRegOf(arg)
 		def := m.compiler.ValueDefinition(arg)
 		m.callerGenVRegToFunctionArg(calleeABI, i, reg, def, stackSlotSize)
 	}
-	return indirectCalleePtr, directCallee, calleeABI, stackSlotSize
+	return indirectCalleePtr, directCallee, calleeABI, stackSlotSize, saved
+}
+
+// savedCtx holds what prepareCall saved of the context registers, or invalid vregs.
+type savedCtx struct{ execCtx, moduleCtx regalloc.VReg }
+
+// restoreCtx puts back the context registers prepareCall saved.
+func (m *machine) restoreCtx(saved savedCtx) {
+	if saved.execCtx.Valid() {
+		m.InsertMove(execCtxArgVReg, saved.execCtx, ssa.TypeI64)
+	}
+	if saved.moduleCtx.Valid() {
+		m.InsertMove(moduleCtxArgVReg, saved.moduleCtx, ssa.TypeI64)
+	}
 }
 
 func (m *machine) insertReturns(si *ssa.Instruction, calleeABI *backend.FunctionABI, stackSlotSize int64) {
@@ -335,7 +408,7 @@ func (m *machine) insertReturns(si *ssa.Instruction, calleeABI *backend.Function
 
 func (m *machine) lowerTailCall(si *ssa.Instruction) {
 	isDirectCall := si.Opcode() == ssa.OpcodeTailCallReturnCall
-	indirectCalleePtr, directCallee, calleeABI, stackSlotSize := m.prepareCall(si, isDirectCall)
+	indirectCalleePtr, directCallee, calleeABI, stackSlotSize, saved := m.prepareCall(si, isDirectCall)
 
 	// We currently support tail calls only when the args are passed via registers
 	// otherwise we fall back to a plain call.
@@ -363,6 +436,9 @@ func (m *machine) lowerTailCall(si *ssa.Instruction) {
 		m.insert(callInd)
 	}
 
+	// A proper tail call leaves the callee's module context to this function's caller, which
+	// FunctionTailCallsOut has it restore.
+	m.restoreCtx(saved)
 	// If this is a proper tail call, returns will be cleared in the postRegAlloc phase.
 	m.insertReturns(si, calleeABI, stackSlotSize)
 }

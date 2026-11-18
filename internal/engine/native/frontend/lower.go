@@ -4325,6 +4325,9 @@ func (c *Compiler) lowerCall(fnIndex uint32) {
 	if c.inlineBase > 0 {
 		call.MarkInlinedCall()
 	}
+	if !isIndirect && c.tailCallsOut(fnIndex) {
+		call.MarkTailCallsOut()
+	}
 	builder.InsertInstruction(call)
 	// A callee that provably cannot throw (wasm.Module.FunctionMayThrow) is not a point a throw resumes at.
 	if mayThrow := c.m.FunctionMayThrow; mayThrow == nil || mayThrow[fnIndex] {
@@ -4348,6 +4351,13 @@ func (c *Compiler) lowerCall(fnIndex uint32) {
 			_ = c.getWasmGlobalValue(index, true)
 		}
 	}
+}
+
+// tailCallsOut reports whether a direct call to fnIndex may come back from another module's function:
+// see wasm.Module.FunctionTailCallsOut.
+func (c *Compiler) tailCallsOut(fnIndex uint32) bool {
+	out := c.m.FunctionTailCallsOut
+	return out == nil || int(fnIndex) < len(out) && out[fnIndex]
 }
 
 // callEffects is what a direct call to fnIndex may change of what its caller caches: everything for
@@ -4472,6 +4482,9 @@ func (c *Compiler) lowerTailCallReturnCall(fnIndex uint32) {
 		call.AsTailCallReturnCallIndirect(ssa.Value(funcRefOrPtrValue), sig, args)
 	} else {
 		call.AsTailCallReturnCall(ssa.FuncRef(funcRefOrPtrValue), sig, args)
+		if c.tailCallsOut(fnIndex) {
+			call.MarkTailCallsOut()
+		}
 	}
 	builder.InsertInstruction(call)
 

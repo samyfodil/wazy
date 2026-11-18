@@ -11,6 +11,9 @@ type Signature struct {
 	ID SignatureID
 	// Params and Results are the types of the parameters and results of the function.
 	Params, Results []Type
+	// WasmFunction is set for the signature of a wasm function, whose first two parameters are the
+	// execution and module context pointers. A backend may pass those in registers of their own.
+	WasmFunction bool
 
 	// used is true if this is used by the currently-compiled function.
 	// Debugging only.

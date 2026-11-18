@@ -303,6 +303,40 @@ L2:
 `, m.Format())
 }
 
+// The exit takes a copy of the execution context, which a reload cannot put in the exiting branch, but
+// not of the pinned one, which is never spilled.
+func TestMachine_lowerExitIfTrueWithCode(t *testing.T) {
+	exit := func(execCtx string) string {
+		return strings.ReplaceAll(`
+	testl %eax, %eax
+	jz L2
+	mov.q %rsp, 56(CTX)
+	mov.q %rbp, 640(CTX)
+	movl $3, %ebp
+	mov.l %rbp, (CTX)
+L1:
+	lea L1, %rbp
+	mov.q %rbp, 48(CTX)
+	exit_sequence CTX
+L2:
+`, "CTX", execCtx)
+	}
+	for _, pinned := range []bool{false, true} {
+		ctx, b, m := newSetupWithMockContext()
+		m.nextLabel = 1
+		p := b.CurrentBlock().AddParam(b, ssa.TypeI32)
+		ctx.vRegMap[p] = raxVReg
+		execCtx, exp := execCtxArgVReg, exit("%r15")
+		if !pinned {
+			execCtx, exp = ctx.AllocateVReg(ssa.TypeI64), "\n\tmovq %r1?, %r2?"+exit("%r2?")
+		}
+		m.lowerExitIfTrueWithCode(execCtx, p, nativeapi.ExitCodeUnreachable)
+		m.FlushPendingInstructions()
+		m.rootInstr = m.perBlockHead
+		require.Equal(t, exp, m.Format(), pinned)
+	}
+}
+
 // A yield, keeping 32 bytes below the frame, leaves a function that makes no call
 // a leaf, whose stack check can go; in one with the reserved context slot, it
 // reloads the execution context from there.

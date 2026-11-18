@@ -615,3 +615,52 @@ func TestAllocator_edgesOf(t *testing.T) {
 	_, preds = a.edgesOf(f, b2, st(b2))
 	require.Equal(t, b0, preds[0].blk)
 }
+
+func TestAllocator_Reserve(t *testing.T) {
+	a := _newAllocator(&RegisterInfo{
+		AllocatableRegisters: [NumRegType][]RealReg{RegTypeInt: {1, 2, 3, 4, 5}},
+		CalleeSavedRegisters: NewRegSet(2, 4),
+	})
+	require.Equal(t, []RealReg{1, 2, 3, 4, 5}, a.allRegs[RegTypeInt])
+	require.Equal(t, []RealReg{1, 3, 5, 2, 4}, a.leafRegs[RegTypeInt])
+
+	a.Reserve(NewRegSet(2, 5))
+	require.Equal(t, []RealReg{1, 3, 4}, a.allRegs[RegTypeInt])
+	require.Equal(t, []RealReg{1, 3, 4}, a.leafRegs[RegTypeInt])
+	require.Equal(t, NewRegSet(1, 3, 4), a.allocatableSet)
+
+	a.Reserve(0)
+	require.Equal(t, []RealReg{1, 2, 3, 4, 5}, a.allRegs[RegTypeInt])
+	require.Equal(t, []RealReg{1, 3, 5, 2, 4}, a.leafRegs[RegTypeInt])
+	require.Equal(t, NewRegSet(1, 2, 3, 4, 5), a.allocatableSet)
+}
+
+func TestAllocator_determineCalleeSavedRealRegs(t *testing.T) {
+	realRegToVReg := make([]VReg, 6)
+	for r := range realRegToVReg {
+		realRegToVReg[r] = FromRealReg(RealReg(r), RegTypeInt)
+	}
+	a := _newAllocator(&RegisterInfo{
+		AllocatableRegisters:    [NumRegType][]RealReg{RegTypeInt: {1, 2, 3, 4, 5}},
+		CalleeSavedRegisters:    NewRegSet(2, 3, 4, 5),
+		CalleeSavedArgRegisters: NewRegSet(4, 5),
+		RealRegToVReg:           realRegToVReg,
+	})
+	f := newMockFunction()
+
+	a.state.allocatedRegSet = NewRegSet(1, 2, 4, 5)
+	a.state.writtenRegSet = NewRegSet(5)
+	a.determineCalleeSavedRealRegs(f)
+	require.Equal(t, []VReg{realRegToVReg[2], realRegToVReg[5]}, f.clobbered)
+
+	// A function a throw may resume saves every callee-saved register, written or not.
+	a.releaseCalleeSavedRegs(RealRegInvalid)
+	a.determineCalleeSavedRealRegs(f)
+	require.Equal(t, []VReg{realRegToVReg[2], realRegToVReg[3], realRegToVReg[4], realRegToVReg[5]}, f.clobbered)
+
+	// But not the reserved ones, which the backend keeps: an epilogue restoring one would undo what the
+	// backend set it to for a tail call.
+	a.Reserve(NewRegSet(4, 5))
+	a.determineCalleeSavedRealRegs(f)
+	require.Equal(t, []VReg{realRegToVReg[2], realRegToVReg[3]}, f.clobbered)
+}

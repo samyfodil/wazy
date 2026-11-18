@@ -640,7 +640,7 @@ func (m *Module) validateFunctionWithMaxStackValues(
 			// br_table instruction is stack-polymorphic.
 			valueTypeStack.unreachable()
 		} else if op == OpcodeThrow {
-			m.mayThrow.throws(idx)
+			m.mayThrow.mark(idx)
 			if err := enabledFeatures.RequireEnabled(api.CoreFeatureExceptionHandling); err != nil {
 				return fmt.Errorf("%s invalid as %v", OpcodeThrowName, err)
 			}
@@ -663,7 +663,7 @@ func (m *Module) validateFunctionWithMaxStackValues(
 			// throw is stack-polymorphic (never returns).
 			valueTypeStack.unreachable()
 		} else if op == OpcodeThrowRef {
-			m.mayThrow.throws(idx)
+			m.mayThrow.mark(idx)
 			if err := enabledFeatures.RequireEnabled(api.CoreFeatureExceptionHandling); err != nil {
 				return fmt.Errorf("%s invalid as %v", OpcodeThrowRefName, err)
 			}
@@ -790,6 +790,9 @@ func (m *Module) validateFunctionWithMaxStackValues(
 			m.mayThrow.call(idx, index)
 			m.entryChecks.call(idx, index)
 			m.callEffects.call(idx, index)
+			if op == OpcodeTailCallReturnCall {
+				m.tailCalls(len(functions)).call(idx, index)
+			}
 
 			var opcodeName string
 			if op == OpcodeCall {
@@ -810,7 +813,10 @@ func (m *Module) validateFunctionWithMaxStackValues(
 				valueTypeStack.unreachable()
 			}
 		} else if op == OpcodeCallIndirect || op == OpcodeTailCallReturnCallIndirect {
-			m.mayThrow.throws(idx)
+			m.mayThrow.mark(idx)
+			if op == OpcodeTailCallReturnCallIndirect {
+				m.tailCalls(len(functions)).mark(idx)
+			}
 			m.entryChecks.callIndirect(idx)
 			m.callEffects.mark(idx, callEffectsAll)
 			pc++
@@ -868,7 +874,10 @@ func (m *Module) validateFunctionWithMaxStackValues(
 				valueTypeStack.unreachable()
 			}
 		} else if op == OpcodeCallRef || op == OpcodeReturnCallRef {
-			m.mayThrow.throws(idx)
+			m.mayThrow.mark(idx)
+			if op == OpcodeReturnCallRef {
+				m.tailCalls(len(functions)).mark(idx)
+			}
 			m.entryChecks.callIndirect(idx)
 			m.callEffects.mark(idx, callEffectsAll)
 			if err := enabledFeatures.RequireEnabled(api.CoreFeatureTypedFunctionReferences); err != nil {
