@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -63,6 +62,9 @@ type (
 		tierMu      sync.Mutex
 		tierPending []tierJob
 		tierRunning bool
+		// tierClosed is set by Close, after which nothing is queued; tierWG waits for the worker.
+		tierClosed bool
+		tierWG     sync.WaitGroup
 		// tierFuncs is the optimized code of every compiled module, by address, guarded by mux.
 		tierFuncs []*tierFunc
 	}
@@ -227,7 +229,7 @@ func (e *engine) HasCompiledModule(module *wasm.Module, listeners []api.Function
 // for as long as the CompiledModule is. A module whose compiled code is
 // deleted can't be instantiated again, so it never needs them back.
 func releaseFunctionBodies(module *wasm.Module) {
-	if module.IsHostModule || tieringEnabled {
+	if module.IsHostModule || tiers(module) {
 		return
 	}
 	for i := range module.CodeSection {
@@ -530,7 +532,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 			fidx := wasm.Index(i + importedFns)
 			fctx := functionContext(ctx, module, i, fidx)
 			needListener := len(listeners) > i && listeners[i] != nil
-			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets, true)
+			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets, true, -1)
 			if err != nil {
 				failureOnce.Do(func() { failure = fmt.Errorf("compile function %d/%d: %v", i, len(module.CodeSection)-1, err) })
 				failed.Store(true)
@@ -766,15 +768,7 @@ func functionAlignmentMask() int {
 	return 15
 }
 
-// onePassEnabled turns on the one-pass compiler (see backend.FastCompiler) for the functions it takes. A
-// spike for now: WAZY_ONEPASS=1.
-var onePassEnabled = os.Getenv("WAZY_ONEPASS") != ""
-
-// onePassVerbose has CompileModule report what the one-pass compiler took: WAZY_ONEPASS=v.
-var onePassVerbose = os.Getenv("WAZY_ONEPASS") == "v"
-
-// onePassTaken and onePassDeclined count the functions the one-pass compiler took and left, for
-// WAZY_ONEPASS=v to report.
+// onePassTaken and onePassDeclined count the functions the fast compiler took and left.
 var onePassTaken, onePassDeclined atomic.Int64
 
 // OnePassStats returns how many functions the one-pass compiler took and left so far.
@@ -783,21 +777,9 @@ func OnePassStats() (taken, declined int64) { return onePassTaken.Load(), onePas
 // onePassDeclinedReason is why the one-pass compiler last left a function, where it says.
 var onePassDeclinedReason = func() string { return "" }
 
-// onePassLo and onePassHi limit the one-pass compiler to the local functions in [lo, hi), to bisect a
-// miscompile: WAZY_ONEPASS_RANGE=lo-hi.
-var onePassLo, onePassHi = func() (int, int) {
-	var lo, hi int
-	if _, err := fmt.Sscanf(os.Getenv("WAZY_ONEPASS_RANGE"), "%d-%d", &lo, &hi); err != nil {
-		return 0, math.MaxInt
-	}
-	return lo, hi
-}()
-
-func onePassRange(i wasm.Index) bool { return int(i) >= onePassLo && int(i) < onePassHi }
-
 // fastCompiler is a backend.Compiler whose machine is a backend.FastCompiler.
 type fastCompiler interface {
-	CompileFast(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData, tier bool) ([]byte, []backend.RelocationInfo, bool)
+	CompileFast(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) ([]byte, []backend.RelocationInfo, bool)
 }
 
 func (e *engine) compileLocalWasmFunction(
@@ -810,18 +792,19 @@ func (e *engine) compileLocalWasmFunction(
 	needListener bool,
 	offsets *nativeapi.ModuleContextOffsetData,
 	onePass bool,
+	osrLoop int,
 ) (body []byte, rels []backend.RelocationInfo, ehEntries []nativeapi.EhEntry, frameSize int64, err error) {
-	if onePass && (onePassEnabled || tieringEnabled) && !needListener && onePassRange(localFunctionIndex) {
+	if onePass && tiers(module) && !needListener && localFunctionIndex >= nativeapi.FastCompileFirst && localFunctionIndex < nativeapi.FastCompileEnd {
 		if op, ok := be.(fastCompiler); ok {
-			if _, rels, ok := op.CompileFast(ctx, module, localFunctionIndex, offsets, tieringEnabled); ok {
+			if _, rels, ok := op.CompileFast(ctx, module, localFunctionIndex, offsets); ok {
 				onePassTaken.Add(1)
-				if onePassVerbose {
+				if nativeapi.PrintTiering {
 					fmt.Fprintf(os.Stderr, "onepass take %d %d\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body))
 				}
 				return be.TakeBuf(), rels, nil, be.FrameSize(), nil
 			}
 			onePassDeclined.Add(1)
-			if onePassVerbose {
+			if nativeapi.PrintTiering {
 				fmt.Fprintf(os.Stderr, "onepass leave %d %d %s\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body), onePassDeclinedReason())
 			}
 		}
@@ -832,6 +815,9 @@ func (e *engine) compileLocalWasmFunction(
 
 	// Initializes both frontend and backend compilers.
 	fe.Init(localFunctionIndex, typIndex, typ, codeSeg.LocalTypes, codeSeg.Body, needListener, codeSeg.BodyOffsetInCodeSection)
+	if osrLoop >= 0 {
+		fe.SetOSRLoop(osrLoop)
+	}
 	be.Init()
 
 	// Lower Wasm to SSA.
@@ -1077,6 +1063,7 @@ func (e *engine) compileHostModule(ctx context.Context, module *wasm.Module, lis
 
 // Close implements wasm.Engine.
 func (e *engine) Close() (err error) {
+	e.stopTiering()
 	e.mux.Lock()
 	defer e.mux.Unlock()
 	e.sortedCompiledModules = nil

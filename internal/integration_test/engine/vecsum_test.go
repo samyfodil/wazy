@@ -45,7 +45,8 @@ func testVecSum(t *testing.T) {
 	ctx := context.Background()
 	var sums int
 	frontend.VecSumHook = func(wasm.Index, int) { sums++ }
-	compiler := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	// The optimizer's lowering is what this checks: no tiering, which starts with the fast compiler's.
+	compiler := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler().WithTiering(false))
 	defer compiler.Close(ctx)
 	_, err := compiler.CompileModule(ctx, vecSumWasm)
 	frontend.VecSumHook = nil

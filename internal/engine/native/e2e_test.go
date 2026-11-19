@@ -1345,7 +1345,8 @@ func TestE2E_memoryGrowAliasedImportedIndices(t *testing.T) {
 func TestE2E_memoryGrowWithinReservedCapacity(t *testing.T) {
 	ctx := context.Background()
 	r := wazy.NewRuntimeWithConfig(ctx,
-		wazy.NewRuntimeConfigCompiler().WithMemoryCapacityFromMax(true))
+		// The optimizer's inline grow is what this checks: no tiering, which starts with the fast compiler's call.
+		wazy.NewRuntimeConfigCompiler().WithMemoryCapacityFromMax(true).WithTiering(false))
 	t.Cleanup(func() { require.NoError(t, r.Close(ctx)) })
 
 	m := &wasm.Module{

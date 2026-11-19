@@ -215,7 +215,7 @@ func TestRuntime_CompileModule_CacheHitSkipsFunctionBodyValidation(t *testing.T)
 	// call (testCtx carries no experimentalapi.FunctionListenerFactory, so
 	// listeners is nil), so the mock engine can be pre-seeded as already
 	// holding a compiled artifact.
-	var idOnly wasm.Module
+	idOnly := wasm.Module{Tiering: engineLessConfig.tiering}
 	idOnly.AssignModuleID(bin, nil)
 
 	t.Run("cold: full validation runs and rejects the bad function body", func(t *testing.T) {

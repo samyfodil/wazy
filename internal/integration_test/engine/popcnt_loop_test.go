@@ -27,7 +27,8 @@ func TestPopcountLoop(t *testing.T) {
 	frontend.PopcountLoopHook = func() { loops++ }
 	mods := map[bool]api.Module{}
 	for _, interp := range []bool{false, true} {
-		config := wazy.NewRuntimeConfigCompiler()
+		// The optimizer's lowering is what this checks: no tiering, which starts with the fast compiler's.
+		config := wazy.NewRuntimeConfigCompiler().WithTiering(false)
 		if interp {
 			config = wazy.NewRuntimeConfigInterpreter()
 		}

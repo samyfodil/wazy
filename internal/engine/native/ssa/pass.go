@@ -2,6 +2,7 @@ package ssa
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 )
@@ -391,11 +392,21 @@ func passDeadBlockEliminationOpt(b *builder) {
 		}
 	}
 
+	dead := false
 	for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {
 		if blk.visited != 1 {
-			blk.invalid = true
+			blk.invalid, dead = true, true
 		}
 		blk.visited = 0
+	}
+	// An unreachable block can still branch to a reachable one, as the start of an OSR entry's function
+	// does (see frontend.Compiler.SetOSRLoop): the edge goes with it.
+	if dead {
+		for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {
+			if !blk.invalid {
+				blk.preds = slices.DeleteFunc(blk.preds, func(p basicBlockPredecessorInfo) bool { return p.blk.invalid })
+			}
+		}
 	}
 }
 

@@ -192,6 +192,7 @@ func NewRuntimeWithConfig(ctx context.Context, rConfig RuntimeConfig) Runtime {
 		memoryCapacityReservePages: config.memoryCapacityReservePages,
 		dwarfDisabled:              config.dwarfDisabled,
 		storeCustomSections:        config.storeCustomSections,
+		tiering:                    config.tiering,
 	}
 }
 
@@ -205,6 +206,7 @@ type runtime struct {
 	memoryCapacityReservePages uint32
 	dwarfDisabled              bool
 	storeCustomSections        bool
+	tiering                    bool
 
 	// closed is the pointer used both to guard moduleEngine.CloseWithExitCode and to store the exit code.
 	//
@@ -278,6 +280,7 @@ func (r *runtime) CompileModule(ctx context.Context, binary []byte) (CompiledMod
 	// still resolves a cached artifact cheaply on its internal probe.
 	var listeners []api.FunctionListener
 	var hasCompiled bool
+	internal.Tiering = r.tiering
 	if ctx.Value(expctxkeys.FunctionListenerFactoryKey{}) == nil {
 		internal.AssignModuleID(binary, nil)
 

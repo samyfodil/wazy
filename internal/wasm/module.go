@@ -236,6 +236,10 @@ type Module struct {
 	// as described in https://yurydelendik.github.io/webassembly-dwarf/, though it is not specified in the Wasm
 	// specification: https://github.com/WebAssembly/debugging/issues/1
 	DWARFLines *wasmdebug.DWARFLines
+
+	// Tiering has a compiler that can compile the module's functions fast first, and recompile the ones
+	// that turn out to be hot with its optimizer. It is part of the module's ID.
+	Tiering bool
 }
 
 // ModuleID represents sha256 hash value uniquely assigned to Module.
@@ -267,6 +271,9 @@ func (m *Module) AssignModuleID(wasm []byte, listeners []api.FunctionListener) {
 		binary.LittleEndian.PutUint32(m.ID[:], uint32(i))
 		m.ID[4] = boolToByte(l != nil)
 		h.Write(m.ID[:5])
+	}
+	if m.Tiering {
+		h.Write([]byte("tiering"))
 	}
 	// Get checksum by passing the slice underlying m.ID.
 	h.Sum(m.ID[:0])

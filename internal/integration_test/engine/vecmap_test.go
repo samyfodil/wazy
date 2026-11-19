@@ -62,7 +62,8 @@ func testVecMap(t *testing.T) {
 			vectorized++
 		}
 	}
-	compiler := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	// The optimizer's lowering is what this checks: no tiering, which starts with the fast compiler's.
+	compiler := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler().WithTiering(false))
 	defer compiler.Close(ctx)
 	_, err := compiler.CompileModule(ctx, vecMapWasm)
 	frontend.VecPlanHook = nil

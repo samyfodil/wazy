@@ -16,17 +16,17 @@ import (
 )
 
 // warmCacheRuntime fills a cache directory with facWasm's native code, then
-// returns a runtime on a fresh cache over that directory, so that compiling
-// facWasm in it is a file cache hit: where the platform allows, its code is
-// mapped from the cache file rather than copied.
-func warmCacheRuntime(t *testing.T, ctx context.Context) (Runtime, string) {
+// returns a runtime of config on a fresh cache over that directory, so that
+// compiling facWasm in it is a file cache hit: where the platform allows, its
+// code is mapped from the cache file rather than copied.
+func warmCacheRuntime(t *testing.T, ctx context.Context, config RuntimeConfig) (Runtime, string) {
 	if !platform.CompilerSupported() {
 		t.Skip("no compiler, so no file cache")
 	}
 	dir := t.TempDir()
 	cold, err := NewCompilationCacheWithDir(dir)
 	require.NoError(t, err)
-	r := NewRuntimeWithConfig(ctx, NewRuntimeConfigCompiler().WithCompilationCache(cold))
+	r := NewRuntimeWithConfig(ctx, config.WithCompilationCache(cold))
 	_, err = r.CompileModule(ctx, facWasm)
 	require.NoError(t, err)
 	require.NoError(t, r.Close(ctx))
@@ -34,7 +34,7 @@ func warmCacheRuntime(t *testing.T, ctx context.Context) (Runtime, string) {
 
 	warm, err := NewCompilationCacheWithDir(dir)
 	require.NoError(t, err)
-	r = NewRuntimeWithConfig(ctx, NewRuntimeConfigCompiler().WithCompilationCache(warm))
+	r = NewRuntimeWithConfig(ctx, config.WithCompilationCache(warm))
 	t.Cleanup(func() {
 		require.NoError(t, r.Close(ctx))
 		require.NoError(t, warm.Close(ctx))
@@ -49,7 +49,7 @@ const fac20 = uint64(2432902008176640000)
 // removing the cache entry under it, must not unmap it.
 func TestCompilationCache_mappedCodeOutlivesCompiledModule(t *testing.T) {
 	ctx := context.Background()
-	r, dir := warmCacheRuntime(t, ctx)
+	r, dir := warmCacheRuntime(t, ctx, NewRuntimeConfigCompiler())
 
 	compiled, err := r.CompileModule(ctx, facWasm)
 	require.NoError(t, err)
@@ -133,7 +133,7 @@ func TestCompilationCache_mappedCodeOutlivesCompiledModule(t *testing.T) {
 // once: closing one leaves the other able to instantiate and run it.
 func TestCompilationCache_mappedCodeRefCount(t *testing.T) {
 	ctx := context.Background()
-	r, _ := warmCacheRuntime(t, ctx)
+	r, _ := warmCacheRuntime(t, ctx, NewRuntimeConfigCompiler())
 
 	a, err := r.CompileModule(ctx, facWasm)
 	require.NoError(t, err)
@@ -164,10 +164,11 @@ func TestCompilationCache_mappedCodeRefCount(t *testing.T) {
 }
 
 // The compiler releases function bodies once it has native code, whether it
-// compiled the module or found it in memory or in a file cache.
+// compiled the module or found it in memory or in a file cache, unless it
+// tiers: the optimizer recompiles hot functions from them.
 func TestCompileModule_releasesFunctionBodies(t *testing.T) {
 	ctx := context.Background()
-	r, _ := warmCacheRuntime(t, ctx)
+	r, _ := warmCacheRuntime(t, ctx, NewRuntimeConfigCompiler().WithTiering(false))
 
 	requireReleased := func(c CompiledModule) {
 		for i, code := range c.(*compiledModule).module.CodeSection {
@@ -181,7 +182,7 @@ func TestCompileModule_releasesFunctionBodies(t *testing.T) {
 	require.NoError(t, err)
 	requireReleased(fromMemory)
 
-	fresh := NewRuntimeWithConfig(ctx, NewRuntimeConfigCompiler())
+	fresh := NewRuntimeWithConfig(ctx, NewRuntimeConfigCompiler().WithTiering(false))
 	defer fresh.Close(ctx)
 	compiled, err := fresh.CompileModule(ctx, facWasm)
 	require.NoError(t, err)

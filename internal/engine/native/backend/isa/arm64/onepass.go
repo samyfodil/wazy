@@ -26,10 +26,9 @@ import (
 // instruction needs them in a register. Locals live in registers, the most used first, or in frame slots.
 // At every block, loop and if, the operand stack is spilled to frame slots, so that every edge into a join
 // finds the values below it in the same place; a block's result travels in opJoin.
-func (m *machine) Compile(ctx context.Context, mod *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData, tier bool) bool {
+func (m *machine) Compile(ctx context.Context, mod *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) bool {
 	o := &m.onePass
 	o.reset(m, mod, localIndex, offsets)
-	o.tier = tier
 	if !o.scan() {
 		return false
 	}
@@ -80,11 +79,8 @@ type (
 		// mapped back to it and every trap site has its own exit; src is the instruction being compiled.
 		sourceInfo bool
 		src        ssa.SourceOffset
-		// tier is whether the function counts its budget down and moves to its optimized code once there
-		// is one: see tierCount and tierRedirect.
-		tier      bool
-		weights   []int
-		loopCalls []bool
+		weights    []int
+		loopCalls  []bool
 		// memMin is the memory's declared minimum size in bytes, which it never shrinks below.
 		memMin uint64
 
@@ -127,6 +123,9 @@ type (
 		// local changes, or another way in joins.
 		checked []checkedAddr
 		regBuf  []regalloc.VReg
+		// osrStubs is the labels of the moves to OSR entries, emitted after the function's code: see
+		// osrStub.
+		osrStubs []label
 	}
 
 	checkedAddr struct {
@@ -280,7 +279,7 @@ func (o *onePass) reset(m *machine, mod *wasm.Module, localIndex wasm.Index, off
 		o.weights = append(o.weights, 0)
 	}
 	o.loopCalls = o.loopCalls[:0]
-	o.loopConsts, o.hoisted, o.checked = o.loopConsts[:0], o.hoisted[:0], o.checked[:0]
+	o.loopConsts, o.hoisted, o.checked, o.osrStubs = o.loopConsts[:0], o.hoisted[:0], o.checked[:0], o.osrStubs[:0]
 	o.locals, o.stack, o.ctrl = o.locals[:0], o.stack[:0], o.ctrl[:0]
 	o.slots, o.calleeSaved = 0, 0
 	o.root, o.tail = nil, nil
@@ -1213,7 +1212,7 @@ func (o *onePass) compile() bool {
 	if o.calls && nativeapi.LoopYield {
 		o.preemptCheck()
 	}
-	o.tierCount()
+	o.tierCount(-1)
 	f := opCtrl{kind: ctrlFunc, results: len(o.typ.Results), end: o.newLabel()}
 	if f.results > 0 {
 		f.resultIs64, f.resultFP = kindOf(o.typ.Results[0])
@@ -1237,6 +1236,9 @@ func (o *onePass) compile() bool {
 		if !o.op(op) {
 			return o.decline("op %#x in compile", op)
 		}
+	}
+	for _, l := range o.osrStubs {
+		o.osrStub(l)
 	}
 	return true
 }
@@ -1429,7 +1431,12 @@ func (o *onePass) op(op wasm.Opcode) bool {
 			if nativeapi.LoopYield {
 				o.preemptCheck()
 			}
-			o.tierCount()
+			// A loop with nothing on the stack under it can move to its OSR entry: see tierCount.
+			loop := -1
+			if len(o.stack) == 0 && len(o.locals) <= 4095 {
+				loop = o.loops - 1
+			}
+			o.tierCount(loop)
 		}
 		o.ctrl = append(o.ctrl, f)
 	case wasm.OpcodeIf:
@@ -2778,9 +2785,7 @@ func (o *onePass) finish() {
 	m.regAllocStarted = true
 	m.setupPrologue()
 	m.postRegAlloc()
-	if o.tier {
-		o.tierRedirect()
-	}
+	o.tierRedirect()
 	m.emitTrapIslands()
 	m.emitFpConstPool()
 }
@@ -2789,7 +2794,7 @@ func (o *onePass) finish() {
 // reach byte field of it: see nativeapi.ModuleContextOffsetData.TierTable.
 func (o *onePass) tierSlot(field int64) (regalloc.VReg, int64) {
 	o.load(opScratch, moduleCtxArgVReg, o.offsets.TierTable.I64(), 64)
-	off := int64(o.localIndex)*16 + field
+	off := int64(o.localIndex)*32 + field
 	if off > 4095*8 {
 		o.constant(tmpRegVReg, off, true)
 		o.alu(aluOpAdd, opScratch, operandNR(opScratch), operandNR(tmpRegVReg), true)
@@ -2800,11 +2805,10 @@ func (o *onePass) tierSlot(field int64) (regalloc.VReg, int64) {
 
 // tierCount counts the function's budget down by one, at its entry and at each loop header, and asks
 // for the optimizer once it runs out: it names the function in the execution context and yields, the
-// way a preemption check does.
-func (o *onePass) tierCount() {
-	if !o.tier {
-		return
-	}
+// way a preemption check does. At the header of loop, the loop-th to start, counted from zero, it also
+// names the loop, and moves to the loop's OSR entry once there is one: see osrStub. loop is -1 at the
+// entry, and at a loop that cannot move.
+func (o *onePass) tierCount(loop int) {
 	base, off := o.tierSlot(8)
 	o.load(tmpRegVReg, base, off, 64)
 	o.alu(aluOpSub, tmpRegVReg, operandNR(tmpRegVReg), operandImm12(1, 0), true)
@@ -2814,10 +2818,54 @@ func (o *onePass) tierCount() {
 	o.constant(tmpRegVReg, int64(o.localIndex)+1, true)
 	o.store(tmpRegVReg, execCtxArgVReg, nativeapi.ExecutionContextOffsetTierUpRequest.I64(), 64)
 	o.store(moduleCtxArgVReg, execCtxArgVReg, nativeapi.ExecutionContextOffsetTierUpModuleContextPtr.I64(), 64)
+	if loop >= 0 {
+		o.constant(tmpRegVReg, int64(loop)+1, true)
+		o.store(tmpRegVReg, execCtxArgVReg, nativeapi.ExecutionContextOffsetTierUpLoop.I64(), 64)
+	}
 	y := o.m.allocateInstr()
 	y.asYield(execCtxArgVReg)
 	o.emit(y)
+	if loop >= 0 {
+		// The slot's OSR entry, if any, is a pointer to its address and its loop, which change together.
+		base, off := o.tierSlot(16)
+		o.load(tmpRegVReg, base, off, 64)
+		o.condBr(registerAsRegZeroCond(tmpRegVReg), skip, true)
+		o.load(opScratch, tmpRegVReg, 8, 64)
+		o.constant(opLimit, int64(loop)+1, true)
+		o.alu(aluOpSubS, xzrVReg, operandNR(opScratch), operandNR(opLimit), true)
+		o.condBr(ne.asCond(), skip, true)
+		stub := o.newLabel()
+		o.osrStubs = append(o.osrStubs, stub)
+		o.br(stub)
+	}
 	o.place(skip)
+}
+
+// osrStub moves the function, at the header of a loop, to the loop's OSR entry, whose record tmpRegVReg
+// holds: it leaves every local in the execution context's OSR buffer, for the entry to read, and goes
+// there in place of this function, as a tail call, so that the entry returns to this function's caller.
+func (o *onePass) osrStub(l label) {
+	o.place(l)
+	o.load(opScratch, execCtxArgVReg, nativeapi.ExecutionContextOffsetOSRBuffer.I64(), 64)
+	for i := range o.locals {
+		loc := &o.locals[i]
+		src := vreg(loc.reg)
+		if loc.reg == regalloc.RealRegInvalid {
+			o.load(opLimit, spVReg, slotOffset(loc.slot), 64)
+			src = opLimit
+		}
+		o.store(src, opScratch, int64(8*i), 64)
+	}
+	o.load(opScratch, tmpRegVReg, 0, 64)
+	j := o.m.allocateInstr()
+	j.asTailCallIndirect(opScratch, nil)
+	o.emit(j)
+	// postRegAlloc puts the epilogue ahead of the tail call, and drops what follows it up to a ret; the nop
+	// after it stays, as the end of the function's code.
+	r := o.m.allocateInstr()
+	r.asRet()
+	o.emit(r)
+	o.emit(o.m.allocateNop())
 }
 
 // tierRedirect puts ahead of the prologue a jump to the function's optimized code, once its tier slot

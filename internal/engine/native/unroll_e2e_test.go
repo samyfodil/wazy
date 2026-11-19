@@ -112,7 +112,8 @@ func TestUnrolledLoopsE2E(t *testing.T) {
 	unrolled := 0
 	frontend.UnrollHook = func() { unrolled++ }
 	defer func() { frontend.UnrollHook = nil }()
-	compiler := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	// The optimizer's lowering is what this checks: no tiering, which starts with the fast compiler's.
+	compiler := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler().WithTiering(false))
 	defer compiler.Close(ctx)
 	compiled, err := compiler.CompileModule(ctx, bin)
 	require.NoError(t, err)

@@ -115,6 +115,12 @@ const (
 	// ExecutionContextOffsetTierUpModuleContextPtr is the offset of `tierUpModuleContextPtr`, the module
 	// context of the function asking for the optimizer.
 	ExecutionContextOffsetTierUpModuleContextPtr Offset = 760
+	// ExecutionContextOffsetTierUpLoop is the offset of `tierUpLoop`, the loop, counted from one in the
+	// order loops start in the body, whose header a tier-up request came from, or zero for the entry.
+	ExecutionContextOffsetTierUpLoop Offset = 768
+	// ExecutionContextOffsetOSRBuffer is the offset of `osrBuffer`, where one-pass code moving to the
+	// optimizer's code for a loop it is in leaves its locals, one in each 8 bytes, for that code to read.
+	ExecutionContextOffsetOSRBuffer Offset = 776
 )
 
 // AssertSavedRegistersFit panics if a save/restore layout that ends at absolute offset end

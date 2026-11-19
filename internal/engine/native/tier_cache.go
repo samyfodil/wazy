@@ -11,6 +11,7 @@ import (
 	"os"
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend"
+	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/engine/native/ssa"
 	"github.com/samyfodil/wazy/internal/filecache"
 	"github.com/samyfodil/wazy/internal/wasm"
@@ -41,7 +42,7 @@ func (e *engine) saveTierCode(cm *compiledModule) {
 	codes := t.code
 	t.mu.Unlock()
 	// A cache that fails to keep it costs only the next process its head start.
-	if err := e.fileCache.Add(tierCacheKey(cm.module), bytes.NewReader(serializeTierCode(e.wazyVersion, codes))); err != nil && tierVerbose {
+	if err := e.fileCache.Add(tierCacheKey(cm.module), bytes.NewReader(serializeTierCode(e.wazyVersion, codes))); err != nil && nativeapi.PrintTiering {
 		fmt.Fprintf(os.Stderr, "tier: cache: %v\n", err)
 	}
 }
@@ -64,7 +65,7 @@ func (e *engine) loadTierCode(module *wasm.Module) []tierCode {
 	}
 	codes, err := deserializeTierCode(e.wazyVersion, module, b)
 	if err != nil {
-		if tierVerbose {
+		if nativeapi.PrintTiering {
 			fmt.Fprintf(os.Stderr, "tier: cache: %v\n", err)
 		}
 		if !filecache.ReadOnly(e.fileCache) {

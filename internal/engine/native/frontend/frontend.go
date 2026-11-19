@@ -133,6 +133,13 @@ type Compiler struct {
 	vecMap bool
 	// unrollLoops turns unrolling small loops on; see unrollCandidate.
 	unrollLoops bool
+
+	// osrLoop is, for an OSR entry, the loop it starts in, counted from zero in the order loops start in
+	// the body, or -1; osrEntry is the block that reads the locals and goes there, and loopsSeen counts the
+	// loops lowered so far. See SetOSRLoop.
+	osrLoop   int
+	osrEntry  ssa.BasicBlock
+	loopsSeen int
 	// inlinedCallee is one more than the local index of the function inlineLeaf or inlineSelf is
 	// lowering, and zero outside one. See memoryOutOfBoundsCode.
 	inlinedCallee uint32
@@ -546,6 +553,7 @@ func (c *Compiler) Init(idx, typIndex wasm.Index, typ *wasm.FunctionType, localT
 		c.branchHints = c.m.CodeSection[idx].BranchHints
 	}
 	c.needListener = needListener
+	c.osrLoop, c.loopsSeen = -1, 0
 	c.selfInlinable = leafUnknown
 	c.pendingEhEntries = c.pendingEhEntries[:0]
 	c.clearSafeBounds()
@@ -563,6 +571,10 @@ const executionContextPtrTyp, moduleContextPtrTyp = ssa.TypeI64, ssa.TypeI64
 // Note that this only does the naive lowering, and do not do any optimization, instead the caller is expected to do so.
 func (c *Compiler) LowerToSSA() {
 	builder := c.ssaBuilder
+	if c.osrLoop >= 0 {
+		c.lowerOSREntry()
+		return
+	}
 
 	// Set up the entry block.
 	entryBlock := builder.AllocateBasicBlock()
@@ -604,6 +616,53 @@ func (c *Compiler) LowerToSSA() {
 	c.declareNecessaryVariables()
 
 	c.lowerBody(entryBlock)
+}
+
+// SetOSRLoop has LowerToSSA make an OSR entry into the loop-th loop of the function, counted from zero in
+// the order loops start in the body, after Init: a function that starts at that loop's header, with the
+// locals read from the execution context's OSR buffer, one in each 8 bytes, where the one-pass code
+// running the loop left them. The function keeps its signature, but takes nothing from its params.
+//
+// The loops are lowered as they are written, with nothing that restructures one: the entry needs the
+// header the one-pass code numbered.
+func (c *Compiler) SetOSRLoop(loop int) { c.osrLoop = loop }
+
+// lowerOSREntry lowers the function as an OSR entry: see SetOSRLoop. The entry block reads the locals and,
+// once the loop is lowered, jumps to its header; the function's start is a block nothing reaches.
+func (c *Compiler) lowerOSREntry() {
+	builder := c.ssaBuilder
+	vecMap, unroll := c.vecMap, c.unrollLoops
+	c.vecMap, c.unrollLoops = false, false
+	defer func() { c.vecMap, c.unrollLoops = vecMap, unroll }()
+
+	entry := builder.AllocateBasicBlock()
+	builder.SetCurrentBlock(entry)
+	c.execCtxPtrValue = entry.AddParam(builder, executionContextPtrTyp)
+	c.moduleCtxPtrValue = entry.AddParam(builder, moduleContextPtrTyp)
+	for i, typ := range c.wasmFunctionTyp.Params {
+		st := WasmTypeToSSAType(typ)
+		entry.AddParam(builder, st)
+		c.setWasmLocalVariable(wasm.Index(i), builder.DeclareVariable(st))
+	}
+	c.declareWasmLocals()
+	c.declareNecessaryVariables()
+
+	// The function's start, which nothing reaches, has the same locals: the code ahead of the loop is
+	// lowered, and its blocks dropped, but its reads must find something.
+	start := builder.AllocateBasicBlock()
+	buf := builder.AllocateInstruction().
+		AsLoad(c.execCtxPtrValue, nativeapi.ExecutionContextOffsetOSRBuffer.U32(), ssa.TypeI64).
+		Insert(builder).Return()
+	for i, typ := range append(c.wasmFunctionTyp.Params[:len(c.wasmFunctionTyp.Params):len(c.wasmFunctionTyp.Params)], c.wasmFunctionLocalTypes...) {
+		v := builder.AllocateInstruction().AsLoad(buf, uint32(8*i), WasmTypeToSSAType(typ)).Insert(builder).Return()
+		builder.DefineVariable(c.localVariable(wasm.Index(i)), v, entry)
+		builder.DefineVariable(c.localVariable(wasm.Index(i)), v, start)
+	}
+	builder.Seal(entry)
+	c.osrEntry = entry
+
+	builder.SetCurrentBlock(start)
+	c.lowerBody(start)
 }
 
 // localVariable returns the SSA variable for the given Wasm local index.

@@ -1466,7 +1466,12 @@ func (c *Compiler) lowerCurrentOpcode() {
 			blockType:                    bt,
 		})
 	case wasm.OpcodeLoop:
-		if !state.unreachable && c.inlinedCallee == 0 && c.lowerPopcountLoop() {
+		loopIndex := -1
+		if c.inlinedCallee == 0 {
+			loopIndex = c.loopsSeen
+			c.loopsSeen++
+		}
+		if !state.unreachable && c.inlinedCallee == 0 && c.osrLoop < 0 && c.lowerPopcountLoop() {
 			break
 		}
 		loopStart := state.pc
@@ -1513,6 +1518,17 @@ func (c *Compiler) lowerCurrentOpcode() {
 		})
 
 		args := c.allocateVarLengthValues(len(bt.Params), state.values[originalLen:]...)
+		if loopIndex == c.osrLoop {
+			// An OSR entry's loop is also entered from the entry, which has the locals: the way here from the
+			// function's start, which a loop around this one can take, and the entry meet in a block of their
+			// own, which the loop takes as its one way in.
+			landing := builder.AllocateBasicBlock()
+			builder.AllocateInstruction().AsJump(ssa.ValuesNil, landing).Insert(builder)
+			builder.SetCurrentBlock(c.osrEntry)
+			builder.AllocateInstruction().AsJump(ssa.ValuesNil, landing).Insert(builder)
+			builder.SetCurrentBlock(landing)
+			builder.Seal(landing)
+		}
 		preheader := builder.CurrentBlock()
 
 		// Insert the jump to the header of loop.

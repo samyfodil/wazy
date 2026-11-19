@@ -17,7 +17,7 @@ import (
 // across it than there are callee-saved registers for, so that some are in caller-saved ones, which the
 // callee, with eight locals of its own in them, overwrites.
 func TestOnePassCallFirstKeepsParams(t *testing.T) {
-	restore, ok := native.SetTieringForTest(1 << 40)
+	restore, ok := native.SetTierUpForTest(1 << 40)
 	if !ok {
 		t.Skip("no one-pass compiler on this architecture")
 	}
@@ -65,7 +65,7 @@ func TestOnePassCallFirstKeepsParams(t *testing.T) {
 // multiplications, and checks the quotients and remainders against Go's for values around each divisor
 // and the ends of the range, signed and unsigned.
 func TestOnePassDivByConst(t *testing.T) {
-	restore, ok := native.SetTieringForTest(1 << 40)
+	restore, ok := native.SetTierUpForTest(1 << 40)
 	if !ok {
 		t.Skip("no one-pass compiler on this architecture")
 	}
@@ -154,7 +154,7 @@ func TestOnePassDivByConst(t *testing.T) {
 // already, where it must check again: further on, after the local changes, and after a join with a path
 // that did not check.
 func TestOnePassCheckedAddresses(t *testing.T) {
-	restore, ok := native.SetTieringForTest(1 << 40)
+	restore, ok := native.SetTierUpForTest(1 << 40)
 	if !ok {
 		t.Skip("no one-pass compiler on this architecture")
 	}

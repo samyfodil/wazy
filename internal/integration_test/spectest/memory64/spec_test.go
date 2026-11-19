@@ -26,7 +26,7 @@ func TestCompiler(t *testing.T) {
 		t.Skip()
 	}
 	upstream.Require(t, testcases, "testdata/*.json", "build.spectest.memory64")
-	spectest.Run(t, testcases, context.Background(),
+	spectest.RunCompiler(t, testcases, context.Background(),
 		wazy.NewRuntimeConfigCompiler().WithCoreFeatures(enabledFeatures), spectest.WithMemory64HostModule())
 }
 

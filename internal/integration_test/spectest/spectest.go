@@ -13,6 +13,7 @@ import (
 
 	"github.com/samyfodil/wazy"
 	"github.com/samyfodil/wazy/api"
+	"github.com/samyfodil/wazy/internal/engine/native"
 	"github.com/samyfodil/wazy/internal/moremath"
 	"github.com/samyfodil/wazy/internal/testing/require"
 	"github.com/samyfodil/wazy/internal/wasm"
@@ -441,6 +442,20 @@ func Run(t *testing.T, testDataFS fs.FS, ctx context.Context, config wazy.Runtim
 
 	for _, f := range caseNames {
 		RunCase(t, testDataFS, f, ctx, config, -1, 0, math.MaxInt, opts...)
+	}
+}
+
+// RunCompiler runs the tests as Run does, with config, a compiler's: once with every function optimized,
+// and, where the compiler tiers, twice more with each started by its fast compiler: as it runs, and with
+// the optimizer taking over at every chance.
+func RunCompiler(t *testing.T, testDataFS fs.FS, ctx context.Context, config wazy.RuntimeConfig, opts ...Option) {
+	t.Run("optimizer", func(t *testing.T) { Run(t, testDataFS, ctx, config.WithTiering(false), opts...) })
+	if native.TieringSupported() {
+		t.Run("tiered", func(t *testing.T) { Run(t, testDataFS, ctx, config.WithTiering(true), opts...) })
+		t.Run("tiered eagerly", func(t *testing.T) {
+			defer native.TierUpEagerlyForTesting(1)()
+			Run(t, testDataFS, ctx, config.WithTiering(true), opts...)
+		})
 	}
 }
 

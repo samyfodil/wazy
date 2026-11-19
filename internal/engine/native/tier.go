@@ -7,47 +7,56 @@ import (
 	"os"
 	"slices"
 	"sort"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend"
 	"github.com/samyfodil/wazy/internal/engine/native/frontend"
+	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/platform"
 	"github.com/samyfodil/wazy/internal/wasm"
 )
 
-// tieringEnabled compiles every function the one-pass compiler takes with it, and has the optimizing
-// compiler recompile each one that turns out to be hot, in the background: WAZY_TIER=1, for now.
-var tieringEnabled = os.Getenv("WAZY_TIER") != "" && tieringSupported
+// TieringSupported is whether the compiler can tier on this architecture: see wazy.RuntimeConfig.WithTiering.
+func TieringSupported() bool { return tieringSupported }
+
+// tiers is whether module's functions are compiled with the one-pass compiler where it takes them, and
+// recompiled by the optimizing compiler, in the background, once they turn out to be hot.
+func tiers(module *wasm.Module) bool { return module.Tiering && tieringSupported }
 
 // tierBudget is how much work, in calls and loop iterations, a function's one-pass code does before
-// it asks for the optimizer: WAZY_TIER_BUDGET overrides it.
-var tierBudget = func() int64 {
-	if b, err := strconv.ParseInt(os.Getenv("WAZY_TIER_BUDGET"), 10, 64); err == nil && b > 0 {
-		return b
-	}
-	return 1000
-}()
+// it asks for the optimizer.
+var tierBudget int64 = 1000
 
 // tierFailures counts the functions the optimizer failed to recompile, which keep their one-pass code,
 // tierDone those it did, and tierLoaded those whose optimized code came from the file cache.
-var tierFailures, tierDone, tierLoaded atomic.Int64
+var tierFailures, tierDone, tierLoaded, tierOSR atomic.Int64
 
 // TierStats returns how many functions the optimizer recompiled for tiering so far, how many came
-// optimized from the file cache, and how many the optimizer failed.
-func TierStats() (done, loaded, failed int64) {
-	return tierDone.Load(), tierLoaded.Load(), tierFailures.Load()
+// optimized from the file cache, how many OSR entries it made, and how many compiles it failed.
+func TierStats() (done, loaded, osr, failed int64) {
+	return tierDone.Load(), tierLoaded.Load(), tierOSR.Load(), tierFailures.Load()
 }
 
 type (
 	// tierSlot is a local function's entry in its compiled module's tier table, which the function's
-	// one-pass code reads: entry is where its optimized code starts once there is one, and budget what
-	// is left of the work it does before it asks for it. See nativeapi.ModuleContextOffsetData.TierTable.
+	// one-pass code reads: entry is where its optimized code starts once there is one, budget what is
+	// left of the work it does before it asks for it, and osr the optimized code it can move to from a
+	// loop it is in, or nil. See nativeapi.ModuleContextOffsetData.TierTable.
 	tierSlot struct {
 		entry  uintptr
 		budget int64
+		osr    *osrEntry
+		_      uintptr
+	}
+
+	// osrEntry is optimized code that starts in a loop, the loop-th to start in the function, counted from
+	// one, with the function's locals read from execCtx.osrBuffer. One-pass code reads it through
+	// tierSlot.osr, which only ever points at a whole one.
+	osrEntry struct {
+		entry uintptr
+		loop  uint64
 	}
 
 	// tierState is a compiled module's tiering: its tier table, and the code the optimizer has made
@@ -63,6 +72,10 @@ type (
 		closed bool
 		// code is all the optimized code installed, for the file cache.
 		code []tierCode
+		// osrRequested marks the loops asked for an OSR entry, by function and loop; osrEntries keeps
+		// alive the entries tierSlot.osr points at.
+		osrRequested map[[2]uint32]bool
+		osrEntries   []*osrEntry
 	}
 
 	// tierFunc is the optimized code of one local function.
@@ -79,6 +92,8 @@ type (
 	tierJob struct {
 		cm    *compiledModule
 		index wasm.Index
+		// loop is the loop, counted from one, to make an OSR entry for, or zero for the function.
+		loop uint32
 	}
 )
 
@@ -90,14 +105,14 @@ func (cm *compiledModule) tierSlots() []tierSlot {
 		n := len(cm.module.CodeSection)
 		t := &tierState{slots: make([]tierSlot, max(n, 1)), requested: make([]bool, n)}
 		budget := int64(math.MaxInt64)
-		if tieringEnabled {
+		if tiers(cm.module) {
 			budget = tierBudget
 		}
 		for i := range t.slots {
 			t.slots[i].budget = budget
 		}
 		cm.tier = t
-		if tieringEnabled {
+		if tiers(cm.module) {
 			if codes := cm.parent.loadTierCode(cm.module); cm.installTierCode(codes) {
 				tierLoaded.Add(int64(len(codes)))
 			}
@@ -106,12 +121,22 @@ func (cm *compiledModule) tierSlots() []tierSlot {
 	return cm.tier.slots
 }
 
-// tierUp serves a request compiled code left in the execution context: see onePass.tierCount.
+// tierUp serves a request compiled code left in the execution context: see onePass.tierCount. A
+// request from a loop's header also gets the loop an OSR entry, and execCtx.osrBuffer room for the
+// function's locals, for the move to it.
 func (c *callEngine) tierUp() {
 	index := wasm.Index(c.execCtx.tierUpRequest - 1)
-	c.execCtx.tierUpRequest = 0
-	me := moduleInstanceFromOpaquePtr(c.execCtx.tierUpModuleContextPtr).Engine.(*moduleEngine)
-	me.parent.requestTierUp(index)
+	loop := uint32(c.execCtx.tierUpLoop)
+	c.execCtx.tierUpRequest, c.execCtx.tierUpLoop = 0, 0
+	cm := moduleInstanceFromOpaquePtr(c.execCtx.tierUpModuleContextPtr).Engine.(*moduleEngine).parent
+	cm.requestTierUp(index)
+	if loop == 0 {
+		return
+	}
+	m := cm.module
+	locals := len(m.TypeSection[m.FunctionSection[index]].Params) + len(m.CodeSection[index].LocalTypes)
+	c.execCtx.osrBuffer = &make([]uint64, max(locals, 1))[0]
+	cm.requestOSR(index, loop)
 }
 
 // requestTierUp queues local function index for the optimizer, once.
@@ -122,36 +147,80 @@ func (cm *compiledModule) requestTierUp(index wasm.Index) {
 	skip := t.requested[index] || t.closed || cm.module.CodeSection[index].Body == nil
 	t.requested[index] = true
 	t.mu.Unlock()
-	if tierVerbose {
+	if nativeapi.PrintTiering {
 		fmt.Fprintf(os.Stderr, "tier: function %d asks, skip %t\n", index, skip)
 	}
 	if !skip {
-		cm.parent.enqueueTierUp(tierJob{cm, index})
+		cm.parent.enqueueTierUp(tierJob{cm: cm, index: index})
 	}
 }
 
 // tierSync has the optimizer recompile a function as soon as it asks, before it goes on, so that tests
-// see every hot function move to its optimized code: WAZY_TIER_SYNC=1.
-var tierSync = os.Getenv("WAZY_TIER_SYNC") != ""
+// see every hot function move to its optimized code.
+var tierSync = false
+
+// TierUpEagerlyForTesting has every function the one-pass compiler takes ask for the optimizer after
+// budget's work, and the optimizer recompile it, and make its loops' OSR entries, before it goes on, so
+// that tests see the optimized code take over wherever it can. It returns what undoes it. Only tests,
+// which run nothing else alongside, may call it.
+func TierUpEagerlyForTesting(budget int64) (restore func()) {
+	sync, b := tierSync, tierBudget
+	tierSync, tierBudget = true, budget
+	return func() { tierSync, tierBudget = sync, b }
+}
+
+// requestOSR queues an OSR entry for the loop-th loop, counted from one, of local function index, once.
+func (cm *compiledModule) requestOSR(index wasm.Index, loop uint32) {
+	t := cm.tier
+	key := [2]uint32{uint32(index), loop}
+	t.mu.Lock()
+	skip := t.osrRequested[key] || t.closed || cm.module.CodeSection[index].Body == nil
+	if t.osrRequested == nil {
+		t.osrRequested = map[[2]uint32]bool{}
+	}
+	t.osrRequested[key] = true
+	t.mu.Unlock()
+	if !skip {
+		cm.parent.enqueueTierUp(tierJob{cm: cm, index: index, loop: loop})
+	}
+}
 
 // enqueueTierUp adds j to the optimizer's queue, and starts its worker if it is not running.
 func (e *engine) enqueueTierUp(j tierJob) {
 	if tierSync {
-		j.cm.tierUpFunctions([]wasm.Index{j.index})
+		j.cm.tierUpJobs([]tierJob{j})
 		return
 	}
 	e.tierMu.Lock()
+	if e.tierClosed {
+		e.tierMu.Unlock()
+		return
+	}
 	e.tierPending = append(e.tierPending, j)
 	start := !e.tierRunning
-	e.tierRunning = true
+	if start {
+		e.tierRunning = true
+		e.tierWG.Add(1)
+	}
 	e.tierMu.Unlock()
 	if start {
 		go e.tierWorker()
 	}
 }
 
+// stopTiering drops what is queued for the optimizer and waits for the worker to finish what it is
+// recompiling, so that nothing of the engine runs once it is closed.
+func (e *engine) stopTiering() {
+	e.tierMu.Lock()
+	e.tierClosed = true
+	e.tierPending = nil
+	e.tierMu.Unlock()
+	e.tierWG.Wait()
+}
+
 // tierWorker recompiles what is queued, a module's functions at a time, until the queue is empty.
 func (e *engine) tierWorker() {
+	defer e.tierWG.Done()
 	for {
 		e.tierMu.Lock()
 		jobs := e.tierPending
@@ -164,17 +233,17 @@ func (e *engine) tierWorker() {
 		e.tierMu.Unlock()
 		for len(jobs) > 0 {
 			cm := jobs[0].cm
-			var indexes []wasm.Index
+			var mine []tierJob
 			rest := jobs[:0]
 			for _, j := range jobs {
 				if j.cm == cm {
-					indexes = append(indexes, j.index)
+					mine = append(mine, j)
 				} else {
 					rest = append(rest, j)
 				}
 			}
 			jobs = rest
-			cm.tierUpFunctions(indexes)
+			cm.tierUpJobs(mine)
 		}
 	}
 }
@@ -188,22 +257,28 @@ type tierCode struct {
 	srcInfos []backend.SourceOffsetInfo
 }
 
-// tierUpFunctions compiles local functions indexes with the optimizer and moves them to that code, then
-// has the file cache keep it. A function the optimizer fails keeps its one-pass code.
-func (cm *compiledModule) tierUpFunctions(indexes []wasm.Index) {
+// tierUpJobs compiles jobs' functions with the optimizer and moves them to that code, then has the file
+// cache keep it, and makes their loops' OSR entries. A function the optimizer fails keeps its one-pass
+// code.
+func (cm *compiledModule) tierUpJobs(jobs []tierJob) {
 	module := cm.module
 	u := acquireCompileUnit()
 	defer releaseCompileUnit(u)
 	var codes []tierCode
-	for _, i := range indexes {
-		ctx := functionContext(context.Background(), module, int(i), wasm.Index(i)+module.ImportFunctionCount)
+	for _, j := range jobs {
+		ctx := functionContext(context.Background(), module, int(j.index), j.index+module.ImportFunctionCount)
 		fe := u.frontend(module, &cm.offsets, len(cm.listeners) > 0, module.DWARFLines != nil)
-		body, rels, srcInfos, ok := cm.compileForTier(ctx, i, u, fe)
+		body, rels, srcInfos, ok := cm.compileForTier(ctx, j.index, int(j.loop)-1, u, fe)
 		if !ok {
 			tierFailures.Add(1)
 			continue
 		}
-		codes = append(codes, tierCode{i, body, rels, srcInfos})
+		c := tierCode{j.index, body, rels, srcInfos}
+		if j.loop == 0 {
+			codes = append(codes, c)
+		} else if cm.installOSR(c, j.loop) {
+			tierOSR.Add(1)
+		}
 	}
 	if cm.installTierCode(codes) {
 		tierDone.Add(int64(len(codes)))
@@ -211,11 +286,49 @@ func (cm *compiledModule) tierUpFunctions(indexes []wasm.Index) {
 	}
 }
 
+// installOSR installs c, an OSR entry for the loop-th loop of its function, and has the function's
+// one-pass code go there from that loop: its budget runs out, so the loop's header asks again, and finds
+// it.
+func (cm *compiledModule) installOSR(c tierCode, loop uint32) bool {
+	tf, ok := cm.mapTierCode([]tierCode{c})
+	if !ok {
+		return false
+	}
+	t := cm.tier
+	o := &osrEntry{entry: tf[0].start, loop: uint64(loop)}
+	t.mu.Lock()
+	t.osrEntries = append(t.osrEntries, o)
+	t.mu.Unlock()
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&t.slots[c.index].osr)), unsafe.Pointer(o))
+	atomic.StoreInt64(&t.slots[c.index].budget, 0)
+	return true
+}
+
 // installTierCode puts codes in a code segment of their own, points their calls at their targets and
 // their tier slots at them, and reports whether it did: not once the module is deleted.
 func (cm *compiledModule) installTierCode(codes []tierCode) bool {
-	if len(codes) == 0 {
+	tfs, ok := cm.mapTierCode(codes)
+	if !ok {
 		return false
+	}
+	t := cm.tier
+	t.mu.Lock()
+	for _, c := range codes {
+		t.requested[c.index] = true
+	}
+	t.code = append(t.code, codes...)
+	t.mu.Unlock()
+	for _, tf := range tfs {
+		atomic.StoreUintptr(&t.slots[tf.index].entry, tf.start)
+	}
+	return true
+}
+
+// mapTierCode puts codes in a code segment of their own, points their calls at their targets, and has
+// their code found by address, unless the module is deleted.
+func (cm *compiledModule) mapTierCode(codes []tierCode) ([]*tierFunc, bool) {
+	if len(codes) == 0 {
+		return nil, false
 	}
 	module := cm.module
 	ats := make([]int, len(codes))
@@ -233,7 +346,7 @@ func (cm *compiledModule) installTierCode(codes []tierCode) bool {
 	segment, err := platform.MmapCodeSegment(size)
 	if err != nil {
 		tierFailures.Add(int64(len(codes)))
-		return false
+		return nil, false
 	}
 	base := uintptr(unsafe.Pointer(&segment[0]))
 	importedFns := int(module.ImportFunctionCount)
@@ -279,53 +392,43 @@ func (cm *compiledModule) installTierCode(codes []tierCode) bool {
 		if err := platform.MunmapCodeSegment(segment); err != nil {
 			panic(err)
 		}
-		return false
+		return nil, false
 	}
 	cm.executables.tierSegments = append(cm.executables.tierSegments, segment)
 	for _, tf := range tfs {
 		t.funcs = insertTierFunc(t.funcs, tf)
 		e.tierFuncs = insertTierFunc(e.tierFuncs, tf)
 	}
-	for _, c := range codes {
-		t.requested[c.index] = true
-	}
-	t.code = append(t.code, codes...)
 	t.mu.Unlock()
 	e.mux.Unlock()
-	for _, tf := range tfs {
-		atomic.StoreUintptr(&t.slots[tf.index].entry, tf.start)
-	}
-	return true
+	return tfs, true
 }
 
 // compileForTier compiles local function index with the optimizer, and reports false if that fails or
 // the function needs what code outside the module's executable cannot have.
-func (cm *compiledModule) compileForTier(ctx context.Context, index wasm.Index, u *compileUnit, fe *frontend.Compiler) (
+func (cm *compiledModule) compileForTier(ctx context.Context, index wasm.Index, osrLoop int, u *compileUnit, fe *frontend.Compiler) (
 	body []byte, rels []backend.RelocationInfo, srcInfos []backend.SourceOffsetInfo, ok bool,
 ) {
 	defer func() {
 		if r := recover(); r != nil {
-			if tierVerbose {
+			if nativeapi.PrintTiering {
 				fmt.Fprintf(os.Stderr, "tier: function %d: %v\n", index, r)
 			}
 			ok = false
 		}
 	}()
-	body, rels, eh, _, err := cm.parent.compileLocalWasmFunction(ctx, cm.module, index, fe, u.builder, u.be, false, &cm.offsets, false)
+	body, rels, eh, _, err := cm.parent.compileLocalWasmFunction(ctx, cm.module, index, fe, u.builder, u.be, false, &cm.offsets, false, osrLoop)
 	if err != nil || len(eh) > 0 {
-		if tierVerbose {
+		if nativeapi.PrintTiering {
 			fmt.Fprintf(os.Stderr, "tier: function %d: %v, %d exception entries\n", index, err, len(eh))
 		}
 		return nil, nil, nil, false
 	}
-	if tierVerbose {
+	if nativeapi.PrintTiering {
 		fmt.Fprintf(os.Stderr, "tier: function %d: %d bytes\n", index, len(body))
 	}
 	return body, slices.Clone(rels), slices.Clone(u.be.SourceOffsetInfo()), true
 }
-
-// tierVerbose reports what the optimizer recompiles: WAZY_TIER=v.
-var tierVerbose = os.Getenv("WAZY_TIER") == "v"
 
 // tierCallTarget returns where a call from optimized code to local function index goes: its optimized
 // code if it has some by now, or else its code in the executable, which moves to its optimized code

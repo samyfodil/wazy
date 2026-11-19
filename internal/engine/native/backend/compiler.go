@@ -481,18 +481,18 @@ const bodiesChunk = 16 << 10
 // FastCompiler is a Machine that can compile a local function straight from its wasm body, with no SSA
 // and no register allocation, or reports that it cannot.
 type FastCompiler interface {
-	Compile(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData, tier bool) bool
+	Compile(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) bool
 }
 
 // CompileFast compiles local function localIndex of m with the machine's FastCompiler, and returns its
 // code and relocations, or false if the machine has none or it does not take the function.
-func (c *compiler) CompileFast(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData, tier bool) ([]byte, []RelocationInfo, bool) {
+func (c *compiler) CompileFast(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) ([]byte, []RelocationInfo, bool) {
 	op, ok := c.mach.(FastCompiler)
 	if !ok {
 		return nil, nil, false
 	}
 	c.Init()
-	if !op.Compile(ctx, m, localIndex, offsets, tier) {
+	if !op.Compile(ctx, m, localIndex, offsets) {
 		return nil, nil, false
 	}
 	return c.buf, c.relocations, true

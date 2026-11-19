@@ -211,6 +211,11 @@ type (
 		tierUpRequest uint64
 		// tierUpModuleContextPtr is the module context of the function tierUpRequest names.
 		tierUpModuleContextPtr *byte
+		// tierUpLoop is the loop, counted from one, whose header tierUpRequest came from, or zero.
+		tierUpLoop uint64
+		// osrBuffer is where one-pass code moving to its optimized code for a loop leaves its locals: see
+		// callEngine.tierUp.
+		osrBuffer *uint64
 	}
 )
 

@@ -16,7 +16,7 @@ func TestCompiler(t *testing.T) {
 		t.Skip()
 	}
 	upstream.Require(t, Testcases, "testdata/*.json", "build.spectest.v1")
-	spectest.Run(t, Testcases, context.Background(), wazy.NewRuntimeConfigCompiler().WithCoreFeatures(api.CoreFeaturesV1))
+	spectest.RunCompiler(t, Testcases, context.Background(), wazy.NewRuntimeConfigCompiler().WithCoreFeatures(api.CoreFeaturesV1))
 }
 
 func TestInterpreter(t *testing.T) {
