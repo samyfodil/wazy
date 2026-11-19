@@ -59,7 +59,7 @@ func TestTierE2E(t *testing.T) {
 	ctx := context.Background()
 	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
 	defer r.Close(ctx)
-	before, _ := native.TierStats()
+	before, _, _ := native.TierStats()
 	mod, err := r.Instantiate(ctx, tierModule())
 	require.NoError(t, err)
 
@@ -72,7 +72,7 @@ func TestTierE2E(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint64(42), res[0])
 	}
-	after, _ := native.TierStats()
+	after, _, _ := native.TierStats()
 	require.Equal(t, int64(3), after-before)
 
 	_, err = outer.Call(ctx, 7)
@@ -81,4 +81,49 @@ func TestTierE2E(t *testing.T) {
 wasm stack trace:
 	.inner(i32) i32
 	.outer(i32) i32`, err.Error())
+}
+
+// TestTierCacheE2E has one runtime tier functions up with a file cache, and checks that the next, with
+// the same cache, starts with their optimized code.
+func TestTierCacheE2E(t *testing.T) {
+	restore, ok := native.SetTieringForTest(2)
+	if !ok {
+		t.Skip("no tiering on this architecture")
+	}
+	defer restore()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	run := func(calls int) (done, loaded int64) {
+		cache, err := wazy.NewCompilationCacheWithDir(dir)
+		require.NoError(t, err)
+		r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler().WithCompilationCache(cache))
+		defer r.Close(ctx)
+		done0, loaded0, _ := native.TierStats()
+		mod, err := r.Instantiate(ctx, tierModule())
+		require.NoError(t, err)
+		sum, outer := mod.ExportedFunction("sum"), mod.ExportedFunction("outer")
+		for range calls {
+			res, err := sum.Call(ctx, 1000)
+			require.NoError(t, err)
+			require.Equal(t, uint64(499500), res[0])
+			res, err = outer.Call(ctx, 41)
+			require.NoError(t, err)
+			require.Equal(t, uint64(42), res[0])
+		}
+		_, err = outer.Call(ctx, 7)
+		require.Error(t, err)
+		require.Equal(t, `wasm error: unreachable
+wasm stack trace:
+	.inner(i32) i32
+	.outer(i32) i32`, err.Error())
+		done1, loaded1, _ := native.TierStats()
+		return done1 - done0, loaded1 - loaded0
+	}
+	done, loaded := run(5)
+	require.Equal(t, int64(3), done)
+	require.Equal(t, int64(0), loaded)
+	done, loaded = run(5)
+	require.Equal(t, int64(0), done)
+	require.Equal(t, int64(3), loaded)
 }

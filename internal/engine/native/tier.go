@@ -32,11 +32,14 @@ var tierBudget = func() int64 {
 }()
 
 // tierFailures counts the functions the optimizer failed to recompile, which keep their one-pass code,
-// and tierDone those it did.
-var tierFailures, tierDone atomic.Int64
+// tierDone those it did, and tierLoaded those whose optimized code came from the file cache.
+var tierFailures, tierDone, tierLoaded atomic.Int64
 
-// TierStats returns how many functions the optimizer recompiled for tiering so far, and how many it failed.
-func TierStats() (done, failed int64) { return tierDone.Load(), tierFailures.Load() }
+// TierStats returns how many functions the optimizer recompiled for tiering so far, how many came
+// optimized from the file cache, and how many the optimizer failed.
+func TierStats() (done, loaded, failed int64) {
+	return tierDone.Load(), tierLoaded.Load(), tierFailures.Load()
+}
 
 type (
 	// tierSlot is a local function's entry in its compiled module's tier table, which the function's
@@ -58,6 +61,8 @@ type (
 		funcs []*tierFunc
 		// closed is set once the module is deleted, after which no code is added.
 		closed bool
+		// code is all the optimized code installed, for the file cache.
+		code []tierCode
 	}
 
 	// tierFunc is the optimized code of one local function.
@@ -92,6 +97,11 @@ func (cm *compiledModule) tierSlots() []tierSlot {
 			t.slots[i].budget = budget
 		}
 		cm.tier = t
+		if tieringEnabled {
+			if codes := cm.parent.loadTierCode(cm.module); cm.installTierCode(codes) {
+				tierLoaded.Add(int64(len(codes)))
+			}
+		}
 	})
 	return cm.tier.slots
 }
@@ -112,6 +122,9 @@ func (cm *compiledModule) requestTierUp(index wasm.Index) {
 	skip := t.requested[index] || t.closed || cm.module.CodeSection[index].Body == nil
 	t.requested[index] = true
 	t.mu.Unlock()
+	if tierVerbose {
+		fmt.Fprintf(os.Stderr, "tier: function %d asks, skip %t\n", index, skip)
+	}
 	if !skip {
 		cm.parent.enqueueTierUp(tierJob{cm, index})
 	}
@@ -166,37 +179,52 @@ func (e *engine) tierWorker() {
 	}
 }
 
-// tierUpFunctions compiles local functions indexes with the optimizer into a code segment of their own,
-// and points their tier slots at it. A function the optimizer fails keeps its one-pass code.
+// tierCode is a function's optimized code as the optimizer left it, its calls not yet pointing anywhere,
+// which is also how the file cache keeps it.
+type tierCode struct {
+	index    wasm.Index
+	body     []byte
+	rels     []backend.RelocationInfo
+	srcInfos []backend.SourceOffsetInfo
+}
+
+// tierUpFunctions compiles local functions indexes with the optimizer and moves them to that code, then
+// has the file cache keep it. A function the optimizer fails keeps its one-pass code.
 func (cm *compiledModule) tierUpFunctions(indexes []wasm.Index) {
-	type compiled struct {
-		index    wasm.Index
-		at       int
-		body     []byte
-		rels     []backend.RelocationInfo
-		srcInfos []backend.SourceOffsetInfo
-	}
 	module := cm.module
-	needSourceInfo := module.DWARFLines != nil
 	u := acquireCompileUnit()
 	defer releaseCompileUnit(u)
-	var fns []compiled
-	size, rels := 0, 0
+	var codes []tierCode
 	for _, i := range indexes {
 		ctx := functionContext(context.Background(), module, int(i), wasm.Index(i)+module.ImportFunctionCount)
-		fe := u.frontend(module, &cm.offsets, len(cm.listeners) > 0, needSourceInfo)
-		body, fnRels, srcInfos, ok := cm.compileForTier(ctx, i, u, fe)
+		fe := u.frontend(module, &cm.offsets, len(cm.listeners) > 0, module.DWARFLines != nil)
+		body, rels, srcInfos, ok := cm.compileForTier(ctx, i, u, fe)
 		if !ok {
 			tierFailures.Add(1)
 			continue
 		}
-		size = (size + 15) &^ 15
-		fns = append(fns, compiled{i, size, body, fnRels, srcInfos})
-		size += len(body)
-		rels += len(fnRels)
+		codes = append(codes, tierCode{i, body, rels, srcInfos})
 	}
-	if len(fns) == 0 {
-		return
+	if cm.installTierCode(codes) {
+		tierDone.Add(int64(len(codes)))
+		cm.parent.saveTierCode(cm)
+	}
+}
+
+// installTierCode puts codes in a code segment of their own, points their calls at their targets and
+// their tier slots at them, and reports whether it did: not once the module is deleted.
+func (cm *compiledModule) installTierCode(codes []tierCode) bool {
+	if len(codes) == 0 {
+		return false
+	}
+	module := cm.module
+	ats := make([]int, len(codes))
+	size, rels := 0, 0
+	for k, c := range codes {
+		size = (size + 15) &^ 15
+		ats[k] = size
+		size += len(c.body)
+		rels += len(c.rels)
 	}
 	size = (size + 15) &^ 15
 	veneers := size
@@ -204,15 +232,15 @@ func (cm *compiledModule) tierUpFunctions(indexes []wasm.Index) {
 
 	segment, err := platform.MmapCodeSegment(size)
 	if err != nil {
-		tierFailures.Add(int64(len(fns)))
-		return
+		tierFailures.Add(int64(len(codes)))
+		return false
 	}
 	base := uintptr(unsafe.Pointer(&segment[0]))
 	importedFns := int(module.ImportFunctionCount)
-	for _, f := range fns {
-		copy(segment[f.at:], f.body)
-		for _, r := range f.rels {
-			at := f.at + int(r.Offset)
+	for k, c := range codes {
+		copy(segment[ats[k]:], c.body)
+		for _, r := range c.rels {
+			at := ats[k] + int(r.Offset)
 			target := cm.tierCallTarget(int(r.FuncRef) - importedFns)
 			if !tierPatchCall(segment[at:], base+uintptr(at), target, r.IsTailCall) {
 				tierVeneer(segment[veneers:], target)
@@ -227,14 +255,14 @@ func (cm *compiledModule) tierUpFunctions(indexes []wasm.Index) {
 		panic(err)
 	}
 
-	tfs := make([]*tierFunc, len(fns))
-	for k, f := range fns {
-		start := base + uintptr(f.at)
-		tf := &tierFunc{start: start, end: start + uintptr(len(f.body)), index: f.index, cm: cm}
-		if needSourceInfo {
+	tfs := make([]*tierFunc, len(codes))
+	for k, c := range codes {
+		start := base + uintptr(ats[k])
+		tf := &tierFunc{start: start, end: start + uintptr(len(c.body)), index: c.index, cm: cm}
+		if module.DWARFLines != nil {
 			tf.sourceOffsets = append(tf.sourceOffsets, start)
-			tf.wasmOffsets = append(tf.wasmOffsets, module.CodeSection[f.index].BodyOffsetInCodeSection)
-			for _, info := range f.srcInfos {
+			tf.wasmOffsets = append(tf.wasmOffsets, module.CodeSection[c.index].BodyOffsetInCodeSection)
+			for _, info := range c.srcInfos {
 				tf.sourceOffsets = append(tf.sourceOffsets, start+uintptr(info.ExecutableOffset))
 				tf.wasmOffsets = append(tf.wasmOffsets, uint64(info.SourceOffset))
 			}
@@ -251,19 +279,23 @@ func (cm *compiledModule) tierUpFunctions(indexes []wasm.Index) {
 		if err := platform.MunmapCodeSegment(segment); err != nil {
 			panic(err)
 		}
-		return
+		return false
 	}
 	cm.executables.tierSegments = append(cm.executables.tierSegments, segment)
 	for _, tf := range tfs {
 		t.funcs = insertTierFunc(t.funcs, tf)
 		e.tierFuncs = insertTierFunc(e.tierFuncs, tf)
 	}
+	for _, c := range codes {
+		t.requested[c.index] = true
+	}
+	t.code = append(t.code, codes...)
 	t.mu.Unlock()
 	e.mux.Unlock()
 	for _, tf := range tfs {
 		atomic.StoreUintptr(&t.slots[tf.index].entry, tf.start)
 	}
-	tierDone.Add(int64(len(tfs)))
+	return true
 }
 
 // compileForTier compiles local function index with the optimizer, and reports false if that fails or
@@ -281,6 +313,9 @@ func (cm *compiledModule) compileForTier(ctx context.Context, index wasm.Index, 
 	}()
 	body, rels, eh, _, err := cm.parent.compileLocalWasmFunction(ctx, cm.module, index, fe, u.builder, u.be, false, &cm.offsets, false)
 	if err != nil || len(eh) > 0 {
+		if tierVerbose {
+			fmt.Fprintf(os.Stderr, "tier: function %d: %v, %d exception entries\n", index, err, len(eh))
+		}
 		return nil, nil, nil, false
 	}
 	if tierVerbose {
