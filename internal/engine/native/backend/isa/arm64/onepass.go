@@ -9,10 +9,10 @@ import (
 	"slices"
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend"
+	"github.com/samyfodil/wazy/internal/engine/native/backend/onepass"
 	"github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/engine/native/ssa"
-	"github.com/samyfodil/wazy/internal/leb128"
 	"github.com/samyfodil/wazy/internal/wasm"
 )
 
@@ -29,7 +29,8 @@ import (
 func (m *machine) Compile(ctx context.Context, mod *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) bool {
 	o := &m.onePass
 	o.reset(m, mod, localIndex, offsets)
-	if !o.scan() {
+	if !o.Run(mod, localIndex, o.typ, o.localTypes, o.regsOnly, cheapConst) {
+		OnePassDeclined = o.Declined
 		return false
 	}
 	typeIndex := mod.FunctionSection[localIndex]
@@ -61,6 +62,9 @@ var OnePassDeclined string
 
 type (
 	onePass struct {
+		// Scan is the body, and what the walk over it ahead of compiling it found.
+		onepass.Scan
+
 		m       *machine
 		mod     *wasm.Module
 		offsets *nativeapi.ModuleContextOffsetData
@@ -69,20 +73,11 @@ type (
 		localIndex wasm.Index
 		// localTypes is every local's type, the params first.
 		localTypes []wasm.ValueType
-		body       []byte
-		pc         int
 
-		// From scan: whether the function calls, uses its memory, how often (weighted by loop depth)
-		// each local is read or written, and whether each loop, in the order they start, makes a call.
-		calls, usesMemory bool
 		// sourceInfo is whether the module has debug information, for which every instruction's code is
 		// mapped back to it and every trap site has its own exit; src is the instruction being compiled.
 		sourceInfo bool
 		src        ssa.SourceOffset
-		weights    []int
-		loopCalls  []bool
-		// memMin is the memory's declared minimum size in bytes, which it never shrinks below.
-		memMin uint64
 
 		locals []opLocal
 		stack  []opEntry
@@ -99,7 +94,7 @@ type (
 		memValid bool
 		// limit is the access size whose bound opLimit holds, the memory's length less it, or 0.
 		limit uint64
-		// loops counts the loops started so far, to index loopCalls.
+		// loops counts the loops started so far, to index LoopCalls.
 		loops int
 		// fused is set when the comparison just compiled left its outcome in the flags, as fusedCond,
 		// for the br_if or if right after it to branch on, instead of a register; or, for an eqz, the
@@ -112,12 +107,10 @@ type (
 		deadDepth int
 		order     []int
 		moves     []opMove
-		// loopConsts is, from scan, every constant in a loop that takes more than one instruction to make,
-		// with the innermost loop it is in. hoisted is those the loops being compiled made once ahead of
-		// themselves, in a spare register: one no local has.
-		loopConsts []loopConst
-		hoisted    []hoistedConst
-		spare      regBits
+		// hoisted is the constants of LoopConsts the loops being compiled made once ahead of themselves, in
+		// a spare register: one no local has.
+		hoisted []hoistedConst
+		spare   regBits
 		// checked is the locals an access found in bounds since the last label, each with the most it
 		// reached: memory only grows, so an access as far through the same local needs no check until the
 		// local changes, or another way in joins.
@@ -131,12 +124,6 @@ type (
 	checkedAddr struct {
 		local int64
 		ceil  uint64
-	}
-
-	loopConst struct {
-		loop int
-		imm  int64
-		is64 bool
 	}
 
 	hoistedConst struct {
@@ -234,19 +221,6 @@ var (
 	opFScratch = v17VReg
 )
 
-// kindOf returns how a value of type t is held: its width, and whether in a float register.
-func kindOf(t wasm.ValueType) (is64, fp bool) {
-	switch t {
-	case wasm.ValueTypeI64:
-		return true, false
-	case wasm.ValueTypeF32:
-		return false, true
-	case wasm.ValueTypeF64:
-		return true, true
-	}
-	return false, false
-}
-
 func isFloat(r regalloc.RealReg) bool { return r >= v0 && r <= v31 }
 
 // join is where a value of the given kind crosses a branch.
@@ -271,15 +245,8 @@ func (o *onePass) reset(m *machine, mod *wasm.Module, localIndex wasm.Index, off
 	o.typ, o.localIndex = &mod.TypeSection[mod.FunctionSection[localIndex]], localIndex
 	code := &mod.CodeSection[localIndex]
 	o.localTypes = append(append(o.localTypes[:0], o.typ.Params...), code.LocalTypes...)
-	o.body, o.pc = code.Body, 0
 	o.sourceInfo, o.src = mod.DWARFLines != nil, ssa.SourceOffsetUnknown
-	o.calls, o.usesMemory = false, false
-	o.weights = o.weights[:0]
-	for range o.localTypes {
-		o.weights = append(o.weights, 0)
-	}
-	o.loopCalls = o.loopCalls[:0]
-	o.loopConsts, o.hoisted, o.checked, o.osrStubs = o.loopConsts[:0], o.hoisted[:0], o.checked[:0], o.osrStubs[:0]
+	o.hoisted, o.checked, o.osrStubs = o.hoisted[:0], o.checked[:0], o.osrStubs[:0]
 	o.locals, o.stack, o.ctrl = o.locals[:0], o.stack[:0], o.ctrl[:0]
 	o.slots, o.calleeSaved = 0, 0
 	o.root, o.tail = nil, nil
@@ -291,372 +258,10 @@ func (o *onePass) decline(why string, args ...any) bool {
 	return false
 }
 
-// supportedType is whether the one-pass compiler handles a value of type t.
-func supportedType(t wasm.ValueType) bool {
-	switch t {
-	case wasm.ValueTypeI32, wasm.ValueTypeI64, wasm.ValueTypeF32, wasm.ValueTypeF64:
-		return true
-	}
-	return false
-}
-
-func (o *onePass) u32() (uint32, bool) {
-	v, n, err := leb128.LoadUint32(o.body[o.pc:])
-	if err != nil {
-		return 0, false
-	}
-	o.pc += int(n)
-	return v, true
-}
-
-func (o *onePass) i32() (int32, bool) {
-	v, n, err := leb128.LoadInt32(o.body[o.pc:])
-	if err != nil {
-		return 0, false
-	}
-	o.pc += int(n)
-	return v, true
-}
-
-func (o *onePass) i64() (int64, bool) {
-	v, n, err := leb128.LoadInt64(o.body[o.pc:])
-	if err != nil {
-		return 0, false
-	}
-	o.pc += int(n)
-	return v, true
-}
-
-// blockType reads a block type: no result, or one of a supported type.
-func (o *onePass) blockType() (results int, is64, fp, ok bool) {
-	switch b := wasm.ValueType(o.body[o.pc]); b {
-	case 0x40:
-		o.pc++
-		return 0, false, false, true
-	case wasm.ValueTypeI32, wasm.ValueTypeI64, wasm.ValueTypeF32, wasm.ValueTypeF64:
-		o.pc++
-		is64, fp := kindOf(b)
-		return 1, is64, fp, true
-	}
-	return 0, false, false, false
-}
-
-// memArg reads a load's or store's alignment and offset, which must be of memory 0.
-func (o *onePass) memArg() (offset uint32, ok bool) {
-	align, ok := o.u32()
-	if !ok || align&(1<<6) != 0 { // a memory index follows: multi-memory.
-		return 0, false
-	}
-	return o.u32()
-}
-
-// scan walks the body once ahead of compiling it, to tell whether every instruction is one compile handles,
-// and to weigh the locals: how often each is read or written, eight times as much for each loop it is in.
-func (o *onePass) scan() bool {
-	mod := o.mod
-	if len(o.typ.Results) > 1 {
-		return o.decline("results")
-	}
-	for _, t := range o.typ.Results {
-		if !supportedType(t) {
-			return o.decline("result type")
-		}
-	}
-	for _, t := range o.localTypes {
-		if !supportedType(t) {
-			return o.decline("local type %#x", t)
-		}
-	}
-	if !o.regsOnly(o.typ, o.mod.FunctionSection[o.localIndex]) {
-		return o.decline("params")
-	}
-	memory := mod.ImportMemoryCount == 0 && len(mod.MemorySection) == 1 && !mod.MemorySection[0].IsShared && !mod.MemorySection[0].IsMemory64
-	if memory {
-		o.memMin = uint64(mod.MemorySection[0].Min) * 65536
-	}
-	weight := 1
-	var open []int // per open block, the loop's index in loopCalls, or -1.
-	for o.pc < len(o.body) {
-		op := o.body[o.pc]
-		o.pc++
-		switch op {
-		case wasm.OpcodeUnreachable, wasm.OpcodeNop, wasm.OpcodeReturn, wasm.OpcodeDrop, wasm.OpcodeSelect:
-		case wasm.OpcodeBlock, wasm.OpcodeLoop, wasm.OpcodeIf:
-			if _, _, _, ok := o.blockType(); !ok {
-				return o.decline("block type")
-			}
-			if op == wasm.OpcodeLoop {
-				open = append(open, len(o.loopCalls))
-				o.loopCalls = append(o.loopCalls, false)
-				if weight < 1<<20 {
-					weight *= 8
-				}
-			} else {
-				open = append(open, -1)
-			}
-		case wasm.OpcodeElse:
-		case wasm.OpcodeEnd:
-			if n := len(open); n > 0 {
-				if open[n-1] >= 0 && weight > 1 {
-					weight /= 8
-				}
-				open = open[:n-1]
-			}
-		case wasm.OpcodeBr, wasm.OpcodeBrIf:
-			if _, ok := o.u32(); !ok {
-				return o.decline("bad immediate")
-			}
-		case wasm.OpcodeBrTable:
-			n, ok := o.u32()
-			if !ok {
-				return o.decline("bad immediate")
-			}
-			for i := uint32(0); i <= n; i++ {
-				if _, ok := o.u32(); !ok {
-					return o.decline("bad immediate")
-				}
-			}
-		case wasm.OpcodeCall:
-			fi, ok := o.u32()
-			if !ok {
-				return o.decline("bad immediate")
-			}
-			ti := funcType(mod, fi)
-			ft := &mod.TypeSection[ti]
-			if len(ft.Results) > 1 {
-				return o.decline("callee signature")
-			}
-			for _, t := range ft.Params {
-				if !supportedType(t) {
-					return o.decline("callee signature")
-				}
-			}
-			for _, t := range ft.Results {
-				if !supportedType(t) {
-					return o.decline("callee signature")
-				}
-			}
-			if !o.regsOnly(ft, ti) {
-				return o.decline("callee stack args")
-			}
-			o.calls = true
-			for _, l := range open {
-				if l >= 0 {
-					o.loopCalls[l] = true
-				}
-			}
-		case wasm.OpcodeCallIndirect:
-			ti, ok := o.u32()
-			if !ok {
-				return o.decline("bad immediate")
-			}
-			table, ok := o.u32()
-			if !ok || tableIs64(mod, table) {
-				return o.decline("table kind")
-			}
-			if ti > 4095 { // its type ID is past an immediate offset: see callIndirect.
-				return o.decline("type index")
-			}
-			for i := range mod.TypeSection {
-				if mod.TypeSection[i].HasSupertype || mod.TypeSection[i].Extensible {
-					return o.decline("subtypes")
-				}
-			}
-			ft := &mod.TypeSection[ti]
-			if len(ft.Results) > 1 || !o.regsOnly(ft, ti) {
-				return o.decline("callee signature")
-			}
-			for _, t := range append(append([]wasm.ValueType{}, ft.Params...), ft.Results...) {
-				if !supportedType(t) {
-					return o.decline("callee signature")
-				}
-			}
-			o.calls = true
-			for _, l := range open {
-				if l >= 0 {
-					o.loopCalls[l] = true
-				}
-			}
-		case wasm.OpcodeMemoryGrow:
-			if !memory || o.pc >= len(o.body) || o.body[o.pc] != 0 {
-				return o.decline("memory kind")
-			}
-			o.pc++
-			o.usesMemory, o.calls = true, true
-			for _, l := range open {
-				if l >= 0 {
-					o.loopCalls[l] = true
-				}
-			}
-		case wasm.OpcodeLocalGet, wasm.OpcodeLocalSet, wasm.OpcodeLocalTee:
-			i, ok := o.u32()
-			if !ok {
-				return o.decline("bad immediate")
-			}
-			o.weights[i] += weight
-		case wasm.OpcodeGlobalGet, wasm.OpcodeGlobalSet:
-			i, ok := o.u32()
-			if !ok {
-				return o.decline("bad immediate")
-			}
-			var t wasm.ValueType
-			if i < mod.ImportGlobalCount {
-				t = importedGlobalType(mod, i)
-			} else {
-				t = mod.GlobalSection[i-mod.ImportGlobalCount].Type.ValType
-			}
-			if !supportedType(t) {
-				return o.decline("global type")
-			}
-		case wasm.OpcodeI32Load, wasm.OpcodeI64Load, wasm.OpcodeF32Load, wasm.OpcodeF64Load, wasm.OpcodeI32Load8S,
-			wasm.OpcodeI32Load8U, wasm.OpcodeI32Load16S, wasm.OpcodeI32Load16U, wasm.OpcodeI64Load8S, wasm.OpcodeI64Load8U,
-			wasm.OpcodeI64Load16S, wasm.OpcodeI64Load16U, wasm.OpcodeI64Load32S, wasm.OpcodeI64Load32U, wasm.OpcodeI32Store,
-			wasm.OpcodeI64Store, wasm.OpcodeF32Store, wasm.OpcodeF64Store, wasm.OpcodeI32Store8, wasm.OpcodeI32Store16,
-			wasm.OpcodeI64Store8, wasm.OpcodeI64Store16, wasm.OpcodeI64Store32:
-			if !memory {
-				return o.decline("memory kind")
-			}
-			if _, ok := o.memArg(); !ok {
-				return o.decline("bad immediate")
-			}
-			o.usesMemory = true
-		case wasm.OpcodeMemorySize:
-			if !memory || o.pc >= len(o.body) || o.body[o.pc] != 0 {
-				return o.decline("memory kind")
-			}
-			o.pc++
-			o.usesMemory = true
-		case wasm.OpcodeI32Const:
-			v, ok := o.i32()
-			if !ok {
-				return o.decline("bad immediate")
-			}
-			o.noteLoopConst(open, int64(uint32(v)), false)
-		case wasm.OpcodeI64Const:
-			v, ok := o.i64()
-			if !ok {
-				return o.decline("bad immediate")
-			}
-			o.noteLoopConst(open, v, true)
-		case wasm.OpcodeF32Const:
-			o.pc += 4
-		case wasm.OpcodeF64Const:
-			o.pc += 8
-		case wasm.OpcodeMiscPrefix:
-			sub, ok := o.u32()
-			switch {
-			case !ok:
-				return o.decline("bad immediate")
-			case sub <= uint32(wasm.OpcodeMiscI64TruncSatF64U):
-			case sub == uint32(wasm.OpcodeMiscMemoryCopy) || sub == uint32(wasm.OpcodeMiscMemoryFill):
-				if !memory {
-					return o.decline("memory kind")
-				}
-				n := 2
-				if sub == uint32(wasm.OpcodeMiscMemoryFill) {
-					n = 1
-				}
-				for ; n > 0; n-- {
-					if mi, ok := o.u32(); !ok || mi != 0 {
-						return o.decline("memory index")
-					}
-				}
-				o.usesMemory, o.calls = true, true
-				for _, l := range open {
-					if l >= 0 {
-						o.loopCalls[l] = true
-					}
-				}
-			default:
-				return o.decline("op 0xfc %#x", sub)
-			}
-		default:
-			if !onePassNumeric(op) {
-				if (op == wasm.OpcodeMiscPrefix || op == wasm.OpcodeVecPrefix || op == wasm.OpcodeAtomicPrefix) && o.pc < len(o.body) {
-					return o.decline("op %#x %#x", op, o.body[o.pc])
-				}
-				return o.decline("op %#x", op)
-			}
-		}
-	}
-	return true
-}
-
 // regsOnly is whether every result of a function of type ft is in a register: params may be on the stack.
 func (o *onePass) regsOnly(ft *wasm.FunctionType, typeIndex wasm.Index) bool {
 	abi := o.m.compiler.GetFunctionABI(onePassSignature(ft, ssa.SignatureID(typeIndex)))
 	return abi.RetStackSize == 0
-}
-
-// funcType returns the type index of function fi, an import or a local one.
-func funcType(mod *wasm.Module, fi wasm.Index) wasm.Index {
-	if fi >= mod.ImportFunctionCount {
-		return mod.FunctionSection[fi-mod.ImportFunctionCount]
-	}
-	var n wasm.Index
-	for k := range mod.ImportSection {
-		if imp := &mod.ImportSection[k]; imp.Type == wasm.ExternTypeFunc {
-			if n == fi {
-				return imp.DescFunc
-			}
-			n++
-		}
-	}
-	return 0
-}
-
-// tableIs64 is whether table t has a 64-bit index.
-func tableIs64(mod *wasm.Module, t wasm.Index) bool {
-	var n wasm.Index
-	for k := range mod.ImportSection {
-		if imp := &mod.ImportSection[k]; imp.Type == wasm.ExternTypeTable {
-			if n == t {
-				return imp.DescTable.IsTable64
-			}
-			n++
-		}
-	}
-	if i := int(t - n); i < len(mod.TableSection) {
-		return mod.TableSection[i].IsTable64
-	}
-	return true
-}
-
-// importedGlobalType returns the type of the i-th imported global.
-func importedGlobalType(mod *wasm.Module, i wasm.Index) wasm.ValueType {
-	var n wasm.Index
-	for k := range mod.ImportSection {
-		imp := &mod.ImportSection[k]
-		if imp.Type != wasm.ExternTypeGlobal {
-			continue
-		}
-		if n == i {
-			return imp.DescGlobal.ValType
-		}
-		n++
-	}
-	return 0
-}
-
-// onePassNumeric is whether op is an integer instruction with no immediate that compile handles.
-func onePassNumeric(op wasm.Opcode) bool {
-	switch {
-	case op >= wasm.OpcodeF32Eq && op <= wasm.OpcodeF64Ge:
-		return true
-	case op >= wasm.OpcodeF32Abs && op <= wasm.OpcodeF64Copysign:
-		return true
-	case op >= wasm.OpcodeI32TruncF32S && op <= wasm.OpcodeF64ReinterpretI64:
-		return true
-	case op >= wasm.OpcodeI32Eqz && op <= wasm.OpcodeI64GeU:
-		return true
-	case op >= wasm.OpcodeI32Clz && op <= wasm.OpcodeI64Rotr:
-		return true
-	case op == wasm.OpcodeI32WrapI64, op == wasm.OpcodeI64ExtendI32S, op == wasm.OpcodeI64ExtendI32U:
-		return true
-	case op >= wasm.OpcodeI32Extend8S && op <= wasm.OpcodeI64Extend32S:
-		return true
-	}
-	return false
 }
 
 // emit appends i to the function's instructions.
@@ -923,20 +528,6 @@ func (o *onePass) read(e opEntry) regalloc.RealReg {
 	}
 }
 
-// noteLoopConst has scan note constant imm, in the innermost of the open blocks that is a loop, if it
-// takes more than one instruction to make.
-func (o *onePass) noteLoopConst(open []int, imm int64, is64 bool) {
-	if cheapConst(imm, is64) {
-		return
-	}
-	for k := len(open) - 1; k >= 0; k-- {
-		if open[k] >= 0 {
-			o.loopConsts = append(o.loopConsts, loopConst{loop: open[k], imm: imm, is64: is64})
-			return
-		}
-	}
-}
-
 // cheapConst is whether one instruction makes integer constant v.
 func cheapConst(v int64, is64 bool) bool {
 	if !is64 {
@@ -949,8 +540,8 @@ func cheapConst(v int64, is64 bool) bool {
 // hoistConsts makes the constants of loop k, the k-th to start, in spare registers ahead of it, as many as
 // there are spare: only callee-saved ones, which a call keeps, if the loop calls.
 func (o *onePass) hoistConsts(k int, calls bool) {
-	for _, c := range o.loopConsts {
-		if c.loop != k || o.hoistedReg(opEntry{kind: opConst, imm: c.imm, is64: c.is64}) != regalloc.RealRegInvalid {
+	for _, c := range o.LoopConsts {
+		if c.Loop != k || o.hoistedReg(opEntry{kind: opConst, imm: c.Imm, is64: c.Is64}) != regalloc.RealRegInvalid {
 			continue
 		}
 		// A caller-saved register first, which costs the prologue nothing, where no call takes it.
@@ -975,8 +566,8 @@ func (o *onePass) hoistConsts(k int, calls bool) {
 		if reg >= x19 {
 			o.calleeSaved = o.calleeSaved.add(reg)
 		}
-		o.constant(vreg(reg), c.imm, c.is64)
-		o.hoisted = append(o.hoisted, hoistedConst{imm: c.imm, is64: c.is64, reg: reg})
+		o.constant(vreg(reg), c.Imm, c.Is64)
+		o.hoisted = append(o.hoisted, hoistedConst{imm: c.Imm, is64: c.Is64, reg: reg})
 	}
 }
 
@@ -1042,11 +633,11 @@ func (o *onePass) pushReg(r regalloc.RealReg, is64 bool) {
 // assignLocals gives the locals their homes, the heaviest the registers, and moves the params there.
 func (o *onePass) assignLocals() {
 	callee := onePassCalleeSavedLocals
-	if o.usesMemory {
+	if o.UsesMemory {
 		callee = callee[:3]
 	}
 	var regs []regalloc.RealReg
-	if o.calls {
+	if o.Calls {
 		regs = append(append(regs, callee...), onePassCallerSavedLocals...)
 	} else {
 		regs = append(append(regs, onePassCallerSavedLocals...), callee...)
@@ -1058,18 +649,18 @@ func (o *onePass) assignLocals() {
 	o.order = order
 	// A stable sort by weight, heaviest first, so that the result depends on nothing but the body.
 	for i := 1; i < len(order); i++ {
-		for k := i; k > 0 && o.weights[order[k]] > o.weights[order[k-1]]; k-- {
+		for k := i; k > 0 && o.Weights[order[k]] > o.Weights[order[k-1]]; k-- {
 			order[k], order[k-1] = order[k-1], order[k]
 		}
 	}
 	for _, t := range o.localTypes {
-		is64, fp := kindOf(t)
+		is64, fp := onepass.KindOf(t)
 		o.locals = append(o.locals, opLocal{is64: is64, fp: fp, reg: regalloc.RealRegInvalid, slot: o.newSlot()})
 	}
 	ints, floats := 0, 0
 	for _, i := range order {
 		l := &o.locals[i]
-		if o.weights[i] == 0 {
+		if o.Weights[i] == 0 {
 			continue
 		}
 		switch {
@@ -1204,28 +795,28 @@ func (o *onePass) compile() bool {
 	o.resetTemps()
 
 	o.assignLocals()
-	if o.usesMemory {
+	if o.UsesMemory {
 		o.calleeSaved = o.calleeSaved.add(x25).add(x26)
 		o.memValid = false
 		o.ensureMemory()
 	}
-	if o.calls && nativeapi.LoopYield {
+	if o.Calls && nativeapi.LoopYield {
 		o.preemptCheck()
 	}
 	o.tierCount(-1)
 	f := opCtrl{kind: ctrlFunc, results: len(o.typ.Results), end: o.newLabel()}
 	if f.results > 0 {
-		f.resultIs64, f.resultFP = kindOf(o.typ.Results[0])
+		f.resultIs64, f.resultFP = onepass.KindOf(o.typ.Results[0])
 	}
 	o.ctrl = append(o.ctrl, f)
 
-	o.pc = 0
-	for o.pc < len(o.body) {
-		op := o.body[o.pc]
+	o.PC = 0
+	for o.PC < len(o.Body) {
+		op := o.Body[o.PC]
 		if o.sourceInfo {
-			o.src = ssa.SourceOffset(o.pc) + ssa.SourceOffset(o.mod.CodeSection[o.localIndex].BodyOffsetInCodeSection)
+			o.src = ssa.SourceOffset(o.PC) + ssa.SourceOffset(o.mod.CodeSection[o.localIndex].BodyOffsetInCodeSection)
 		}
-		o.pc++
+		o.PC++
 		if o.unreachable {
 			o.skip(op)
 			continue
@@ -1248,7 +839,7 @@ func (o *onePass) compile() bool {
 func (o *onePass) skip(op wasm.Opcode) {
 	switch op {
 	case wasm.OpcodeBlock, wasm.OpcodeLoop, wasm.OpcodeIf:
-		o.blockType()
+		o.BlockType()
 		o.deadDepth++
 		if op == wasm.OpcodeLoop {
 			o.loops++
@@ -1264,47 +855,7 @@ func (o *onePass) skip(op wasm.Opcode) {
 			o.endOp()
 		}
 	default:
-		o.skipImmediates(op)
-	}
-}
-
-// skipImmediates moves past op's immediates.
-func (o *onePass) skipImmediates(op wasm.Opcode) {
-	switch op {
-	case wasm.OpcodeBr, wasm.OpcodeBrIf, wasm.OpcodeCall, wasm.OpcodeLocalGet, wasm.OpcodeLocalSet, wasm.OpcodeLocalTee,
-		wasm.OpcodeGlobalGet, wasm.OpcodeGlobalSet:
-		o.u32()
-	case wasm.OpcodeCallIndirect:
-		o.u32()
-		o.u32()
-	case wasm.OpcodeMemoryGrow:
-		o.pc++
-	case wasm.OpcodeBrTable:
-		n, _ := o.u32()
-		for i := uint32(0); i <= n; i++ {
-			o.u32()
-		}
-	case wasm.OpcodeI32Const:
-		o.i32()
-	case wasm.OpcodeI64Const:
-		o.i64()
-	case wasm.OpcodeF32Const:
-		o.pc += 4
-	case wasm.OpcodeF64Const:
-		o.pc += 8
-	case wasm.OpcodeMemorySize:
-		o.pc++
-	case wasm.OpcodeMiscPrefix:
-		switch sub, _ := o.u32(); sub {
-		case uint32(wasm.OpcodeMiscMemoryCopy):
-			o.pc += 2
-		case uint32(wasm.OpcodeMiscMemoryFill):
-			o.pc++
-		}
-	default:
-		if op >= wasm.OpcodeI32Load && op <= wasm.OpcodeI64Store32 {
-			o.memArg()
-		}
+		o.SkipImmediates(op)
 	}
 }
 
@@ -1411,14 +962,14 @@ func (o *onePass) op(op wasm.Opcode) bool {
 		o.br(o.trapIsland(nativeapi.ExitCodeUnreachable))
 		o.unreachable = true
 	case wasm.OpcodeBlock, wasm.OpcodeLoop:
-		results, is64, fp, _ := o.blockType()
+		results, is64, fp, _ := o.BlockType()
 		o.spillAll()
 		o.resetTemps()
 		f := opCtrl{kind: ctrlBlock, height: len(o.stack), results: results, resultIs64: is64, resultFP: fp, end: o.newLabel()}
 		if op == wasm.OpcodeLoop {
-			calls := o.loopCalls[o.loops]
+			calls := o.LoopCalls[o.loops]
 			o.loops++
-			if o.usesMemory && !calls {
+			if o.UsesMemory && !calls {
 				// Nothing in the loop moves the memory, so its registers hold all the way round.
 				o.ensureMemory()
 			}
@@ -1440,7 +991,7 @@ func (o *onePass) op(op wasm.Opcode) bool {
 		}
 		o.ctrl = append(o.ctrl, f)
 	case wasm.OpcodeIf:
-		results, is64, fp, _ := o.blockType()
+		results, is64, fp, _ := o.BlockType()
 		c, c64, r := o.condition()
 		o.spillAll()
 		f := opCtrl{kind: ctrlIf, height: len(o.stack), results: results, resultIs64: is64, resultFP: fp, end: o.newLabel(), elseLabel: o.newLabel(), memAtIf: o.memValid}
@@ -1453,13 +1004,13 @@ func (o *onePass) op(op wasm.Opcode) bool {
 	case wasm.OpcodeEnd:
 		o.endOp()
 	case wasm.OpcodeBr:
-		d, _ := o.u32()
+		d, _ := o.U32()
 		t, l := o.target(d)
 		o.carry(t, false)
 		o.br(l)
 		o.unreachable = true
 	case wasm.OpcodeBrIf:
-		d, _ := o.u32()
+		d, _ := o.U32()
 		c, c64, r := o.condition()
 		t, l := o.target(d)
 		o.carry(t, true)
@@ -1476,14 +1027,14 @@ func (o *onePass) op(op wasm.Opcode) bool {
 		o.br(f.end)
 		o.unreachable = true
 	case wasm.OpcodeCall:
-		fi, _ := o.u32()
+		fi, _ := o.U32()
 		o.call(fi)
 	case wasm.OpcodeCallIndirect:
-		ti, _ := o.u32()
-		table, _ := o.u32()
+		ti, _ := o.U32()
+		table, _ := o.U32()
 		o.callIndirect(ti, table)
 	case wasm.OpcodeMemoryGrow:
-		o.pc++
+		o.PC++
 		o.memoryGrow()
 	case wasm.OpcodeDrop:
 		if e := o.pop(); e.kind == opReg {
@@ -1510,10 +1061,10 @@ func (o *onePass) op(op wasm.Opcode) bool {
 		o.release(rb)
 		o.pushReg(d, a.is64)
 	case wasm.OpcodeLocalGet:
-		i, _ := o.u32()
+		i, _ := o.U32()
 		o.push(opEntry{kind: opLocalRef, is64: o.locals[i].is64, fp: o.locals[i].fp, idx: int64(i)})
 	case wasm.OpcodeLocalSet, wasm.OpcodeLocalTee:
-		i, _ := o.u32()
+		i, _ := o.U32()
 		o.spillLocalRefs(int64(i))
 		e := o.pop()
 		if l := &o.locals[i]; l.reg != regalloc.RealRegInvalid {
@@ -1531,9 +1082,9 @@ func (o *onePass) op(op wasm.Opcode) bool {
 			o.push(opEntry{kind: opLocalRef, is64: o.locals[i].is64, fp: o.locals[i].fp, idx: int64(i)})
 		}
 	case wasm.OpcodeGlobalGet:
-		i, _ := o.u32()
+		i, _ := o.U32()
 		off := o.offsets.GlobalInstanceOffset(i).I64()
-		is64, fp := kindOf(o.globalType(i))
+		is64, fp := onepass.KindOf(o.globalType(i))
 		d := o.temp(fp)
 		bits := byte(32)
 		if is64 {
@@ -1547,12 +1098,12 @@ func (o *onePass) op(op wasm.Opcode) bool {
 		}
 		o.pushReg(d, is64)
 	case wasm.OpcodeGlobalSet:
-		i, _ := o.u32()
+		i, _ := o.U32()
 		off := o.offsets.GlobalInstanceOffset(i).I64()
 		e := o.pop()
 		r := o.read(e)
 		bits := byte(32)
-		if is64, _ := kindOf(o.globalType(i)); is64 {
+		if is64, _ := onepass.KindOf(o.globalType(i)); is64 {
 			bits = 64
 		}
 		if i < o.mod.ImportGlobalCount {
@@ -1563,19 +1114,19 @@ func (o *onePass) op(op wasm.Opcode) bool {
 		}
 		o.release(r)
 	case wasm.OpcodeI32Const:
-		v, _ := o.i32()
+		v, _ := o.I32()
 		o.push(opEntry{kind: opConst, imm: int64(uint32(v))})
 	case wasm.OpcodeI64Const:
-		v, _ := o.i64()
+		v, _ := o.I64()
 		o.push(opEntry{kind: opConst, is64: true, imm: v})
 	case wasm.OpcodeF32Const:
-		o.push(opEntry{kind: opConst, fp: true, imm: int64(binary.LittleEndian.Uint32(o.body[o.pc:]))})
-		o.pc += 4
+		o.push(opEntry{kind: opConst, fp: true, imm: int64(binary.LittleEndian.Uint32(o.Body[o.PC:]))})
+		o.PC += 4
 	case wasm.OpcodeF64Const:
-		o.push(opEntry{kind: opConst, fp: true, is64: true, imm: int64(binary.LittleEndian.Uint64(o.body[o.pc:]))})
-		o.pc += 8
+		o.push(opEntry{kind: opConst, fp: true, is64: true, imm: int64(binary.LittleEndian.Uint64(o.Body[o.PC:]))})
+		o.PC += 8
 	case wasm.OpcodeMemorySize:
-		o.pc++
+		o.PC++
 		o.ensureMemory()
 		d := o.temp(false)
 		i := m.allocateInstr()
@@ -1583,13 +1134,13 @@ func (o *onePass) op(op wasm.Opcode) bool {
 		o.emit(i)
 		o.pushReg(d, false)
 	case wasm.OpcodeMiscPrefix:
-		sub, _ := o.u32()
+		sub, _ := o.U32()
 		switch sub {
 		case uint32(wasm.OpcodeMiscMemoryCopy):
-			o.pc += 2
+			o.PC += 2
 			o.memoryCopy()
 		case uint32(wasm.OpcodeMiscMemoryFill):
-			o.pc++
+			o.PC++
 			o.memoryFill()
 		default:
 			o.truncSat(sub)
@@ -1612,7 +1163,7 @@ func (o *onePass) op(op wasm.Opcode) bool {
 
 func (o *onePass) brTable() {
 	m := o.m
-	n, _ := o.u32()
+	n, _ := o.U32()
 	c := o.pop()
 	r := o.read(c)
 	o.mov(opScratch, vreg(r))
@@ -1625,7 +1176,7 @@ func (o *onePass) brTable() {
 	targets := m.jmpTableTargets[index][:0]
 	carried := false
 	for i := uint32(0); i <= n; i++ {
-		d, _ := o.u32()
+		d, _ := o.U32()
 		t, l := o.target(d)
 		if !carried {
 			o.carry(t, true)
@@ -1653,7 +1204,7 @@ func (o *onePass) brTable() {
 
 func (o *onePass) globalType(i wasm.Index) wasm.ValueType {
 	if i < o.mod.ImportGlobalCount {
-		return importedGlobalType(o.mod, i)
+		return onepass.ImportedGlobalType(o.mod, i)
 	}
 	return o.mod.GlobalSection[i-o.mod.ImportGlobalCount].Type.ValType
 }
@@ -1667,7 +1218,7 @@ func (o *onePass) access(offset uint32, size int64, bits byte) (*addressMode, re
 	a := o.m.amodePool.Allocate()
 	if e.kind == opConst {
 		at := uint64(uint32(e.imm)) + uint64(offset)
-		if at+uint64(size) > o.memMin {
+		if at+uint64(size) > o.MemMin {
 			o.constant(opScratch, int64(at+uint64(size)), true)
 			o.alu(aluOpSubS, xzrVReg, operandNR(opScratch), operandNR(opMemLen), true)
 			o.trap(hi.asCond(), nativeapi.ExitCodeMemoryOutOfBounds, true)
@@ -1683,7 +1234,7 @@ func (o *onePass) access(offset uint32, size int64, bits byte) (*addressMode, re
 	r := o.read(e)
 	switch {
 	case e.kind == opLocalRef && o.wasChecked(e.idx, ceil):
-	case ceil <= o.memMin:
+	case ceil <= o.MemMin:
 		// The length is at least the declared minimum, so length-ceil cannot wrap: the address is in
 		// bounds if it is no more than that. opLimit keeps it for the next access of the same size.
 		if o.limit != ceil {
@@ -1746,7 +1297,7 @@ func (o *onePass) noteChecked(l int64, ceil uint64) {
 }
 
 func (o *onePass) loadOp(op wasm.Opcode) {
-	offset, _ := o.memArg()
+	offset, _ := o.MemArg()
 	var bits byte
 	signed, is64, fp := false, false, false
 	switch op {
@@ -1789,7 +1340,7 @@ func (o *onePass) loadOp(op wasm.Opcode) {
 }
 
 func (o *onePass) storeOp(op wasm.Opcode) {
-	offset, _ := o.memArg()
+	offset, _ := o.MemArg()
 	var bits byte
 	switch op {
 	case wasm.OpcodeI32Store, wasm.OpcodeI64Store32, wasm.OpcodeF32Store:
@@ -1816,7 +1367,7 @@ func (o *onePass) storeOp(op wasm.Opcode) {
 // call calls function fi, a local one or an import, whose arguments are on top of the stack.
 func (o *onePass) call(fi wasm.Index) {
 	m := o.m
-	ti := funcType(o.mod, fi)
+	ti := onepass.FuncType(o.mod, fi)
 	ft := &o.mod.TypeSection[ti]
 	abi := m.compiler.GetFunctionABI(onePassSignature(ft, ssa.SignatureID(ti)))
 	o.beforeCall(ft, abi)
@@ -1966,7 +1517,7 @@ func (o *onePass) afterCall(ft *wasm.FunctionType, abi *backend.FunctionABI, gro
 	if len(ft.Results) == 1 {
 		r := abi.Rets[0].Reg.RealReg()
 		o.free = o.free.remove(r)
-		is64, _ := kindOf(ft.Results[0])
+		is64, _ := onepass.KindOf(ft.Results[0])
 		o.pushReg(r, is64)
 	}
 }
@@ -2154,10 +1705,10 @@ func onePassSSAType(t wasm.ValueType) ssa.Type {
 
 // branchNext is whether the next instruction is a br_if or an if, which can branch on the flags.
 func (o *onePass) branchNext() bool {
-	if o.pc >= len(o.body) {
+	if o.PC >= len(o.Body) {
 		return false
 	}
-	next := o.body[o.pc]
+	next := o.Body[o.PC]
 	return next == wasm.OpcodeBrIf || next == wasm.OpcodeIf || next == wasm.OpcodeSelect
 }
 
@@ -2223,16 +1774,16 @@ func (o *onePass) workCost(r regalloc.RealReg) int {
 // the branch predictor misses it, rather than on every iteration, as it does on a conditional select's
 // operands. It reports false, having done nothing, for any other select.
 func (o *onePass) selectIntoLocal(a, b opEntry, c cond, c64 bool, rc regalloc.RealReg) bool {
-	if o.pc >= len(o.body) {
+	if o.PC >= len(o.Body) {
 		return false
 	}
-	op := o.body[o.pc]
+	op := o.Body[o.PC]
 	if op != wasm.OpcodeLocalSet && op != wasm.OpcodeLocalTee {
 		return false
 	}
-	pc := o.pc
-	o.pc++
-	x, _ := o.u32()
+	pc := o.PC
+	o.PC++
+	x, _ := o.U32()
 	isX := func(e opEntry) bool { return e.kind == opLocalRef && e.idx == int64(x) }
 	var work opEntry
 	var when cond
@@ -2242,11 +1793,11 @@ func (o *onePass) selectIntoLocal(a, b opEntry, c cond, c64 bool, rc regalloc.Re
 	case isX(a) && !isX(b):
 		work, when = b, invert(c)
 	default:
-		o.pc = pc
+		o.PC = pc
 		return false
 	}
 	if work.kind != opReg || o.workCost(work.reg) < selectBranchMinCost {
-		o.pc = pc
+		o.PC = pc
 		return false
 	}
 	o.spillLocalRefs(int64(x))
