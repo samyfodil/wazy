@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
+	"slices"
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend"
 	"github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
@@ -114,6 +116,34 @@ type (
 		deadDepth int
 		order     []int
 		moves     []opMove
+		// loopConsts is, from scan, every constant in a loop that takes more than one instruction to make,
+		// with the innermost loop it is in. hoisted is those the loops being compiled made once ahead of
+		// themselves, in a spare register: one no local has.
+		loopConsts []loopConst
+		hoisted    []hoistedConst
+		spare      regBits
+		// checked is the locals an access found in bounds since the last label, each with the most it
+		// reached: memory only grows, so an access as far through the same local needs no check until the
+		// local changes, or another way in joins.
+		checked []checkedAddr
+		regBuf  []regalloc.VReg
+	}
+
+	checkedAddr struct {
+		local int64
+		ceil  uint64
+	}
+
+	loopConst struct {
+		loop int
+		imm  int64
+		is64 bool
+	}
+
+	hoistedConst struct {
+		imm  int64
+		is64 bool
+		reg  regalloc.RealReg
 	}
 
 	// opLocal is where a local lives: a register, or else a frame slot. Every local has its slot, where
@@ -156,6 +186,8 @@ type (
 		// branch to it may find the memory registers stale; memAtIf is memValid where an if branched
 		// to its else.
 		reached, memStale, memAtIf bool
+		// hoisted is how many constants were hoisted before this loop's own.
+		hoisted int
 	}
 
 	// opMove is a call argument on its way into its register.
@@ -248,6 +280,7 @@ func (o *onePass) reset(m *machine, mod *wasm.Module, localIndex wasm.Index, off
 		o.weights = append(o.weights, 0)
 	}
 	o.loopCalls = o.loopCalls[:0]
+	o.loopConsts, o.hoisted, o.checked = o.loopConsts[:0], o.hoisted[:0], o.checked[:0]
 	o.locals, o.stack, o.ctrl = o.locals[:0], o.stack[:0], o.ctrl[:0]
 	o.slots, o.calleeSaved = 0, 0
 	o.root, o.tail = nil, nil
@@ -495,13 +528,17 @@ func (o *onePass) scan() bool {
 			o.pc++
 			o.usesMemory = true
 		case wasm.OpcodeI32Const:
-			if _, ok := o.i32(); !ok {
+			v, ok := o.i32()
+			if !ok {
 				return o.decline("bad immediate")
 			}
+			o.noteLoopConst(open, int64(uint32(v)), false)
 		case wasm.OpcodeI64Const:
-			if _, ok := o.i64(); !ok {
+			v, ok := o.i64()
+			if !ok {
 				return o.decline("bad immediate")
 			}
+			o.noteLoopConst(open, v, true)
 		case wasm.OpcodeF32Const:
 			o.pc += 4
 		case wasm.OpcodeF64Const:
@@ -656,6 +693,7 @@ func (o *onePass) place(l label) {
 	pos.begin, pos.end = nop, nop
 	o.emit(nop)
 	o.limit = 0 // another way in may have left opLimit otherwise.
+	o.checked = o.checked[:0]
 }
 
 func (o *onePass) br(l label) {
@@ -846,6 +884,7 @@ func (o *onePass) spillAll() {
 
 // spillLocalRefs materializes the stack's references to local l, about to change.
 func (o *onePass) spillLocalRefs(l int64) {
+	o.checked = slices.DeleteFunc(o.checked, func(c checkedAddr) bool { return c.local == l })
 	for k := range o.stack {
 		if e := &o.stack[k]; e.kind == opLocalRef && e.idx == l {
 			r := o.temp(e.fp)
@@ -876,10 +915,83 @@ func (o *onePass) read(e opEntry) regalloc.RealReg {
 		if e.imm == 0 && !e.fp {
 			return xzr
 		}
+		if r := o.hoistedReg(e); r != regalloc.RealRegInvalid {
+			return r
+		}
 		r := o.temp(e.fp)
 		o.constant(vreg(r), e.imm, e.is64)
 		return r
 	}
+}
+
+// noteLoopConst has scan note constant imm, in the innermost of the open blocks that is a loop, if it
+// takes more than one instruction to make.
+func (o *onePass) noteLoopConst(open []int, imm int64, is64 bool) {
+	if cheapConst(imm, is64) {
+		return
+	}
+	for k := len(open) - 1; k >= 0; k-- {
+		if open[k] >= 0 {
+			o.loopConsts = append(o.loopConsts, loopConst{loop: open[k], imm: imm, is64: is64})
+			return
+		}
+	}
+}
+
+// cheapConst is whether one instruction makes integer constant v.
+func cheapConst(v int64, is64 bool) bool {
+	if !is64 {
+		w := uint32(v)
+		return w&0xffff_0000 == 0 || w&0xffff == 0 || ^w&0xffff_0000 == 0 || ^w&0xffff == 0 || isBitMaskImmediate(uint64(w), false)
+	}
+	return const16bitAligned(v) >= 0 || const16bitAligned(^v) >= 0 || isBitMaskImmediate(uint64(v), true)
+}
+
+// hoistConsts makes the constants of loop k, the k-th to start, in spare registers ahead of it, as many as
+// there are spare: only callee-saved ones, which a call keeps, if the loop calls.
+func (o *onePass) hoistConsts(k int, calls bool) {
+	for _, c := range o.loopConsts {
+		if c.loop != k || o.hoistedReg(opEntry{kind: opConst, imm: c.imm, is64: c.is64}) != regalloc.RealRegInvalid {
+			continue
+		}
+		// A caller-saved register first, which costs the prologue nothing, where no call takes it.
+		reg := regalloc.RealRegInvalid
+		if !calls {
+			for _, r := range onePassCallerSavedLocals {
+				if o.spare.has(r) {
+					reg = r
+					break
+				}
+			}
+		}
+		for _, r := range onePassCalleeSavedLocals {
+			if reg == regalloc.RealRegInvalid && o.spare.has(r) {
+				reg = r
+			}
+		}
+		if reg == regalloc.RealRegInvalid {
+			return
+		}
+		o.spare = o.spare.remove(reg)
+		if reg >= x19 {
+			o.calleeSaved = o.calleeSaved.add(reg)
+		}
+		o.constant(vreg(reg), c.imm, c.is64)
+		o.hoisted = append(o.hoisted, hoistedConst{imm: c.imm, is64: c.is64, reg: reg})
+	}
+}
+
+// hoistedReg returns the register a loop being compiled keeps constant e in, or RealRegInvalid.
+func (o *onePass) hoistedReg(e opEntry) regalloc.RealReg {
+	if e.fp {
+		return regalloc.RealRegInvalid
+	}
+	for _, h := range o.hoisted {
+		if h.imm == e.imm && h.is64 == e.is64 {
+			return h.reg
+		}
+	}
+	return regalloc.RealRegInvalid
 }
 
 // writable returns a register holding e's value that the caller may overwrite.
@@ -897,7 +1009,11 @@ func (o *onePass) writable(e opEntry) regalloc.RealReg {
 func (o *onePass) into(dst regalloc.VReg, e opEntry) {
 	switch e.kind {
 	case opConst:
-		o.constant(dst, e.imm, e.is64)
+		if r := o.hoistedReg(e); r != regalloc.RealRegInvalid {
+			o.mov(dst, vreg(r))
+		} else {
+			o.constant(dst, e.imm, e.is64)
+		}
 	case opSlot:
 		o.load(dst, spVReg, slotOffset(e.idx), 64)
 	case opLocalRef:
@@ -969,6 +1085,18 @@ func (o *onePass) assignLocals() {
 		}
 		if (l.reg >= x19 && l.reg <= x26) || l.reg >= v18 {
 			o.calleeSaved = o.calleeSaved.add(l.reg)
+		}
+	}
+	o.spare = 0
+	for _, r := range callee {
+		o.spare = o.spare.add(r)
+	}
+	for _, r := range onePassCallerSavedLocals {
+		o.spare = o.spare.add(r)
+	}
+	for i := range o.locals {
+		if r := o.locals[i].reg; r != regalloc.RealRegInvalid && !o.locals[i].fp {
+			o.spare = o.spare.remove(r)
 		}
 	}
 	// Params come where the ABI puts them (the context pointers take the first two places), which no
@@ -1232,6 +1360,12 @@ func (o *onePass) elseOp() {
 func (o *onePass) endOp() {
 	f := o.ctrl[len(o.ctrl)-1]
 	o.ctrl = o.ctrl[:len(o.ctrl)-1]
+	if f.kind == ctrlLoop {
+		for _, h := range o.hoisted[f.hoisted:] {
+			o.spare = o.spare.add(h.reg)
+		}
+		o.hoisted = o.hoisted[:f.hoisted]
+	}
 	fallsThrough := !o.unreachable
 	if fallsThrough && f.results > 0 {
 		o.into(vreg(join(f.resultFP)), o.pop())
@@ -1286,7 +1420,8 @@ func (o *onePass) op(op wasm.Opcode) bool {
 				// Nothing in the loop moves the memory, so its registers hold all the way round.
 				o.ensureMemory()
 			}
-			f.kind, f.header = ctrlLoop, o.newLabel()
+			f.kind, f.header, f.hoisted = ctrlLoop, o.newLabel(), len(o.hoisted)
+			o.hoistConsts(o.loops-1, calls)
 			o.place(f.header)
 			if calls {
 				o.memValid = false
@@ -1348,17 +1483,20 @@ func (o *onePass) op(op wasm.Opcode) bool {
 			o.release(e.reg)
 		}
 	case wasm.OpcodeSelect:
-		c, b, a := o.pop(), o.pop(), o.pop()
-		rc := o.read(c)
-		o.alu(aluOpSubS, xzrVReg, operandNR(vreg(rc)), operandNR(xzrVReg), false)
+		c, c64, rc := o.condition()
+		b, a := o.pop(), o.pop()
+		if o.selectIntoLocal(a, b, c, c64, rc) {
+			break
+		}
+		f := o.flagOf(c, c64)
 		o.release(rc)
 		ra, rb := o.read(a), o.read(b)
 		d := o.temp(a.fp)
 		cs := m.allocateInstr()
 		if a.fp {
-			cs.asFpuCSel(vreg(d), operandNR(vreg(ra)), operandNR(vreg(rb)), ne, a.is64)
+			cs.asFpuCSel(vreg(d), operandNR(vreg(ra)), operandNR(vreg(rb)), f, a.is64)
 		} else {
-			cs.asCSel(vreg(d), operandNR(vreg(ra)), operandNR(vreg(rb)), ne, true)
+			cs.asCSel(vreg(d), operandNR(vreg(ra)), operandNR(vreg(rb)), f, true)
 		}
 		o.emit(cs)
 		o.release(ra)
@@ -1536,7 +1674,9 @@ func (o *onePass) access(offset uint32, size int64, bits byte) (*addressMode, re
 		return a, regalloc.RealRegInvalid
 	}
 	r := o.read(e)
-	if ceil <= o.memMin {
+	switch {
+	case e.kind == opLocalRef && o.wasChecked(e.idx, ceil):
+	case ceil <= o.memMin:
 		// The length is at least the declared minimum, so length-ceil cannot wrap: the address is in
 		// bounds if it is no more than that. opLimit keeps it for the next access of the same size.
 		if o.limit != ceil {
@@ -1550,11 +1690,14 @@ func (o *onePass) access(offset uint32, size int64, bits byte) (*addressMode, re
 		}
 		o.alu(aluOpSubS, xzrVReg, operandNR(opLimit), operandER(vreg(r), extendOpUXTW, 64), true)
 		o.trap(lo.asCond(), nativeapi.ExitCodeMemoryOutOfBounds, true)
-	} else {
+	default:
 		o.constant(opScratch, int64(ceil), true)
 		o.alu(aluOpAdd, opScratch, operandNR(opScratch), operandER(vreg(r), extendOpUXTW, 64), true)
 		o.alu(aluOpSubS, xzrVReg, operandNR(opScratch), operandNR(opMemLen), true)
 		o.trap(hi.asCond(), nativeapi.ExitCodeMemoryOutOfBounds, true)
+	}
+	if e.kind == opLocalRef {
+		o.noteChecked(e.idx, ceil)
 	}
 	if offset == 0 {
 		*a = addressMode{kind: addressModeKindRegExtended, rn: opMemBase, rm: vreg(r), extOp: extendOpUXTW}
@@ -1572,6 +1715,27 @@ func (o *onePass) access(offset uint32, size int64, bits byte) (*addressMode, re
 		*a = addressMode{kind: addressModeKindRegReg, rn: opScratch, rm: tmpRegVReg, extOp: extendOpUXTX}
 	}
 	return a, regalloc.RealRegInvalid
+}
+
+// wasChecked is whether an access through local l since the last label reached ceil.
+func (o *onePass) wasChecked(l int64, ceil uint64) bool {
+	for _, c := range o.checked {
+		if c.local == l && c.ceil >= ceil {
+			return true
+		}
+	}
+	return false
+}
+
+// noteChecked records that local l is in bounds as an address up to ceil.
+func (o *onePass) noteChecked(l int64, ceil uint64) {
+	for k := range o.checked {
+		if c := &o.checked[k]; c.local == l {
+			c.ceil = max(c.ceil, ceil)
+			return
+		}
+	}
+	o.checked = append(o.checked, checkedAddr{local: l, ceil: ceil})
 }
 
 func (o *onePass) loadOp(op wasm.Opcode) {
@@ -1987,7 +2151,113 @@ func (o *onePass) branchNext() bool {
 		return false
 	}
 	next := o.body[o.pc]
-	return next == wasm.OpcodeBrIf || next == wasm.OpcodeIf
+	return next == wasm.OpcodeBrIf || next == wasm.OpcodeIf || next == wasm.OpcodeSelect
+}
+
+// flagOf returns the flag condition that holds where c does, comparing the register of a register
+// condition with zero to set the flags.
+func (o *onePass) flagOf(c cond, is64 bool) condFlag {
+	switch c.kind() {
+	case condKindCondFlagSet:
+		return c.flag()
+	case condKindRegisterZero:
+		o.alu(aluOpSubS, xzrVReg, operandNR(c.register()), operandNR(xzrVReg), is64)
+		return eq
+	default:
+		o.alu(aluOpSubS, xzrVReg, operandNR(c.register()), operandNR(xzrVReg), is64)
+		return ne
+	}
+}
+
+// selectBranchMinCost is the least work, as workCost counts it, selectIntoLocal branches around: below it, a
+// conditional select does it for less than a branch the predictor might miss. See frontend.sinkSelect.
+const selectBranchMinCost = 5
+
+// workCost is what computing the temporary r took, back to the last label, counted as frontend.sinkCost
+// does: a multiplication four, other integer arithmetic one, and anything else nothing further.
+func (o *onePass) workCost(r regalloc.RealReg) int {
+	if !isTemp(r) {
+		return 0
+	}
+	need, cost := regBits(0).add(r), 0
+	for i, n := o.tail, 0; i != nil && need != 0 && cost < selectBranchMinCost && n < 64; i, n = i.prev, n+1 {
+		if i.kind == nop0 && i.nop0Label() != labelInvalid {
+			break
+		}
+		def := regalloc.RealRegInvalid
+		for _, d := range i.Defs(&o.regBuf) {
+			if need.has(d.RealReg()) {
+				def = d.RealReg()
+			}
+		}
+		if def == regalloc.RealRegInvalid {
+			continue
+		}
+		need = need.remove(def)
+		switch i.kind {
+		case aluRRRR:
+			cost += 4
+		case aluRRR, aluRRImm12, aluRRBitmaskImm, aluRRImmShift, aluRRRShift, aluRRRExtend:
+			cost++
+		default:
+			continue
+		}
+		for _, u := range i.Uses(&o.regBuf) {
+			if isTemp(u.RealReg()) {
+				need = need.add(u.RealReg())
+			}
+		}
+	}
+	return cost
+}
+
+// selectIntoLocal compiles `local.set x (select v1 v2 c)`, or local.tee, where one of v1 and v2 is x's
+// value, as a branch around the update of x by the other: a loop carrying x then waits on c only where
+// the branch predictor misses it, rather than on every iteration, as it does on a conditional select's
+// operands. It reports false, having done nothing, for any other select.
+func (o *onePass) selectIntoLocal(a, b opEntry, c cond, c64 bool, rc regalloc.RealReg) bool {
+	if o.pc >= len(o.body) {
+		return false
+	}
+	op := o.body[o.pc]
+	if op != wasm.OpcodeLocalSet && op != wasm.OpcodeLocalTee {
+		return false
+	}
+	pc := o.pc
+	o.pc++
+	x, _ := o.u32()
+	isX := func(e opEntry) bool { return e.kind == opLocalRef && e.idx == int64(x) }
+	var work opEntry
+	var when cond
+	switch {
+	case isX(b) && !isX(a):
+		work, when = a, c
+	case isX(a) && !isX(b):
+		work, when = b, invert(c)
+	default:
+		o.pc = pc
+		return false
+	}
+	if work.kind != opReg || o.workCost(work.reg) < selectBranchMinCost {
+		o.pc = pc
+		return false
+	}
+	o.spillLocalRefs(int64(x))
+	r := o.read(work)
+	skip := o.newLabel()
+	o.condBr(invert(when), skip, c64)
+	if l := &o.locals[x]; l.reg != regalloc.RealRegInvalid {
+		o.mov(vreg(l.reg), vreg(r))
+	} else {
+		o.store(vreg(r), spVReg, slotOffset(l.slot), 64)
+	}
+	o.place(skip)
+	o.release(r)
+	o.release(rc)
+	if op == wasm.OpcodeLocalTee {
+		o.push(opEntry{kind: opLocalRef, is64: o.locals[x].is64, fp: o.locals[x].fp, idx: int64(x)})
+	}
+	return true
 }
 
 // condition pops a branch's condition and returns what branches when it is non-zero, and the register
@@ -2206,6 +2476,14 @@ func (o *onePass) numeric(op wasm.Opcode) bool {
 		wasm.OpcodeI32RemS, wasm.OpcodeI64RemS, wasm.OpcodeI32RemU, wasm.OpcodeI64RemU:
 		signed := op == wasm.OpcodeI32DivS || op == wasm.OpcodeI64DivS || op == wasm.OpcodeI32RemS || op == wasm.OpcodeI64RemS
 		rem := op == wasm.OpcodeI32RemS || op == wasm.OpcodeI64RemS || op == wasm.OpcodeI32RemU || op == wasm.OpcodeI64RemU
+		if b.kind == opConst && !signed && o.immOf(b) != 0 {
+			o.udivConst(a, o.immOf(b), is64, rem)
+			break
+		}
+		if d := o.signedImm(b); b.kind == opConst && signed && d != 0 && d != -1 {
+			o.sdivConst(a, d, is64, rem)
+			break
+		}
 		ra, rb := o.read(a), o.read(b)
 		o.trap(registerAsRegZeroCond(vreg(rb)), nativeapi.ExitCodeIntegerDivisionByZero, is64)
 		if signed && !rem {
@@ -2235,6 +2513,183 @@ func (o *onePass) numeric(op wasm.Opcode) bool {
 		return false
 	}
 	return true
+}
+
+// udivConst divides a, unsigned, by d, a constant other than zero, or takes its remainder, with shifts
+// and multiplications: a divide instruction takes several times as long. See frontend.lowerDivByConst.
+func (o *onePass) udivConst(a opEntry, d uint64, is64, rem bool) {
+	ra := o.read(a)
+	r := o.temp(false)
+	o.udivRegs(r, ra, d, is64, rem)
+	o.release(ra)
+	o.pushReg(r, is64)
+}
+
+// sdivConst divides a, signed, by d, a constant neither zero nor minus one, sign-extended, or takes its
+// remainder: see udivConst.
+func (o *onePass) sdivConst(a opEntry, d int64, is64, rem bool) {
+	width := uint64(32)
+	if is64 {
+		width = 64
+	}
+	ad := uint64(d)
+	if d < 0 {
+		ad = -ad
+	}
+	if !is64 {
+		ad = uint64(uint32(ad))
+	}
+	ra := o.read(a)
+	r := o.temp(false)
+	switch {
+	case ad == 1 && rem:
+		o.mov(vreg(r), xzrVReg)
+	case ad == 1 && d < 0:
+		o.alu(aluOpSub, vreg(r), operandNR(xzrVReg), operandNR(vreg(ra)), is64)
+	case ad == 1:
+		o.mov(vreg(r), vreg(ra))
+	case ad&(ad-1) == 0:
+		// A shift rounds towards minus infinity, so a negative x is biased by |d|-1 first, to round
+		// towards zero instead.
+		n := uint64(bits.TrailingZeros64(ad))
+		o.shift(aluOpAsr, opScratch, vreg(ra), width-1, is64)
+		o.shift(aluOpLsr, opScratch, opScratch, width-n, is64)
+		o.alu(aluOpAdd, vreg(r), operandNR(vreg(ra)), operandNR(opScratch), is64)
+		if rem {
+			i := o.m.allocateInstr()
+			i.asALUBitmaskImm(aluOpAnd, vreg(r), vreg(r), ad-1, is64)
+			o.emit(i)
+			o.alu(aluOpSub, vreg(r), operandNR(vreg(r)), operandNR(opScratch), is64)
+		} else {
+			o.shift(aluOpAsr, vreg(r), vreg(r), n, is64)
+			if d < 0 {
+				o.alu(aluOpSub, vreg(r), operandNR(xzrVReg), operandNR(vreg(r)), is64)
+			}
+		}
+	case !is64:
+		// The high half of x times d's magic number, corrected by x when their signs disagree, shifted,
+		// and one more when negative to round towards zero (Warren, "Hacker's Delight", 10-4).
+		mg, sh := nativeapi.MagicS32(int32(d))
+		ext := o.m.allocateInstr()
+		ext.asExtend(vreg(r), vreg(ra), 32, 64, true)
+		o.emit(ext)
+		o.constant(tmpRegVReg, int64(mg), true)
+		o.mul(aluOpMAdd, vreg(r), vreg(r), tmpRegVReg, xzrVReg, true)
+		if d > 0 && mg < 0 || d < 0 && mg > 0 {
+			o.shift(aluOpAsr, vreg(r), vreg(r), 32, true)
+			aop := aluOpAdd
+			if d < 0 {
+				aop = aluOpSub
+			}
+			o.alu(aop, vreg(r), operandNR(vreg(r)), operandNR(vreg(ra)), false)
+			if sh > 0 {
+				o.shift(aluOpAsr, vreg(r), vreg(r), uint64(sh), false)
+			}
+		} else {
+			o.shift(aluOpAsr, vreg(r), vreg(r), 32+uint64(sh), true)
+		}
+		o.shift(aluOpLsr, opScratch, vreg(r), 31, false)
+		o.alu(aluOpAdd, vreg(r), operandNR(vreg(r)), operandNR(opScratch), false)
+		if rem {
+			o.constant(tmpRegVReg, d, false)
+			o.mul(aluOpMSub, vreg(r), vreg(r), tmpRegVReg, vreg(ra), false)
+		}
+	default:
+		// |x| divided by |d|, unsigned, then the signs: a quotient is negative when exactly one of them
+		// is, and a remainder takes the dividend's sign.
+		sign := o.temp(false)
+		o.shift(aluOpAsr, vreg(sign), vreg(ra), 63, true)
+		o.alu(aluOpEor, vreg(r), operandNR(vreg(ra)), operandNR(vreg(sign)), true)
+		o.alu(aluOpSub, vreg(r), operandNR(vreg(r)), operandNR(vreg(sign)), true)
+		q := o.temp(false)
+		o.udivRegs(q, r, ad, true, rem)
+		if !rem && d < 0 {
+			o.alu(aluOpOrn, vreg(sign), operandNR(xzrVReg), operandNR(vreg(sign)), true)
+		}
+		o.alu(aluOpEor, vreg(r), operandNR(vreg(q)), operandNR(vreg(sign)), true)
+		o.alu(aluOpSub, vreg(r), operandNR(vreg(r)), operandNR(vreg(sign)), true)
+		o.release(q)
+		o.release(sign)
+	}
+	o.release(ra)
+	o.pushReg(r, is64)
+}
+
+// udivRegs puts in r the unsigned quotient, or remainder, of x by d, a constant other than zero, using
+// opScratch and tmpRegVReg. r is not x.
+func (o *onePass) udivRegs(r, x regalloc.RealReg, d uint64, is64, rem bool) {
+	switch {
+	case d == 1 && rem:
+		o.mov(vreg(r), xzrVReg)
+	case d == 1:
+		o.mov(vreg(r), vreg(x))
+	case d&(d-1) == 0 && rem:
+		i := o.m.allocateInstr()
+		i.asALUBitmaskImm(aluOpAnd, vreg(r), vreg(x), d-1, is64)
+		o.emit(i)
+	case d&(d-1) == 0:
+		o.shift(aluOpLsr, vreg(r), vreg(x), uint64(bits.TrailingZeros64(d)), is64)
+	case !is64:
+		// For a 32-bit x and M = ⌈2^64/d⌉, x/d is the high half of x·M, and x mod d the high half of the
+		// low half times d (Lemire, Kaser and Kurz, "Faster Remainder by Direct Computation", 2019).
+		mv := o.m.allocateInstr()
+		mv.asMove32(vreg(r), vreg(x))
+		o.emit(mv)
+		o.constant(tmpRegVReg, int64(^uint64(0)/d+1), true)
+		if rem {
+			o.mul(aluOpMAdd, vreg(r), vreg(r), tmpRegVReg, xzrVReg, true)
+			o.constant(tmpRegVReg, int64(d), true)
+		}
+		o.mul(aluOpUMulH, vreg(r), vreg(r), tmpRegVReg, xzrVReg, true)
+	case d > 1<<63:
+		// The quotient is one when x reaches d and zero otherwise.
+		o.constant(tmpRegVReg, int64(d), true)
+		o.alu(aluOpSubS, opScratch, operandNR(vreg(x)), operandNR(tmpRegVReg), true)
+		cs := o.m.allocateInstr()
+		if rem {
+			cs.asCSel(vreg(r), operandNR(opScratch), operandNR(vreg(x)), hs, true)
+		} else {
+			cs.asCSet(vreg(r), false, hs)
+		}
+		o.emit(cs)
+	default:
+		// Granlund and Montgomery's round-up method: with s = ⌈log2 d⌉ and m = ⌊2^(64+s)/d⌋ - 2^64 + 1,
+		// t = mulhi(m, x) and the quotient is (t + (x-t)/2) >> (s-1).
+		sh := uint64(bits.Len64(d - 1))
+		quo, _ := bits.Div64(1<<sh-d, 0, d)
+		o.constant(tmpRegVReg, int64(quo+1), true)
+		o.mul(aluOpUMulH, vreg(r), vreg(x), tmpRegVReg, xzrVReg, true)
+		o.alu(aluOpSub, opScratch, operandNR(vreg(x)), operandNR(vreg(r)), true)
+		o.shift(aluOpLsr, opScratch, opScratch, 1, true)
+		o.alu(aluOpAdd, vreg(r), operandNR(vreg(r)), operandNR(opScratch), true)
+		o.shift(aluOpLsr, vreg(r), vreg(r), sh-1, true)
+		if rem {
+			o.constant(tmpRegVReg, int64(d), true)
+			o.mul(aluOpMSub, vreg(r), vreg(r), tmpRegVReg, vreg(x), true)
+		}
+	}
+}
+
+// mul emits rd = ra + rn*rm, or ra - rn*rm, or the high half of rn*rm, by aop.
+func (o *onePass) mul(aop aluOp, rd, rn, rm, ra regalloc.VReg, is64 bool) {
+	i := o.m.allocateInstr()
+	i.asALURRRR(aop, rd, operandNR(rn), operandNR(rm), ra, is64)
+	o.emit(i)
+}
+
+// shift emits rd = rn shifted by n, by aop.
+func (o *onePass) shift(aop aluOp, rd, rn regalloc.VReg, n uint64, is64 bool) {
+	i := o.m.allocateInstr()
+	i.asALUShift(aop, rd, operandNR(rn), operandShiftImm(byte(n)), is64)
+	o.emit(i)
+}
+
+// signedImm is a constant entry's value, an i32's sign-extended.
+func (o *onePass) signedImm(e opEntry) int64 {
+	if e.is64 {
+		return e.imm
+	}
+	return int64(int32(e.imm))
 }
 
 // immOf is a constant entry's value, an i32's zero-extended.
