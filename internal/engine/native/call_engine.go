@@ -206,6 +206,11 @@ type (
 		// yieldSavedLR is where arm64 code keeps the link register while it yields from a
 		// preemption check, since the call to the trampoline overwrites it. See ssa.OpcodeYield.
 		yieldSavedLR uintptr
+		// tierUpRequest is a local function index plus one, put here by one-pass code that ran out of its
+		// budget before it yields, to have the function optimized. See tierUp.
+		tierUpRequest uint64
+		// tierUpModuleContextPtr is the module context of the function tierUpRequest names.
+		tierUpModuleContextPtr *byte
 	}
 )
 
@@ -942,6 +947,9 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
 		case nativeapi.ExitCodeCheckModuleExitCode:
+			if c.execCtx.tierUpRequest != 0 {
+				c.tierUp()
+			}
 			c.yieldToGo(ctx, m)
 			c.parkIfPaused()
 			c.execCtx.exitCode = nativeapi.ExitCodeOK

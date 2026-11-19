@@ -15,3 +15,8 @@ const (
 	// goroutine to stop: runtime/stack.go's uintptrMask & -1314.
 	StackPreempt = uint64(0xfffffffffffffade)
 )
+
+// LoopYield has compiled code check for preemption at loop headers and the entries of the functions that
+// need it. It is a variable only so the hang test can show that, without the check, its loops do hang the
+// process.
+var LoopYield = true

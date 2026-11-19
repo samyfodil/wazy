@@ -204,10 +204,6 @@ type (
 
 var knownSafeBoundsAtTheEndOfBlockNil = nativeapi.NewNilVarLength[knownSafeBoundWithID]()
 
-// LoopYield turns emitPreemptCheck on. It is a variable only so the hang test
-// can show that, without the check, its loops do hang the process.
-var LoopYield = true
-
 // NewFrontendCompiler returns a frontend Compiler.
 func NewFrontendCompiler(m *wasm.Module, ssaBuilder ssa.Builder, offset *nativeapi.ModuleContextOffsetData, listenerOn bool, sourceInfo bool) *Compiler {
 	c := &Compiler{
@@ -223,7 +219,7 @@ func NewFrontendCompiler(m *wasm.Module, ssaBuilder ssa.Builder, offset *nativea
 func (c *Compiler) Reuse(m *wasm.Module, ssaBuilder ssa.Builder, offset *nativeapi.ModuleContextOffsetData, listenerOn bool, sourceInfo bool) *Compiler {
 	*c = c.scratch()
 	c.m, c.ssaBuilder, c.offset = m, ssaBuilder, offset
-	c.loopYield = LoopYield
+	c.loopYield = nativeapi.LoopYield
 	c.inlineLeaves = true
 	c.vecMap = runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64"
 	c.unrollLoops = true

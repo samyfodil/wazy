@@ -191,6 +191,9 @@ func (m *machine) emitTrapIslands() {
 		pos := m.labelPositionPool.GetOrAllocate(int(ti.l))
 		pos.begin, pos.end = nop, nop
 		cur = linkInstr(cur, nop)
+		if ti.src.Valid() {
+			cur = linkInstr(cur, m.allocateInstr().asEmitSourceOffsetInfo(ti.src))
+		}
 
 		// A function that writes the register the execution context came in reloads it from the slot the
 		// prologue fills.

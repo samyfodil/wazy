@@ -28,6 +28,7 @@ func TestNewModuleContextOffsetData(t *testing.T) {
 				AfterListenerTrampolines1stElement:  -1,
 				DataInstances1stElement:             8,
 				ElementInstances1stElement:          16,
+				TierTable:                           24,
 				TotalSize:                           32, // 16 byte alignment.
 			},
 		},
@@ -45,7 +46,8 @@ func TestNewModuleContextOffsetData(t *testing.T) {
 				AfterListenerTrampolines1stElement:  -1,
 				DataInstances1stElement:             32,
 				ElementInstances1stElement:          40,
-				TotalSize:                           48, // 16 byte alignment.
+				TierTable:                           48,
+				TotalSize:                           64, // 16 byte alignment.
 			},
 		},
 		{
@@ -62,7 +64,8 @@ func TestNewModuleContextOffsetData(t *testing.T) {
 				AfterListenerTrampolines1stElement:  -1,
 				DataInstances1stElement:             32,
 				ElementInstances1stElement:          40,
-				TotalSize:                           48, // 16 byte alignment.
+				TierTable:                           48,
+				TotalSize:                           64, // 16 byte alignment.
 			},
 		},
 		{
@@ -79,7 +82,8 @@ func TestNewModuleContextOffsetData(t *testing.T) {
 				AfterListenerTrampolines1stElement:  -1,
 				DataInstances1stElement:             10*FunctionInstanceSize + 8,
 				ElementInstances1stElement:          10*FunctionInstanceSize + 16,
-				TotalSize:                           int(align16(Offset(10*FunctionInstanceSize + 24))),
+				TierTable:                           10*FunctionInstanceSize + 16 + 8,
+				TotalSize:                           int(align16(Offset(10*FunctionInstanceSize + 32))),
 			},
 		},
 		{
@@ -96,7 +100,8 @@ func TestNewModuleContextOffsetData(t *testing.T) {
 				AfterListenerTrampolines1stElement:  -1,
 				DataInstances1stElement:             10*FunctionInstanceSize + 32,
 				ElementInstances1stElement:          10*FunctionInstanceSize + 40,
-				TotalSize:                           int(align16(Offset(10*FunctionInstanceSize + 48))),
+				TierTable:                           10*FunctionInstanceSize + 40 + 8,
+				TotalSize:                           int(align16(Offset(10*FunctionInstanceSize + 56))),
 			},
 		},
 		{
@@ -121,7 +126,8 @@ func TestNewModuleContextOffsetData(t *testing.T) {
 				AfterListenerTrampolines1stElement:  -1,
 				DataInstances1stElement:             32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15,
 				ElementInstances1stElement:          32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 8,
-				TotalSize:                           32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 16,
+				TierTable:                           32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 8 + 8,
+				TotalSize:                           32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 32,
 			},
 		},
 		{
@@ -147,7 +153,8 @@ func TestNewModuleContextOffsetData(t *testing.T) {
 				AfterListenerTrampolines1stElement:  32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 8,
 				DataInstances1stElement:             32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 16,
 				ElementInstances1stElement:          32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 24,
-				TotalSize:                           32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 32,
+				TierTable:                           32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 24 + 8,
+				TotalSize:                           32 + 10*FunctionInstanceSize + 16*30 + 8 + 8*15 + 48,
 			},
 		},
 	} {

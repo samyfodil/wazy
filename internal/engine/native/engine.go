@@ -2,6 +2,7 @@ package native
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -56,6 +57,14 @@ type (
 		// enabledFeatures is the runtime's feature set, kept so calls know whether to register with the
 		// collector. See collectorEnabled.
 		enabledFeatures api.CoreFeatures
+
+		// tierMu guards the optimizer's queue of hot functions, tierPending, and whether its worker is
+		// running. See tierWorker.
+		tierMu      sync.Mutex
+		tierPending []tierJob
+		tierRunning bool
+		// tierFuncs is the optimized code of every compiled module, by address, guarded by mux.
+		tierFuncs []*tierFunc
 	}
 
 	sharedFunctions struct {
@@ -135,6 +144,10 @@ type (
 		// compile time. Used on amd64 to recover a throw-time ancestor
 		// frame's SP from its FP (see nativeapi.ThrowFrame).
 		functionFrameSizes []int64
+
+		// tier is the module's tiering, made by tierSlots.
+		tier     *tierState
+		tierOnce sync.Once
 	}
 
 	executables struct {
@@ -150,6 +163,8 @@ type (
 		// retries.
 		mapped atomic.Bool
 		mapMu  sync.Mutex
+		// tierSegments are the segments the optimizer put hot functions' code in. See tierUpFunctions.
+		tierSegments [][]byte
 	}
 
 	// unmappedCode is a compiled module's machine code, relocated, and its entry preambles, each at
@@ -212,7 +227,7 @@ func (e *engine) HasCompiledModule(module *wasm.Module, listeners []api.Function
 // for as long as the CompiledModule is. A module whose compiled code is
 // deleted can't be instantiated again, so it never needs them back.
 func releaseFunctionBodies(module *wasm.Module) {
-	if module.IsHostModule {
+	if module.IsHostModule || tieringEnabled {
 		return
 	}
 	for i := range module.CodeSection {
@@ -515,7 +530,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 			fidx := wasm.Index(i + importedFns)
 			fctx := functionContext(ctx, module, i, fidx)
 			needListener := len(listeners) > i && listeners[i] != nil
-			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets)
+			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets, true)
 			if err != nil {
 				failureOnce.Do(func() { failure = fmt.Errorf("compile function %d/%d: %v", i, len(module.CodeSection)-1, err) })
 				failed.Store(true)
@@ -751,7 +766,7 @@ func functionAlignmentMask() int {
 	return 15
 }
 
-// onePassEnabled turns on the one-pass compiler (see backend.OnePassMachine) for the functions it takes. A
+// onePassEnabled turns on the one-pass compiler (see backend.FastCompiler) for the functions it takes. A
 // spike for now: WAZY_ONEPASS=1.
 var onePassEnabled = os.Getenv("WAZY_ONEPASS") != ""
 
@@ -780,9 +795,9 @@ var onePassLo, onePassHi = func() (int, int) {
 
 func onePassRange(i wasm.Index) bool { return int(i) >= onePassLo && int(i) < onePassHi }
 
-// onePassCompiler is a backend.Compiler with a one-pass compiler.
-type onePassCompiler interface {
-	CompileOnePass(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) ([]byte, []backend.RelocationInfo, bool)
+// fastCompiler is a backend.Compiler whose machine is a backend.FastCompiler.
+type fastCompiler interface {
+	CompileFast(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData, tier bool) ([]byte, []backend.RelocationInfo, bool)
 }
 
 func (e *engine) compileLocalWasmFunction(
@@ -794,10 +809,11 @@ func (e *engine) compileLocalWasmFunction(
 	be backend.Compiler,
 	needListener bool,
 	offsets *nativeapi.ModuleContextOffsetData,
+	onePass bool,
 ) (body []byte, rels []backend.RelocationInfo, ehEntries []nativeapi.EhEntry, frameSize int64, err error) {
-	if onePassEnabled && !needListener && onePassRange(localFunctionIndex) {
-		if op, ok := be.(onePassCompiler); ok {
-			if _, rels, ok := op.CompileOnePass(ctx, module, localFunctionIndex, offsets); ok {
+	if onePass && (onePassEnabled || tieringEnabled) && !needListener && onePassRange(localFunctionIndex) {
+		if op, ok := be.(fastCompiler); ok {
+			if _, rels, ok := op.CompileFast(ctx, module, localFunctionIndex, offsets, tieringEnabled); ok {
 				onePassTaken.Add(1)
 				if onePassVerbose {
 					fmt.Fprintf(os.Stderr, "onepass take %d %d\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body))
@@ -1091,6 +1107,7 @@ func (e *engine) DeleteCompiledModule(m *wasm.Module) {
 	if len(cm.executable) > 0 {
 		e.deleteCompiledModuleFromSortedList(cm.compiledModule)
 	}
+	e.closeTier(cm.compiledModule)
 	delete(e.compiledModules, m.ID)
 }
 
@@ -1127,12 +1144,18 @@ func (e *engine) compiledModuleOfAddr(addr uintptr) *compiledModule {
 	})
 	index -= 1
 	if index < 0 {
+		if f := findTierFunc(e.tierFuncs, addr); f != nil {
+			return f.cm
+		}
 		return nil
 	}
 	candidate := e.sortedCompiledModules[index]
 	if checkAddrInBytes(addr, candidate.executable) {
 		// If a module is already deleted, the found module may have been wrong.
 		return candidate
+	}
+	if f := findTierFunc(e.tierFuncs, addr); f != nil {
+		return f.cm
 	}
 	return nil
 }
@@ -1167,6 +1190,9 @@ func (e *engine) NewModuleEngine(m *wasm.Module, mi *wasm.ModuleInstance) (wasm.
 			opaque := newAlignedOpaque(size)
 			me.opaque = opaque
 			me.opaquePtr = &opaque[0]
+			// Written now rather than with the rest of the context, in DoneInstantiation: a module that
+			// fails to instantiate can still leave its functions in an imported table, and they read it.
+			binary.LittleEndian.PutUint64(opaque[compiled.offsets.TierTable:], uint64(uintptr(unsafe.Pointer(&compiled.tierSlots()[0]))))
 		}
 	}
 	return me, nil
@@ -1336,6 +1362,12 @@ func sharedFunctionsFinalizer(sf *sharedFunctions) {
 }
 
 func executablesFinalizer(exec *executables) {
+	for _, s := range exec.tierSegments {
+		if err := platform.MunmapCodeSegment(s); err != nil {
+			panic(err)
+		}
+	}
+	exec.tierSegments = nil
 	if exec.segment != nil {
 		if err := platform.MunmapCodeSegment(exec.segment); err != nil {
 			panic(err)
@@ -1418,6 +1450,9 @@ func (cm *compiledModule) funcrefSlotsOf() map[wasm.Index]uint32 {
 }
 
 func (cm *compiledModule) functionIndexOf(addr uintptr) wasm.Index {
+	if f := cm.tierFuncOf(addr); f != nil {
+		return f.index
+	}
 	addr -= uintptr(unsafe.Pointer(&cm.executable[0]))
 	offset := cm.functionOffsets
 	index := sort.Search(len(offset), func(i int) bool {
@@ -1465,7 +1500,10 @@ func (e *engine) getListenerTrampolineForType(functionType *wasm.FunctionType) (
 }
 
 func (cm *compiledModule) getSourceOffset(pc uintptr) uint64 {
-	offsets := cm.sourceMap.executableOffsets
+	offsets, wasmOffsets := cm.sourceMap.executableOffsets, cm.sourceMap.wasmBinaryOffsets
+	if f := cm.tierFuncOf(pc); f != nil {
+		offsets, wasmOffsets = f.sourceOffsets, f.wasmOffsets
+	}
 	if len(offsets) == 0 {
 		return 0
 	}
@@ -1478,7 +1516,7 @@ func (cm *compiledModule) getSourceOffset(pc uintptr) uint64 {
 	if index < 0 {
 		return 0
 	}
-	return cm.sourceMap.wasmBinaryOffsets[index]
+	return wasmOffsets[index]
 }
 
 // compilePanicError turns a panic raised while compiling into an error naming

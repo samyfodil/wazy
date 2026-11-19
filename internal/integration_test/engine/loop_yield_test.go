@@ -13,7 +13,7 @@ import (
 
 	"github.com/samyfodil/wazy"
 	"github.com/samyfodil/wazy/api"
-	"github.com/samyfodil/wazy/internal/engine/native/frontend"
+	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/platform"
 	"github.com/samyfodil/wazy/internal/testing/binaryencoding"
 	"github.com/samyfodil/wazy/internal/testing/require"
@@ -332,7 +332,7 @@ func loopYieldChild(t *testing.T, c string) {
 		t.Fatal(err)
 	}
 	runtime.GOMAXPROCS(procs)
-	frontend.LoopYield = !ablate
+	nativeapi.LoopYield = !ablate
 
 	m, features := loopYieldShapes[shape]()
 	ctx := context.Background()

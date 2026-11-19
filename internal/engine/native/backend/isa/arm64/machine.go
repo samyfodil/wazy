@@ -146,7 +146,7 @@ type (
 
 		regAllocStarted bool
 
-		// onePass is CompileOnePass's state, kept to reuse its slices.
+		// onePass is Compile's state, kept to reuse its slices.
 		onePass onePass
 		// hasVecMaps is set once the function being compiled has a vecMap for expandVecMaps to expand.
 		hasVecMaps bool
@@ -169,6 +169,9 @@ type (
 	trapIsland struct {
 		code nativeapi.ExitCode
 		l    label
+		// src is where in the wasm binary the one trap the island serves is, for an island of its own:
+		// see newTrapIsland.
+		src ssa.SourceOffset
 	}
 	// fpConst is one deduplicated entry in the per-function FP/SIMD literal pool.
 	fpConst struct {
@@ -434,9 +437,15 @@ func (m *machine) getOrCreateTrapIsland(code nativeapi.ExitCode) label {
 			return ti.l
 		}
 	}
+	return m.newTrapIsland(code, ssa.SourceOffsetUnknown)
+}
+
+// newTrapIsland returns the label of a trap island for the given exit code of the one trap at src in the
+// wasm binary, which a trap's source position then maps to, or of a shared one if src is not valid.
+func (m *machine) newTrapIsland(code nativeapi.ExitCode, src ssa.SourceOffset) label {
 	l := m.nextLabel
 	m.nextLabel++
-	m.trapIslands = append(m.trapIslands, trapIsland{code: code, l: l})
+	m.trapIslands = append(m.trapIslands, trapIsland{code: code, l: l, src: src})
 	return l
 }
 

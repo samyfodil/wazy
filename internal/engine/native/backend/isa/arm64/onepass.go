@@ -7,7 +7,6 @@ import (
 	"math"
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend"
-
 	"github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/engine/native/ssa"
@@ -15,7 +14,7 @@ import (
 	"github.com/samyfodil/wazy/internal/wasm"
 )
 
-// CompileOnePass compiles a local function straight from its wasm body to machine code, with no SSA, no
+// Compile compiles a local function straight from its wasm body to machine code, with no SSA, no
 // lowering pass and no register allocation: one walk over the body emits instructions on real registers,
 // which the usual prologue, epilogue, trap islands and encoder then finish. It returns false, having
 // emitted nothing the caller keeps, for a function using anything it does not handle; the optimizing
@@ -25,9 +24,10 @@ import (
 // instruction needs them in a register. Locals live in registers, the most used first, or in frame slots.
 // At every block, loop and if, the operand stack is spilled to frame slots, so that every edge into a join
 // finds the values below it in the same place; a block's result travels in opJoin.
-func (m *machine) CompileOnePass(ctx context.Context, mod *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) bool {
+func (m *machine) Compile(ctx context.Context, mod *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData, tier bool) bool {
 	o := &m.onePass
 	o.reset(m, mod, localIndex, offsets)
+	o.tier = tier
 	if !o.scan() {
 		return false
 	}
@@ -74,8 +74,15 @@ type (
 		// From scan: whether the function calls, uses its memory, how often (weighted by loop depth)
 		// each local is read or written, and whether each loop, in the order they start, makes a call.
 		calls, usesMemory bool
-		weights           []int
-		loopCalls         []bool
+		// sourceInfo is whether the module has debug information, for which every instruction's code is
+		// mapped back to it and every trap site has its own exit; src is the instruction being compiled.
+		sourceInfo bool
+		src        ssa.SourceOffset
+		// tier is whether the function counts its budget down and moves to its optimized code once there
+		// is one: see tierCount and tierRedirect.
+		tier      bool
+		weights   []int
+		loopCalls []bool
 		// memMin is the memory's declared minimum size in bytes, which it never shrinks below.
 		memMin uint64
 
@@ -234,6 +241,7 @@ func (o *onePass) reset(m *machine, mod *wasm.Module, localIndex wasm.Index, off
 	code := &mod.CodeSection[localIndex]
 	o.localTypes = append(append(o.localTypes[:0], o.typ.Params...), code.LocalTypes...)
 	o.body, o.pc = code.Body, 0
+	o.sourceInfo, o.src = mod.DWARFLines != nil, ssa.SourceOffsetUnknown
 	o.calls, o.usesMemory = false, false
 	o.weights = o.weights[:0]
 	for range o.localTypes {
@@ -620,6 +628,12 @@ func (o *onePass) emit(i *instruction) {
 	o.tail = linkInstr(o.tail, i)
 }
 
+// lowering empties the queue the machine's lowering helpers append to, which the machine's own code only
+// empties before it uses it, ahead of a helper whose instructions flushPending then moves.
+func (o *onePass) lowering() {
+	o.m.pendingInstructions = o.m.pendingInstructions[:0]
+}
+
 // flushPending moves what the machine's lowering helpers queued into the function's instructions.
 func (o *onePass) flushPending() {
 	for _, i := range o.m.pendingInstructions {
@@ -721,6 +735,7 @@ func (o *onePass) mov32(r regalloc.RealReg) {
 
 // constant puts c in dst, a float's bits for a float register.
 func (o *onePass) constant(dst regalloc.VReg, c int64, is64 bool) {
+	o.lowering()
 	if dst.RegType() == regalloc.RegTypeFloat {
 		switch {
 		case c == 0:
@@ -820,7 +835,7 @@ func (o *onePass) spillEntry(e *opEntry) {
 }
 
 // spillAll spills every stack entry but constants and those already in slots, ahead of control flow
-// joining (see CompileOnePass).
+// joining (see Compile).
 func (o *onePass) spillAll() {
 	for k := range o.stack {
 		if e := &o.stack[k]; e.kind == opReg || e.kind == opLocalRef {
@@ -1043,7 +1058,16 @@ func (o *onePass) preemptCheck() {
 }
 
 func (o *onePass) trap(c cond, code nativeapi.ExitCode, is64 bool) {
-	o.condBr(c, o.m.getOrCreateTrapIsland(code), is64)
+	o.condBr(c, o.trapIsland(code), is64)
+}
+
+// trapIsland returns the label of the island a trap with code exits through: one of its own where traps
+// map back to their source.
+func (o *onePass) trapIsland(code nativeapi.ExitCode) label {
+	if o.sourceInfo {
+		return o.m.newTrapIsland(code, o.src)
+	}
+	return o.m.getOrCreateTrapIsland(code)
 }
 
 func (o *onePass) compile() bool {
@@ -1058,9 +1082,10 @@ func (o *onePass) compile() bool {
 		o.memValid = false
 		o.ensureMemory()
 	}
-	if o.calls {
+	if o.calls && nativeapi.LoopYield {
 		o.preemptCheck()
 	}
+	o.tierCount()
 	f := opCtrl{kind: ctrlFunc, results: len(o.typ.Results), end: o.newLabel()}
 	if f.results > 0 {
 		f.resultIs64, f.resultFP = kindOf(o.typ.Results[0])
@@ -1070,10 +1095,16 @@ func (o *onePass) compile() bool {
 	o.pc = 0
 	for o.pc < len(o.body) {
 		op := o.body[o.pc]
+		if o.sourceInfo {
+			o.src = ssa.SourceOffset(o.pc) + ssa.SourceOffset(o.mod.CodeSection[o.localIndex].BodyOffsetInCodeSection)
+		}
 		o.pc++
 		if o.unreachable {
 			o.skip(op)
 			continue
+		}
+		if o.sourceInfo {
+			o.emit(o.m.allocateInstr().asEmitSourceOffsetInfo(o.src))
 		}
 		if !o.op(op) {
 			return o.decline("op %#x in compile", op)
@@ -1241,7 +1272,7 @@ func (o *onePass) op(op wasm.Opcode) bool {
 	switch op {
 	case wasm.OpcodeNop:
 	case wasm.OpcodeUnreachable:
-		o.br(m.getOrCreateTrapIsland(nativeapi.ExitCodeUnreachable))
+		o.br(o.trapIsland(nativeapi.ExitCodeUnreachable))
 		o.unreachable = true
 	case wasm.OpcodeBlock, wasm.OpcodeLoop:
 		results, is64, fp, _ := o.blockType()
@@ -1260,7 +1291,10 @@ func (o *onePass) op(op wasm.Opcode) bool {
 			if calls {
 				o.memValid = false
 			}
-			o.preemptCheck()
+			if nativeapi.LoopYield {
+				o.preemptCheck()
+			}
+			o.tierCount()
 		}
 		o.ctrl = append(o.ctrl, f)
 	case wasm.OpcodeIf:
@@ -1713,6 +1747,7 @@ func (o *onePass) beforeCall(ft *wasm.FunctionType, abi *backend.FunctionABI) {
 			continue
 		}
 		r := o.read(e)
+		o.lowering()
 		a := m.resolveAddressModeForOffset(arg.Offset-slots, arg.Type.Bits(), spVReg, true)
 		o.flushPending()
 		st := m.allocateInstr()
@@ -2288,8 +2323,65 @@ func (o *onePass) finish() {
 	m.regAllocStarted = true
 	m.setupPrologue()
 	m.postRegAlloc()
+	if o.tier {
+		o.tierRedirect()
+	}
 	m.emitTrapIslands()
 	m.emitFpConstPool()
+}
+
+// tierSlot loads the address of the function's tier slot, and returns the register and the offset that
+// reach byte field of it: see nativeapi.ModuleContextOffsetData.TierTable.
+func (o *onePass) tierSlot(field int64) (regalloc.VReg, int64) {
+	o.load(opScratch, moduleCtxArgVReg, o.offsets.TierTable.I64(), 64)
+	off := int64(o.localIndex)*16 + field
+	if off > 4095*8 {
+		o.constant(tmpRegVReg, off, true)
+		o.alu(aluOpAdd, opScratch, operandNR(opScratch), operandNR(tmpRegVReg), true)
+		off = 0
+	}
+	return opScratch, off
+}
+
+// tierCount counts the function's budget down by one, at its entry and at each loop header, and asks
+// for the optimizer once it runs out: it names the function in the execution context and yields, the
+// way a preemption check does.
+func (o *onePass) tierCount() {
+	if !o.tier {
+		return
+	}
+	base, off := o.tierSlot(8)
+	o.load(tmpRegVReg, base, off, 64)
+	o.alu(aluOpSub, tmpRegVReg, operandNR(tmpRegVReg), operandImm12(1, 0), true)
+	o.store(tmpRegVReg, base, off, 64)
+	skip := o.newLabel()
+	o.condBr(registerAsSignBitCond(tmpRegVReg, false), skip, true)
+	o.constant(tmpRegVReg, int64(o.localIndex)+1, true)
+	o.store(tmpRegVReg, execCtxArgVReg, nativeapi.ExecutionContextOffsetTierUpRequest.I64(), 64)
+	o.store(moduleCtxArgVReg, execCtxArgVReg, nativeapi.ExecutionContextOffsetTierUpModuleContextPtr.I64(), 64)
+	y := o.m.allocateInstr()
+	y.asYield(execCtxArgVReg)
+	o.emit(y)
+	o.place(skip)
+}
+
+// tierRedirect puts ahead of the prologue a jump to the function's optimized code, once its tier slot
+// has one. Only the scratch registers change on the way, so the optimized code is entered exactly as
+// this one would have been.
+func (o *onePass) tierRedirect() {
+	m := o.m
+	root := m.rootInstr
+	first := root.next
+	o.tail = root
+	base, off := o.tierSlot(0)
+	o.load(tmpRegVReg, base, off, 64)
+	cont := o.newLabel()
+	o.condBr(registerAsRegZeroCond(tmpRegVReg), cont, true)
+	j := m.allocateInstr()
+	j.asTailCallIndirect(tmpRegVReg, nil)
+	o.emit(j)
+	o.place(cont)
+	linkInstr(o.tail, first)
 }
 
 // float compiles a float instruction: arithmetic, a comparison or a conversion.
