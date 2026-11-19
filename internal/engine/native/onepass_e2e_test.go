@@ -2,7 +2,9 @@ package native_test
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/samyfodil/wazy"
@@ -63,7 +65,8 @@ func TestOnePassCallFirstKeepsParams(t *testing.T) {
 
 // TestOnePassDivByConst divides by constants, which the one-pass compiler does with shifts and
 // multiplications, and checks the quotients and remainders against Go's for values around each divisor
-// and the ends of the range, signed and unsigned.
+// and the ends of the range, signed and unsigned: the dividend a local, and a temporary with three more
+// held under it, which on amd64 puts it in rdx, which mul and div write.
 func TestOnePassDivByConst(t *testing.T) {
 	restore, ok := native.SetTierUpForTest(1 << 40)
 	if !ok {
@@ -74,9 +77,9 @@ func TestOnePassDivByConst(t *testing.T) {
 	divisors32 := []uint32{1, 2, 3, 5, 6, 7, 10, 11, 13, 16, 24, 25, 100, 255, 256, 641, 1000, 1 << 30, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0xffff_fffe, 0xffff_fff9, 0xffff_fff0}
 	divisors64 := []uint64{1, 2, 3, 7, 10, 13, 1000, 1_000_000_007, 1 << 32, 0xf_ffff_ffff, 0x1234_5678_9abc_def0, 1 << 62, 1<<63 - 1, 1 << 63, 1<<63 + 1, 0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_fff9, 0xffff_ffff_ffff_ff00}
 	type fn struct {
-		d                 uint64
-		is64, signed, rem bool
-		name              string
+		d                       uint64
+		is64, signed, rem, held bool
+		name                    string
 	}
 	var fns []fn
 	m := &wasm.Module{TypeSection: []wasm.FunctionType{
@@ -88,29 +91,47 @@ func TestOnePassDivByConst(t *testing.T) {
 		{{wasm.OpcodeI64DivU, wasm.OpcodeI64RemU}, {wasm.OpcodeI64DivS, wasm.OpcodeI64RemS}},
 	}
 	b2i := map[bool]int{false: 0, true: 1}
-	add := func(d uint64, is64, signed, rem bool) {
-		body := []byte{wasm.OpcodeLocalGet, 0}
+	add := func(d uint64, is64, signed, rem, held bool) {
+		constOp, addOp, mulOp := wasm.OpcodeI32Const, wasm.OpcodeI32Add, wasm.OpcodeI32Mul
 		typ := wasm.Index(0)
 		if is64 {
-			body = append(append(body, wasm.OpcodeI64Const), leb128.EncodeInt64(int64(d))...)
-			typ = 1
-		} else {
-			body = append(append(body, wasm.OpcodeI32Const), leb128.EncodeInt32(int32(uint32(d)))...)
+			constOp, addOp, mulOp, typ = wasm.OpcodeI64Const, wasm.OpcodeI64Add, wasm.OpcodeI64Mul, 1
 		}
-		body = append(body, ops[b2i[is64]][b2i[signed]][b2i[rem]], wasm.OpcodeEnd)
+		x := []byte{wasm.OpcodeLocalGet, 0}
+		if held {
+			// Three 0s, x+0, then the quotient added to the 0s under it.
+			x = nil
+			for range 3 {
+				x = append(x, wasm.OpcodeLocalGet, 0, constOp, 0, mulOp)
+			}
+			x = append(x, wasm.OpcodeLocalGet, 0, constOp, 0, addOp)
+		}
+		body := append(x, constOp)
+		if is64 {
+			body = append(body, leb128.EncodeInt64(int64(d))...)
+		} else {
+			body = append(body, leb128.EncodeInt32(int32(uint32(d)))...)
+		}
+		body = append(body, ops[b2i[is64]][b2i[signed]][b2i[rem]])
+		if held {
+			body = append(body, addOp, addOp, addOp)
+		}
+		body = append(body, wasm.OpcodeEnd)
 		name := fmt.Sprintf("f%d", len(fns))
 		m.ExportSection = append(m.ExportSection, wasm.Export{Name: name, Type: wasm.ExternTypeFunc, Index: wasm.Index(len(fns))})
 		m.FunctionSection = append(m.FunctionSection, typ)
 		m.CodeSection = append(m.CodeSection, wasm.Code{Body: body})
-		fns = append(fns, fn{d, is64, signed, rem, name})
+		fns = append(fns, fn{d, is64, signed, rem, held, name})
 	}
-	for _, signed := range []bool{false, true} {
-		for _, rem := range []bool{false, true} {
-			for _, d := range divisors32 {
-				add(uint64(d), false, signed, rem)
-			}
-			for _, d := range divisors64 {
-				add(d, true, signed, rem)
+	for _, held := range []bool{false, true} {
+		for _, signed := range []bool{false, true} {
+			for _, rem := range []bool{false, true} {
+				for _, d := range divisors32 {
+					add(uint64(d), false, signed, rem, held)
+				}
+				for _, d := range divisors64 {
+					add(d, true, signed, rem, held)
+				}
 			}
 		}
 	}
@@ -145,7 +166,7 @@ func TestOnePassDivByConst(t *testing.T) {
 			}
 			res, err := mod.ExportedFunction(f.name).Call(ctx, x)
 			require.NoError(t, err)
-			require.Equal(t, want, res[0]&max, "%#x %s %#x (64: %t, signed: %t)", x, map[bool]string{false: "/", true: "%"}[f.rem], f.d, f.is64, f.signed)
+			require.Equal(t, want, res[0]&max, "%#x %s %#x (64: %t, signed: %t, held: %t)", x, map[bool]string{false: "/", true: "%"}[f.rem], f.d, f.is64, f.signed, f.held)
 		}
 	}
 }
@@ -210,4 +231,310 @@ func TestOnePassCheckedAddresses(t *testing.T) {
 			require.NoError(t, err, "%s %d", tc.name, tc.p)
 		}
 	}
+}
+
+// TestOnePassSelectIntoLocal sets a local to a select between its own value and one that took a
+// multiplication to make, which the one-pass compiler does by a branch around the move of the other:
+// with the local either operand, set and teed, in a register and in a frame slot, and the condition
+// either way.
+func TestOnePassSelectIntoLocal(t *testing.T) {
+	restore, ok := native.SetTierUpForTest(1 << 40)
+	if !ok {
+		t.Skip("no one-pass compiler on this architecture")
+	}
+	defer restore()
+
+	i64 := wasm.ValueTypeI64
+	const k1, k2 = 0x9e37_79b9, 31
+	// heavy is (p0 * k1 + p1) * k2, work enough to branch around.
+	heavy := []byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeI64Const}
+	heavy = append(append(heavy, leb128.EncodeInt64(k1)...), wasm.OpcodeI64Mul, wasm.OpcodeLocalGet, 1, wasm.OpcodeI64Add,
+		wasm.OpcodeI64Const, k2, wasm.OpcodeI64Mul)
+	cond := []byte{wasm.OpcodeLocalGet, 1, wasm.OpcodeI64Const, 0, wasm.OpcodeI64Ne}
+	type fn struct {
+		name                  string
+		localFirst, tee, slot bool
+	}
+	var fns []fn
+	m := &wasm.Module{TypeSection: []wasm.FunctionType{{Params: []wasm.ValueType{i64, i64}, Results: []wasm.ValueType{i64}}}}
+	for _, localFirst := range []bool{false, true} {
+		for _, tee := range []bool{false, true} {
+			for _, slot := range []bool{false, true} {
+				// x is local 2, starting as p0. In a slot, the five locals after it, used more, take the
+				// registers.
+				x := byte(2)
+				locals := []wasm.ValueType{i64}
+				body := []byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeLocalSet, x}
+				if slot {
+					for d := byte(3); d < 8; d++ {
+						locals = append(locals, i64)
+						for range 6 {
+							body = append(body, wasm.OpcodeLocalGet, d, wasm.OpcodeDrop)
+						}
+					}
+				}
+				if localFirst {
+					body = append(append(append(body, wasm.OpcodeLocalGet, x), heavy...), cond...)
+				} else {
+					body = append(append(append(body, heavy...), wasm.OpcodeLocalGet, x), cond...)
+				}
+				body = append(body, wasm.OpcodeSelect)
+				if tee {
+					body = append(body, wasm.OpcodeLocalTee, x, wasm.OpcodeI64Const, 1, wasm.OpcodeI64Add, wasm.OpcodeLocalGet, x, wasm.OpcodeI64Add)
+				} else {
+					body = append(body, wasm.OpcodeLocalSet, x, wasm.OpcodeLocalGet, x)
+				}
+				body = append(body, wasm.OpcodeEnd)
+				f := fn{fmt.Sprintf("f%d", len(fns)), localFirst, tee, slot}
+				m.ExportSection = append(m.ExportSection, wasm.Export{Name: f.name, Type: wasm.ExternTypeFunc, Index: wasm.Index(len(fns))})
+				m.FunctionSection = append(m.FunctionSection, 0)
+				m.CodeSection = append(m.CodeSection, wasm.Code{Body: body, LocalTypes: locals})
+				fns = append(fns, f)
+			}
+		}
+	}
+
+	taken, _ := native.OnePassStats()
+	ctx := context.Background()
+	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	defer r.Close(ctx)
+	mod, err := r.Instantiate(ctx, binaryencoding.EncodeModule(m))
+	require.NoError(t, err)
+	now, _ := native.OnePassStats()
+	require.Equal(t, int64(len(fns)), now-taken)
+	for _, f := range fns {
+		for _, p := range [][2]uint64{{7, 0}, {7, 3}, {1 << 40, 1}, {^uint64(0), 0}, {^uint64(0), ^uint64(0)}} {
+			h := (p[0]*k1 + p[1]) * k2
+			x := p[0]
+			if c := p[1] != 0; c != f.localFirst {
+				x = h
+			}
+			want := x
+			if f.tee {
+				want = 2*x + 1
+			}
+			res, err := mod.ExportedFunction(f.name).Call(ctx, p[0], p[1])
+			require.NoError(t, err)
+			require.Equal(t, want, res[0], "%+v %v", f, p)
+		}
+	}
+}
+
+// TestOnePassHoistedConsts runs loops on constants too wide for an instruction's immediate, which the
+// one-pass compiler makes once ahead of the loop in a spare register: in a loop that calls, which keeps
+// them only in a register calls keep, in nested loops sharing one, and in a loop after a loop whose
+// registers it takes over.
+func TestOnePassHoistedConsts(t *testing.T) {
+	restore, ok := native.SetTierUpForTest(1 << 40)
+	if !ok {
+		t.Skip("no one-pass compiler on this architecture")
+	}
+	defer restore()
+
+	i64 := wasm.ValueTypeI64
+	const k1, k2 = 0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f
+	c := func(k uint64) []byte { return append([]byte{wasm.OpcodeI64Const}, leb128.EncodeInt64(int64(k))...) }
+	// step is acc = (acc ^ i) * k + i, with acc local 1 and i local 2.
+	step := func(k uint64, call bool) []byte {
+		b := append([]byte{wasm.OpcodeLocalGet, 1, wasm.OpcodeLocalGet, 2, wasm.OpcodeI64Xor}, c(k)...)
+		b = append(b, wasm.OpcodeI64Mul, wasm.OpcodeLocalGet, 2, wasm.OpcodeI64Add)
+		if call {
+			b = append(b, wasm.OpcodeCall, 0)
+		}
+		return append(b, wasm.OpcodeLocalSet, 1)
+	}
+	// loop runs inner n times, counting with local 2 from zero.
+	loop := func(inner ...byte) []byte {
+		b := []byte{wasm.OpcodeI64Const, 0, wasm.OpcodeLocalSet, 2, wasm.OpcodeLoop, 0x40}
+		b = append(append(b, inner...), wasm.OpcodeLocalGet, 2, wasm.OpcodeI64Const, 1, wasm.OpcodeI64Add, wasm.OpcodeLocalTee, 2,
+			wasm.OpcodeLocalGet, 0, wasm.OpcodeI64LtU, wasm.OpcodeBrIf, 0, wasm.OpcodeEnd)
+		return b
+	}
+	end := []byte{wasm.OpcodeLocalGet, 1, wasm.OpcodeEnd}
+	bodies := [][]byte{
+		{wasm.OpcodeLocalGet, 0, wasm.OpcodeEnd}, // the identity, which the calls call.
+		append(loop(step(k1, false)...), end...),
+		append(loop(step(k1, true)...), end...),
+		// The outer loop counts with local 3 and runs the inner one three times.
+		append(append([]byte{wasm.OpcodeI64Const, 0, wasm.OpcodeLocalSet, 3, wasm.OpcodeLoop, 0x40}, loop(append(step(k1, false), step(k2, false)...)...)...),
+			append([]byte{wasm.OpcodeLocalGet, 1}, append(c(k1), wasm.OpcodeI64Mul, wasm.OpcodeLocalSet, 1, wasm.OpcodeLocalGet, 3, wasm.OpcodeI64Const, 1,
+				wasm.OpcodeI64Add, wasm.OpcodeLocalTee, 3, wasm.OpcodeI64Const, 3, wasm.OpcodeI64LtU, wasm.OpcodeBrIf, 0, wasm.OpcodeEnd)...)...),
+		append(append(loop(step(k1, false)...), loop(step(k2, true)...)...), end...),
+	}
+	bodies[3] = append(bodies[3], end...)
+	m := &wasm.Module{TypeSection: []wasm.FunctionType{{Params: []wasm.ValueType{i64}, Results: []wasm.ValueType{i64}}}}
+	for i, b := range bodies {
+		m.FunctionSection = append(m.FunctionSection, 0)
+		m.CodeSection = append(m.CodeSection, wasm.Code{Body: b, LocalTypes: []wasm.ValueType{i64, i64, i64}})
+		m.ExportSection = append(m.ExportSection, wasm.Export{Name: fmt.Sprintf("f%d", i), Type: wasm.ExternTypeFunc, Index: wasm.Index(i)})
+	}
+
+	taken, _ := native.OnePassStats()
+	ctx := context.Background()
+	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	defer r.Close(ctx)
+	mod, err := r.Instantiate(ctx, binaryencoding.EncodeModule(m))
+	require.NoError(t, err)
+	now, _ := native.OnePassStats()
+	require.Equal(t, int64(len(bodies)), now-taken)
+
+	run := func(acc, n uint64, k uint64) uint64 {
+		for i := uint64(0); i < max(n, 1); i++ {
+			acc = (acc^i)*k + i
+		}
+		return acc
+	}
+	for _, n := range []uint64{1, 2, 100} {
+		want := []uint64{
+			n,
+			run(0, n, k1),
+			run(0, n, k1),
+			func() uint64 {
+				acc := uint64(0)
+				for range 3 {
+					for i := uint64(0); i < n; i++ {
+						acc = (acc^i)*k1 + i
+						acc = (acc^i)*k2 + i
+					}
+					acc *= k1
+				}
+				return acc
+			}(),
+			run(run(0, n, k1), n, k2),
+		}
+		for i := range bodies {
+			res, err := mod.ExportedFunction(fmt.Sprintf("f%d", i)).Call(ctx, n)
+			require.NoError(t, err)
+			require.Equal(t, want[i], res[0], "f%d n=%d", i, n)
+		}
+	}
+}
+
+// TestOnePassStackParams calls, from one function the one-pass compiler takes to another, with more
+// params of each kind than there are registers for, so that some go on the stack: as locals, results of
+// arithmetic and constants, and the callee reads its own from the stack.
+func TestOnePassStackParams(t *testing.T) {
+	restore, ok := native.SetTierUpForTest(1 << 40)
+	if !ok {
+		t.Skip("no one-pass compiler on this architecture")
+	}
+	defer restore()
+
+	kinds := []wasm.ValueType{wasm.ValueTypeI32, wasm.ValueTypeI64, wasm.ValueTypeF32, wasm.ValueTypeF64}
+	var params []wasm.ValueType
+	for range 5 {
+		params = append(params, kinds...)
+	}
+	// callee is the sum of its params, as f64s, each times its place counting from one.
+	var callee []byte
+	for k, p := range params {
+		callee = append(callee, wasm.OpcodeLocalGet, byte(k))
+		switch p {
+		case wasm.ValueTypeI32:
+			callee = append(callee, wasm.OpcodeF64ConvertI32S)
+		case wasm.ValueTypeI64:
+			callee = append(callee, wasm.OpcodeF64ConvertI64S)
+		case wasm.ValueTypeF32:
+			callee = append(callee, wasm.OpcodeF64PromoteF32)
+		}
+		callee = append(callee, wasm.OpcodeF64Const)
+		callee = binary.LittleEndian.AppendUint64(callee, math.Float64bits(float64(k+1)))
+		callee = append(callee, wasm.OpcodeF64Mul)
+		if k > 0 {
+			callee = append(callee, wasm.OpcodeF64Add)
+		}
+	}
+	callee = append(callee, wasm.OpcodeEnd)
+	// caller passes param k as it is, plus one, or the constant 7k, by k mod 3, and adds its last param
+	// to what comes back.
+	var caller []byte
+	one := func(p wasm.ValueType) []byte {
+		switch p {
+		case wasm.ValueTypeI32:
+			return []byte{wasm.OpcodeI32Const, 1, wasm.OpcodeI32Add}
+		case wasm.ValueTypeI64:
+			return []byte{wasm.OpcodeI64Const, 1, wasm.OpcodeI64Add}
+		case wasm.ValueTypeF32:
+			return binary.LittleEndian.AppendUint32([]byte{wasm.OpcodeF32Const}, math.Float32bits(1))
+		}
+		return binary.LittleEndian.AppendUint64([]byte{wasm.OpcodeF64Const}, math.Float64bits(1))
+	}
+	for k, p := range params {
+		switch k % 3 {
+		case 0:
+			caller = append(caller, wasm.OpcodeLocalGet, byte(k))
+		case 1:
+			caller = append(append(caller, wasm.OpcodeLocalGet, byte(k)), one(p)...)
+			if p == wasm.ValueTypeF32 {
+				caller = append(caller, wasm.OpcodeF32Add)
+			} else if p == wasm.ValueTypeF64 {
+				caller = append(caller, wasm.OpcodeF64Add)
+			}
+		default:
+			switch p {
+			case wasm.ValueTypeI32:
+				caller = append(append(caller, wasm.OpcodeI32Const), leb128.EncodeInt32(int32(7*k))...)
+			case wasm.ValueTypeI64:
+				caller = append(append(caller, wasm.OpcodeI64Const), leb128.EncodeInt64(int64(7*k))...)
+			case wasm.ValueTypeF32:
+				caller = binary.LittleEndian.AppendUint32(append(caller, wasm.OpcodeF32Const), math.Float32bits(float32(7*k)))
+			default:
+				caller = binary.LittleEndian.AppendUint64(append(caller, wasm.OpcodeF64Const), math.Float64bits(float64(7*k)))
+			}
+		}
+	}
+	caller = append(caller, wasm.OpcodeCall, 0, wasm.OpcodeLocalGet, byte(len(params)-1), wasm.OpcodeF64Add, wasm.OpcodeEnd)
+	m := &wasm.Module{
+		TypeSection:     []wasm.FunctionType{{Params: params, Results: []wasm.ValueType{wasm.ValueTypeF64}}},
+		FunctionSection: []wasm.Index{0, 0},
+		CodeSection:     []wasm.Code{{Body: callee}, {Body: caller}},
+		ExportSection: []wasm.Export{
+			{Name: "callee", Type: wasm.ExternTypeFunc, Index: 0},
+			{Name: "caller", Type: wasm.ExternTypeFunc, Index: 1},
+		},
+	}
+
+	taken, _ := native.OnePassStats()
+	ctx := context.Background()
+	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	defer r.Close(ctx)
+	mod, err := r.Instantiate(ctx, binaryencoding.EncodeModule(m))
+	require.NoError(t, err)
+	now, _ := native.OnePassStats()
+	require.Equal(t, int64(2), now-taken)
+
+	// Param k is -3k-1, as its type has it, so that i32s are negative, and their upper halves matter.
+	args, vals := make([]uint64, len(params)), make([]float64, len(params))
+	for k, p := range params {
+		v := float64(-3*k - 1)
+		vals[k] = v
+		switch p {
+		case wasm.ValueTypeI32:
+			args[k] = uint64(uint32(int32(v)))
+		case wasm.ValueTypeI64:
+			args[k] = uint64(int64(v))
+		case wasm.ValueTypeF32:
+			args[k] = uint64(math.Float32bits(float32(v)))
+		default:
+			args[k] = math.Float64bits(v)
+		}
+	}
+	sum := func(vs []float64) float64 {
+		s := 0.0
+		for k, v := range vs {
+			s += v * float64(k+1)
+		}
+		return s
+	}
+	res, err := mod.ExportedFunction("callee").Call(ctx, args...)
+	require.NoError(t, err)
+	require.Equal(t, sum(vals), math.Float64frombits(res[0]))
+
+	passed := make([]float64, len(vals))
+	for k, v := range vals {
+		passed[k] = []float64{v, v + 1, float64(7 * k)}[k%3]
+	}
+	res, err = mod.ExportedFunction("caller").Call(ctx, args...)
+	require.NoError(t, err)
+	require.Equal(t, sum(passed)+vals[len(vals)-1], math.Float64frombits(res[0]))
 }

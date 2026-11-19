@@ -333,8 +333,10 @@ func (cm *compiledModule) mapTierCode(codes []tierCode) ([]*tierFunc, bool) {
 	module := cm.module
 	ats := make([]int, len(codes))
 	size, rels := 0, 0
+	// Bodies sit as in the executable: their JCC-erratum padding counts on it. The segment starts on a page.
+	align := functionAlignmentMask()
 	for k, c := range codes {
-		size = (size + 15) &^ 15
+		size = (size + align) &^ align
 		ats[k] = size
 		size += len(c.body)
 		rels += len(c.rels)

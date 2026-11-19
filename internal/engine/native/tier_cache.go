@@ -68,8 +68,12 @@ func (e *engine) loadTierCode(module *wasm.Module) []tierCode {
 		if nativeapi.PrintTiering {
 			fmt.Fprintf(os.Stderr, "tier: cache: %v\n", err)
 		}
-		if !filecache.ReadOnly(e.fileCache) {
-			e.fileCache.Delete(key)
+		if filecache.ReadOnly(e.fileCache) {
+			return nil
+		}
+		// The next process tries again if this one cannot drop the entry.
+		if err := e.fileCache.Delete(key); err != nil && nativeapi.PrintTiering {
+			fmt.Fprintf(os.Stderr, "tier: cache: %v\n", err)
 		}
 		return nil
 	}
