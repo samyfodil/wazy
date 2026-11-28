@@ -3,11 +3,13 @@ package native_test
 import (
 	"context"
 	_ "embed"
+	"math/bits"
 	"testing"
 
 	"github.com/samyfodil/wazy"
 	"github.com/samyfodil/wazy/api"
 	"github.com/samyfodil/wazy/internal/engine/native"
+	"github.com/samyfodil/wazy/internal/engine/native/frontend"
 	"github.com/samyfodil/wazy/internal/testing/binaryencoding"
 	"github.com/samyfodil/wazy/internal/testing/require"
 	"github.com/samyfodil/wazy/internal/wasm"
@@ -125,9 +127,12 @@ wasm stack trace:
 	done, loaded := run(5)
 	require.Equal(t, int64(3), done)
 	require.Equal(t, int64(0), loaded)
+	direct := native.TierDirectCallsForTest()
 	done, loaded = run(5)
 	require.Equal(t, int64(0), done)
 	require.Equal(t, int64(3), loaded)
+	// The cache's functions come in together, so outer's call goes straight to inner's optimized code.
+	require.Equal(t, int64(1), native.TierDirectCallsForTest()-direct)
 }
 
 //go:embed testdata/osr.wasm
@@ -186,4 +191,85 @@ func TestTierOSRE2E(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(100_005), res[0])
 	require.Equal(t, int64(0), osr()-before)
+}
+
+// TestTierEntryBeforeOSR checks that a batch with both a function and an OSR entry for one of its loops
+// puts the function's optimized code in place before it compiles the OSR entry, so that calls made in
+// the meantime do not wait for it.
+func TestTierEntryBeforeOSR(t *testing.T) {
+	// A budget that never runs out: only the test asks for the optimizer.
+	restore, ok := native.SetTierUpForTest(1 << 62)
+	if !ok {
+		t.Skip("no tiering on this architecture")
+	}
+	defer restore()
+	ctx := context.Background()
+	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	defer r.Close(ctx)
+	mod, err := r.Instantiate(ctx, tierModule())
+	require.NoError(t, err)
+	entryFirst, osrMade := native.TierUpThenOSRForTest(mod, 0, 1)
+	require.True(t, osrMade)
+	require.True(t, entryFirst)
+}
+
+// TestTierOSROptimizedE2E moves to OSR entries that the optimizer compiles with all it has: into a loop it
+// unrolls, after a loop it lowers as no loop, and into a map it also has vector code for.
+func TestTierOSROptimizedE2E(t *testing.T) {
+	restore, ok := native.SetTierUpForTest(100)
+	if !ok {
+		t.Skip("no tiering on this architecture")
+	}
+	defer restore()
+	var unrolled, popcounts int
+	frontend.UnrollHook, frontend.PopcountLoopHook = func() { unrolled++ }, func() { popcounts++ }
+	defer func() { frontend.UnrollHook, frontend.PopcountLoopHook = nil, nil }()
+
+	ctx := context.Background()
+	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	defer r.Close(ctx)
+	mod, err := r.Instantiate(ctx, osrWasm)
+	require.NoError(t, err)
+	osr := func() int64 {
+		_, _, n, _ := native.TierStats()
+		return n
+	}
+
+	const n = 20_000
+	var want uint64
+	for i := uint32(0); i < n; i++ {
+		for x := i*2654435761 | 1; x != 0; x >>= 1 {
+			want += uint64(x)
+		}
+	}
+	before := osr()
+	res, err := mod.ExportedFunction("unrolled").Call(ctx, n)
+	require.NoError(t, err)
+	require.Equal(t, want, res[0])
+	require.Equal(t, int64(1), osr()-before)
+	// The function's own code and its OSR entry both unroll the inner loop.
+	require.Equal(t, 2, unrolled)
+
+	const m = 100_005
+	want = 0
+	for i := uint64(0); i < m; i++ {
+		want += i * uint64(bits.OnesCount32(m))
+	}
+	before = osr()
+	res, err = mod.ExportedFunction("afterpop").Call(ctx, m)
+	require.NoError(t, err)
+	require.Equal(t, want, res[0])
+	require.Equal(t, int64(1), osr()-before)
+	require.Equal(t, 2, popcounts)
+
+	const rounds = 300
+	v := uint32(0)
+	for range rounds {
+		v = v*3 + 1
+	}
+	before = osr()
+	res, err = mod.ExportedFunction("vecmap").Call(ctx, rounds)
+	require.NoError(t, err)
+	require.Equal(t, uint64(v*1000), res[0])
+	require.Equal(t, int64(1), osr()-before)
 }

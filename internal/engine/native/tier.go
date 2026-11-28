@@ -30,8 +30,9 @@ func tiers(module *wasm.Module) bool { return module.Tiering && tieringSupported
 var tierBudget int64 = 1000
 
 // tierFailures counts the functions the optimizer failed to recompile, which keep their one-pass code,
-// tierDone those it did, and tierLoaded those whose optimized code came from the file cache.
-var tierFailures, tierDone, tierLoaded, tierOSR atomic.Int64
+// tierDone those it did, and tierLoaded those whose optimized code came from the file cache. tierDirect
+// counts the calls between optimized functions that go straight to the callee's optimized code.
+var tierFailures, tierDone, tierLoaded, tierOSR, tierDirect atomic.Int64
 
 // TierStats returns how many functions the optimizer recompiled for tiering so far, how many came
 // optimized from the file cache, how many OSR entries it made, and how many compiles it failed.
@@ -265,7 +266,19 @@ func (cm *compiledModule) tierUpJobs(jobs []tierJob) {
 	u := acquireCompileUnit()
 	defer releaseCompileUnit(u)
 	var codes []tierCode
+	published := false
+	publish := func() {
+		if cm.installTierCode(codes) {
+			tierDone.Add(int64(len(codes)))
+			published = true
+		}
+		codes = nil
+	}
 	for _, j := range jobs {
+		if j.loop != 0 && len(codes) > 0 {
+			// Calls that come in while an OSR entry compiles get the optimized code already made.
+			publish()
+		}
 		ctx := functionContext(context.Background(), module, int(j.index), j.index+module.ImportFunctionCount)
 		fe := u.frontend(module, &cm.offsets, len(cm.listeners) > 0, module.DWARFLines != nil)
 		body, rels, srcInfos, ok := cm.compileForTier(ctx, j.index, int(j.loop)-1, u, fe)
@@ -280,17 +293,20 @@ func (cm *compiledModule) tierUpJobs(jobs []tierJob) {
 			tierOSR.Add(1)
 		}
 	}
-	if cm.installTierCode(codes) {
-		tierDone.Add(int64(len(codes)))
+	publish()
+	if published {
 		cm.parent.saveTierCode(cm)
 	}
 }
+
+// tierOSRHook, when set, is told of each OSR entry as it is installed.
+var tierOSRHook func(cm *compiledModule, index wasm.Index)
 
 // installOSR installs c, an OSR entry for the loop-th loop of its function, and has the function's
 // one-pass code go there from that loop: its budget runs out, so the loop's header asks again, and finds
 // it.
 func (cm *compiledModule) installOSR(c tierCode, loop uint32) bool {
-	tf, ok := cm.mapTierCode([]tierCode{c})
+	tf, ok := cm.mapTierCode([]tierCode{c}, false)
 	if !ok {
 		return false
 	}
@@ -299,6 +315,9 @@ func (cm *compiledModule) installOSR(c tierCode, loop uint32) bool {
 	t.mu.Lock()
 	t.osrEntries = append(t.osrEntries, o)
 	t.mu.Unlock()
+	if tierOSRHook != nil {
+		tierOSRHook(cm, c.index)
+	}
 	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&t.slots[c.index].osr)), unsafe.Pointer(o))
 	atomic.StoreInt64(&t.slots[c.index].budget, 0)
 	return true
@@ -307,7 +326,7 @@ func (cm *compiledModule) installOSR(c tierCode, loop uint32) bool {
 // installTierCode puts codes in a code segment of their own, points their calls at their targets and
 // their tier slots at them, and reports whether it did: not once the module is deleted.
 func (cm *compiledModule) installTierCode(codes []tierCode) bool {
-	tfs, ok := cm.mapTierCode(codes)
+	tfs, ok := cm.mapTierCode(codes, true)
 	if !ok {
 		return false
 	}
@@ -325,8 +344,10 @@ func (cm *compiledModule) installTierCode(codes []tierCode) bool {
 }
 
 // mapTierCode puts codes in a code segment of their own, points their calls at their targets, and has
-// their code found by address, unless the module is deleted.
-func (cm *compiledModule) mapTierCode(codes []tierCode) ([]*tierFunc, bool) {
+// their code found by address, unless the module is deleted. With entries, codes are their functions'
+// entries, so calls between them go straight to each other's new code rather than through the redirect
+// of the code they replace; an OSR entry is not where a call to its function goes.
+func (cm *compiledModule) mapTierCode(codes []tierCode, entries bool) ([]*tierFunc, bool) {
 	if len(codes) == 0 {
 		return nil, false
 	}
@@ -352,11 +373,24 @@ func (cm *compiledModule) mapTierCode(codes []tierCode) ([]*tierFunc, bool) {
 	}
 	base := uintptr(unsafe.Pointer(&segment[0]))
 	importedFns := int(module.ImportFunctionCount)
+	var batch map[int]uintptr
+	if entries {
+		batch = make(map[int]uintptr, len(codes))
+		for k, c := range codes {
+			batch[int(c.index)] = base + uintptr(ats[k])
+		}
+	}
 	for k, c := range codes {
 		copy(segment[ats[k]:], c.body)
 		for _, r := range c.rels {
 			at := ats[k] + int(r.Offset)
-			target := cm.tierCallTarget(int(r.FuncRef) - importedFns)
+			callee := int(r.FuncRef) - importedFns
+			target, ok := batch[callee]
+			if ok {
+				tierDirect.Add(1)
+			} else {
+				target = cm.tierCallTarget(callee)
+			}
 			if !tierPatchCall(segment[at:], base+uintptr(at), target, r.IsTailCall) {
 				tierVeneer(segment[veneers:], target)
 				if !tierPatchCall(segment[at:], base+uintptr(at), base+uintptr(veneers), r.IsTailCall) {

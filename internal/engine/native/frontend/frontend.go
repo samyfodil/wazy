@@ -623,18 +623,14 @@ func (c *Compiler) LowerToSSA() {
 // locals read from the execution context's OSR buffer, one in each 8 bytes, where the one-pass code
 // running the loop left them. The function keeps its signature, but takes nothing from its params.
 //
-// The loops are lowered as they are written, with nothing that restructures one: the entry needs the
-// header the one-pass code numbered.
+// Loops are numbered as they are written, each once: an unrolled loop holds no other (see notSimple), so
+// lowering its body again numbers none twice.
 func (c *Compiler) SetOSRLoop(loop int) { c.osrLoop = loop }
 
 // lowerOSREntry lowers the function as an OSR entry: see SetOSRLoop. The entry block reads the locals and,
 // once the loop is lowered, jumps to its header; the function's start is a block nothing reaches.
 func (c *Compiler) lowerOSREntry() {
 	builder := c.ssaBuilder
-	vecMap, unroll := c.vecMap, c.unrollLoops
-	c.vecMap, c.unrollLoops = false, false
-	defer func() { c.vecMap, c.unrollLoops = vecMap, unroll }()
-
 	entry := builder.AllocateBasicBlock()
 	builder.SetCurrentBlock(entry)
 	c.execCtxPtrValue = entry.AddParam(builder, executionContextPtrTyp)

@@ -40,4 +40,49 @@
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br_if $l (i32.lt_u (local.get $i) (local.get $n)))
         (local.get $i))))
+;; A small loop with no counter, which the optimizer unrolls, in one that calls it often: the inner
+  ;; one runs out of budget, so the OSR entry starts in an unrolled loop.
+  (func (export "unrolled") (param $n i32) (result i64)
+    (local $i i32) (local $x i32) (local $s i64)
+    (loop $outer
+      (local.set $x (i32.or (i32.mul (local.get $i) (i32.const -1640531535)) (i32.const 1)))
+      (loop $inner
+        (local.set $s (i64.add (local.get $s) (i64.extend_i32_u (local.get $x))))
+        (br_if $inner (local.tee $x (i32.shr_u (local.get $x) (i32.const 1)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $outer (i32.lt_u (local.get $i) (local.get $n))))
+    (local.get $s))
+  ;; A popcount loop, which the optimizer lowers as no loop, ahead of the long one: it still counts, so
+  ;; the long one keeps the number the one-pass code gave it.
+  (func (export "afterpop") (param $n i32) (result i64)
+    (local $i i32) (local $x i32) (local $c i32) (local $s i64)
+    (local.set $x (local.get $n))
+    (loop $pop
+      (local.set $c (i32.add (local.get $c) (i32.const 1)))
+      (local.set $x (i32.and (local.get $x) (i32.add (local.get $x) (i32.const -1))))
+      (br_if $pop (local.get $x)))
+    (loop $l
+      (local.set $s (i64.add (local.get $s) (i64.extend_i32_u (i32.mul (local.get $i) (local.get $c)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (local.get $n))))
+    (local.get $s))
+  ;; A map over memory, which the optimizer turns into vector code, run again and again: the OSR entry
+  ;; starts in its scalar loop, and the rounds after go through the vector one.
+  (func (export "vecmap") (param $n i32) (result i32)
+    (local $i i32) (local $r i32) (local $sum i32)
+    (loop $rep
+      (local.set $i (i32.const 0))
+      (loop $map
+        (i32.store offset=8192 (i32.shl (local.get $i) (i32.const 2))
+          (i32.add (i32.mul (i32.load offset=8192 (i32.shl (local.get $i) (i32.const 2))) (i32.const 3)) (i32.const 1)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $map (i32.lt_u (local.get $i) (i32.const 1000))))
+      (local.set $r (i32.add (local.get $r) (i32.const 1)))
+      (br_if $rep (i32.lt_u (local.get $r) (local.get $n))))
+    (local.set $i (i32.const 0))
+    (loop $s
+      (local.set $sum (i32.add (local.get $sum) (i32.load offset=8192 (i32.shl (local.get $i) (i32.const 2)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $s (i32.lt_u (local.get $i) (i32.const 1000))))
+    (local.get $sum))
 )

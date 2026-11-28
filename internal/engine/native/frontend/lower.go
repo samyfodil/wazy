@@ -1471,7 +1471,8 @@ func (c *Compiler) lowerCurrentOpcode() {
 			loopIndex = c.loopsSeen
 			c.loopsSeen++
 		}
-		if !state.unreachable && c.inlinedCallee == 0 && c.osrLoop < 0 && c.lowerPopcountLoop() {
+		// The popcount loop gives way to an instruction, so an OSR entry cannot start in it.
+		if !state.unreachable && c.inlinedCallee == 0 && (c.osrLoop < 0 || loopIndex != c.osrLoop) && c.lowerPopcountLoop() {
 			break
 		}
 		loopStart := state.pc
