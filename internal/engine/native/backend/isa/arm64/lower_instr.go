@@ -1826,9 +1826,7 @@ func (m *machine) lowerBitcast(instr *ssa.Instruction) {
 		}
 		m.insert(mov)
 	default: // Float to Float, or vector to vector:
-		// Both ends live in a vector register, so this is a copy as well: MOV Vd.16B,
-		// Vn.16B (ORR (vector, register) with Q=1) for the full 128 bits, or MOV Vd.8B,
-		// Vn.8B (Q=0, which zeroes the upper half) for anything that fits in 64 bits.
+		// Both ends live in a vector register, so this is a copy as well: MOV Vd.16B, Vn.16B.
 		mov := m.allocateInstr()
 		if dstType.Bits() == 128 {
 			mov.asFpuMov128(rd, rn.nr())

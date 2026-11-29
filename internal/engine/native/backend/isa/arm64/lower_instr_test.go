@@ -363,7 +363,7 @@ func TestMachine_InsertMove(t *testing.T) {
 			name:        "float",
 			src:         regalloc.VReg(1).SetRegType(regalloc.RegTypeFloat),
 			dst:         regalloc.VReg(2).SetRegType(regalloc.RegTypeFloat),
-			instruction: "mov v1?.8b, v2?.8b",
+			instruction: "mov v1?.16b, v2?.16b",
 			typ:         ssa.TypeF64,
 		},
 		{
@@ -1017,9 +1017,9 @@ func TestMachine_lowerFcopysign(t *testing.T) {
 			exp: `
 movz w1?, #0x8000, lsl 16
 fmov s2?, w1?
-mov v6?.8b, v3?.8b
+mov v6?.16b, v3?.16b
 bit v6?.8b, v4?.8b, v2?.8b
-mov v5?.8b, v6?.8b
+mov v5?.16b, v6?.16b
 `,
 		},
 		{
@@ -1027,9 +1027,9 @@ mov v5?.8b, v6?.8b
 			exp: `
 movz x1?, #0x8000, lsl 48
 fmov d2?, x1?
-mov v6?.8b, v3?.8b
+mov v6?.16b, v3?.16b
 bit v6?.8b, v4?.8b, v2?.8b
-mov v5?.8b, v6?.8b
+mov v5?.16b, v6?.16b
 `,
 		},
 	} {

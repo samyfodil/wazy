@@ -248,11 +248,7 @@ func (i *instruction) encode(m *machine) {
 		// https://developer.arm.com/documentation/ddi0596/2021-12/SIMD-FP-Instructions/MOV--vector---Move-vector--an-alias-of-ORR--vector--register--
 		rd := regNumberInEncoding[i.rd.RealReg()]
 		rn := regNumberInEncoding[i.rn.realReg()]
-		var q uint32
-		if kind == fpuMov128 {
-			q = 0b1
-		}
-		c.Emit4Bytes(q<<30 | 0b1110101<<21 | rn<<16 | 0b000111<<10 | rn<<5 | rd)
+		c.Emit4Bytes(1<<30 | 0b1110101<<21 | rn<<16 | 0b000111<<10 | rn<<5 | rd)
 	case cSet:
 		c.Emit4Bytes(encodeConditionalSelect(
 			kind,

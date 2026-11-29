@@ -1364,11 +1364,7 @@ func (i *instruction) String() (str string) {
 			formatVRegSized(i.rn.nr(), size), i.rm.data,
 			i.u2&0b1111,
 			condFlag(i.u1))
-	case fpuMov64:
-		str = fmt.Sprintf("mov %s, %s",
-			formatVRegVec(i.rd, vecArrangement8B, vecIndexNone),
-			formatVRegVec(i.rn.nr(), vecArrangement8B, vecIndexNone))
-	case fpuMov128:
+	case fpuMov64, fpuMov128:
 		str = fmt.Sprintf("mov %s, %s",
 			formatVRegVec(i.rd, vecArrangement16B, vecIndexNone),
 			formatVRegVec(i.rn.nr(), vecArrangement16B, vecIndexNone))
@@ -1927,7 +1923,9 @@ const (
 	cCmpImm
 	// cCmpReg represents a conditional comparison of two registers.
 	cCmpReg
-	// fpuMov64 represents a FPU move. Distinct from a vector-register move; moving just 64 bits appears to be significantly faster.
+	// fpuMov64 represents a move of a scalar float. It copies the whole register as fpuMov128 does: Apple
+	// cores rename a 128-bit MOV away, while MOV Vd.8B and FMOV Dd cost three cycles of latency, and the
+	// bits above a scalar are don't-care (INS of lane 0 leaves them too).
 	fpuMov64
 	// fpuMov128 represents a vector register move.
 	fpuMov128

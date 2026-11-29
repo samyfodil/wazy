@@ -80,7 +80,7 @@ L0 (SSA Block: blk0):
 	fcsel s8, s0, s1, gt
 	fcmp s0, s1
 	fcsel d1, d2, d3, ne
-	mov v0.8b, v8.8b
+	mov v0.16b, v8.16b
 	add sp, sp, #0x10
 	ldr x30, [sp], #0x10
 	ret
@@ -92,10 +92,10 @@ L0 (SSA Block: blk0):
 L0 (SSA Block: blk0):
 	movz x134?, #0x4050, lsl 48
 	fmov d133?, x134?
-	mov v1.8b, v133?.8b
+	mov v1.16b, v133?.16b
 	movz w135?, #0x4200, lsl 16
 	fmov s132?, w135?
-	mov v0.8b, v132?.8b
+	mov v0.16b, v132?.16b
 	orr x131?, xzr, #0x2
 	mov x1, x131?
 	orr w130?, wzr, #0x1
@@ -144,8 +144,8 @@ L0 (SSA Block: blk0):
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
 	mov x130?, x2
-	mov v131?.8b, v0.8b
-	mov v132?.8b, v1.8b
+	mov v131?.16b, v0.16b
+	mov v132?.16b, v1.16b
 	add x133?, x130?, x130?
 	sub x134?, x133?, x130?
 	fadd s135?, s131?, s131?
@@ -160,8 +160,8 @@ L0 (SSA Block: blk0):
 	fdiv d144?, d143?, d132?
 	fmax d145?, d144?, d132?
 	fmin d146?, d145?, d132?
-	mov v1.8b, v146?.8b
-	mov v0.8b, v140?.8b
+	mov v1.16b, v146?.16b
+	mov v0.16b, v140?.16b
 	mov x0, x134?
 	ret
 `,
@@ -1088,24 +1088,24 @@ L0 (SSA Block: blk0):
 L0 (SSA Block: blk0):
 	mov x128?, x2
 	mov x129?, x3
-	mov v130?.8b, v0.8b
-	mov v131?.8b, v1.8b
+	mov v130?.16b, v0.16b
+	mov v131?.16b, v1.16b
 	mov x2, x128?
 	mov x3, x129?
-	mov v0.8b, v130?.8b
-	mov v1.8b, v131?.8b
+	mov v0.16b, v130?.16b
+	mov v1.16b, v131?.16b
 	mov x4, x128?
 	mov x5, x129?
-	mov v2.8b, v130?.8b
-	mov v3.8b, v131?.8b
+	mov v2.16b, v130?.16b
+	mov v3.16b, v131?.16b
 	mov x6, x128?
 	mov x7, x129?
-	mov v4.8b, v130?.8b
-	mov v5.8b, v131?.8b
+	mov v4.16b, v130?.16b
+	mov v5.16b, v131?.16b
 	str w128?, [sp, #-0xd0]
 	str x129?, [sp, #-0xc8]
-	mov v6.8b, v130?.8b
-	mov v7.8b, v131?.8b
+	mov v6.16b, v130?.16b
+	mov v7.16b, v131?.16b
 	str w128?, [sp, #-0xc0]
 	str x129?, [sp, #-0xb8]
 	str s130?, [sp, #-0xb0]
@@ -1194,29 +1194,29 @@ L0 (SSA Block: blk0):
 L0 (SSA Block: blk0):
 	mov x128?, x2
 	mov x129?, x3
-	mov v130?.8b, v0.8b
-	mov v131?.8b, v1.8b
+	mov v130?.16b, v0.16b
+	mov v131?.16b, v1.16b
 	mov x2, x128?
 	mov x3, x129?
-	mov v0.8b, v130?.8b
-	mov v1.8b, v131?.8b
+	mov v0.16b, v130?.16b
+	mov v1.16b, v131?.16b
 	bl f1
 	mov x132?, x0
 	mov x133?, x1
-	mov v134?.8b, v0.8b
-	mov v135?.8b, v1.8b
+	mov v134?.16b, v0.16b
+	mov v135?.16b, v1.16b
 	mov x136?, x2
 	mov x137?, x3
-	mov v138?.8b, v2.8b
-	mov v139?.8b, v3.8b
+	mov v138?.16b, v2.16b
+	mov v139?.16b, v3.16b
 	mov x140?, x4
 	mov x141?, x5
-	mov v142?.8b, v4.8b
-	mov v143?.8b, v5.8b
+	mov v142?.16b, v4.16b
+	mov v143?.16b, v5.16b
 	mov x144?, x6
 	mov x145?, x7
-	mov v146?.8b, v6.8b
-	mov v147?.8b, v7.8b
+	mov v146?.16b, v6.16b
+	mov v147?.16b, v7.16b
 	ldr w148?, [sp, #-0xc0]
 	ldr x149?, [sp, #-0xb8]
 	ldr s150?, [sp, #-0xb0]
@@ -1265,20 +1265,20 @@ L0 (SSA Block: blk0):
 	str s150?, [#ret_space, #0x10]
 	str x149?, [#ret_space, #0x8]
 	str w148?, [#ret_space, #0x0]
-	mov v7.8b, v147?.8b
-	mov v6.8b, v146?.8b
+	mov v7.16b, v147?.16b
+	mov v6.16b, v146?.16b
 	mov x7, x145?
 	mov x6, x144?
-	mov v5.8b, v143?.8b
-	mov v4.8b, v142?.8b
+	mov v5.16b, v143?.16b
+	mov v4.16b, v142?.16b
 	mov x5, x141?
 	mov x4, x140?
-	mov v3.8b, v139?.8b
-	mov v2.8b, v138?.8b
+	mov v3.16b, v139?.16b
+	mov v2.16b, v138?.16b
 	mov x3, x137?
 	mov x2, x136?
-	mov v1.8b, v135?.8b
-	mov v0.8b, v134?.8b
+	mov v1.16b, v135?.16b
+	mov v0.16b, v134?.16b
 	mov x1, x133?
 	mov x0, x132?
 	ret
@@ -1629,7 +1629,7 @@ L0 (SSA Block: blk0):
 			afterLoweringARM64: `
 L0 (SSA Block: blk0):
 	mov x130?, x2
-	mov v131?.8b, v0.8b
+	mov v131?.16b, v0.16b
 	movz w213?, #0xd2, lsl 0
 	madd w133?, w130?, w213?, wzr
 	fmov s212?, #1
@@ -1691,7 +1691,7 @@ L0 (SSA Block: blk0):
 	fadd s190?, s139?, s189?
 	fadd s191?, s137?, s190?
 	fadd s192?, s135?, s191?
-	mov v0.8b, v192?.8b
+	mov v0.16b, v192?.16b
 	mov x0, x133?
 	ret
 `,
@@ -2041,12 +2041,12 @@ L0 (SSA Block: blk0):
 	ldr x133?, [x23, #0x20]
 	ldr s134?, [x23, #0x30]
 	ldr d135?, [x23, #0x40]
-	mov v3.8b, v135?.8b
-	mov v2.8b, v134?.8b
+	mov v3.16b, v135?.16b
+	mov v2.16b, v134?.16b
 	mov x3, x133?
 	mov x2, x132?
-	mov v1.8b, v131?.8b
-	mov v0.8b, v130?.8b
+	mov v1.16b, v131?.16b
+	mov v0.16b, v130?.16b
 	mov x1, x129?
 	mov x0, x128?
 	ret

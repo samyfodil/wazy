@@ -67,8 +67,7 @@ func TestMachine_LowerInstr_Ireduce(t *testing.T) {
 //
 // Expected instructions from the Arm ARM: MOV (register) is ORR Xd, XZR, Xm /
 // ORR Wd, WZR, Wm for the general registers, and MOV (vector) is ORR
-// Vd.<T>, Vn.<T>, Vn.<T> with T = 16B (Q=1, all 128 bits) or 8B (Q=0, which
-// zeroes the upper half), so anything at most 64 bits wide uses the .8b form.
+// Vd.16B, Vn.16B, Vn.16B for every float or vector width: see fpuMov64.
 func TestMachine_lowerBitcast_sameRegisterClass(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -81,8 +80,8 @@ func TestMachine_lowerBitcast_sameRegisterClass(t *testing.T) {
 		{name: "i32 to i32", src: ssa.TypeI32, dst: ssa.TypeI32, exp: "mov w2?, w1?"},
 		{name: "i64 to i32", src: ssa.TypeI64, dst: ssa.TypeI32, exp: "mov w2?, w1?"},
 		// Float to Float / vector to vector.
-		{name: "f64 to f64", src: ssa.TypeF64, dst: ssa.TypeF64, float: true, exp: "mov v2?.8b, v1?.8b"},
-		{name: "f32 to f32", src: ssa.TypeF32, dst: ssa.TypeF32, float: true, exp: "mov v2?.8b, v1?.8b"},
+		{name: "f64 to f64", src: ssa.TypeF64, dst: ssa.TypeF64, float: true, exp: "mov v2?.16b, v1?.16b"},
+		{name: "f32 to f32", src: ssa.TypeF32, dst: ssa.TypeF32, float: true, exp: "mov v2?.16b, v1?.16b"},
 		{name: "v128 to v128", src: ssa.TypeV128, dst: ssa.TypeV128, float: true, exp: "mov v2?.16b, v1?.16b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

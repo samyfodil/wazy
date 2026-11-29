@@ -49,5 +49,5 @@ func TestAbiImpl_callerGenVRegToFunctionArg_constant_inlining(t *testing.T) {
 	require.Equal(t, `movz x100?, #0xa, lsl 0
 mov x0, x100?
 ldr d50?, L0 ;; pooled const 40091eb851eb851f 0000000000000000
-mov v0.8b, v50?.8b`, formatEmittedInstructionsInCurrentBlock(m))
+mov v0.16b, v50?.16b`, formatEmittedInstructionsInCurrentBlock(m))
 }
