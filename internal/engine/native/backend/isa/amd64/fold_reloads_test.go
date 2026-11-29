@@ -121,6 +121,65 @@ func TestMachine_foldReloads(t *testing.T) {
 			},
 			exp: "movss 8(%rsp), %xmm1\nvaddss %xmm1, %xmm1, %xmm1",
 		},
+		{
+			name: "copied elsewhere",
+			setup: func(m *machine, slot func(uint32) operand) []*instruction {
+				return []*instruction{
+					m.allocateInstr().asMov64MR(slot(104), r12VReg),
+					m.allocateInstr().asMovRR(r12VReg, r15VReg, true),
+					m.allocateInstr().asAluRmiR(aluRmiROpcodeMul, slot(200), r15VReg, true),
+					m.allocateInstr().asImm(r12VReg, 1, true),
+				}
+			},
+			exp: "movq 104(%rsp), %r15\nimul 200(%rsp), %r15\nmovabsq $1, %r12",
+		},
+		{
+			name: "copied elsewhere, then folded there",
+			setup: func(m *machine, slot func(uint32) operand) []*instruction {
+				return []*instruction{
+					m.allocateInstr().asMovzxRmR(extModeLQ, slot(16), rcxVReg),
+					m.allocateInstr().asMovRR(rcxVReg, rdxVReg, false),
+					m.allocateInstr().asAluRmiR(aluRmiROpcodeAdd, newOperandReg(rdxVReg), raxVReg, false),
+					m.allocateInstr().asImm(rcxVReg, 1, false),
+					m.allocateInstr().asImm(rdxVReg, 1, false),
+				}
+			},
+			exp: "add 16(%rsp), %eax\nmovl $1, %ecx\nmovl $1, %edx",
+		},
+		{
+			name: "low half of a 64-bit slot copied",
+			setup: func(m *machine, slot func(uint32) operand) []*instruction {
+				return []*instruction{
+					m.allocateInstr().asMov64MR(slot(24), rcxVReg),
+					m.allocateInstr().asMovRR(rcxVReg, rdxVReg, false),
+					m.allocateInstr().asImm(rcxVReg, 1, false),
+				}
+			},
+			exp: "movzx.lq 24(%rsp), %rdx\nmovl $1, %ecx",
+		},
+		{
+			name: "copied and read after",
+			setup: func(m *machine, slot func(uint32) operand) []*instruction {
+				return []*instruction{
+					m.allocateInstr().asMov64MR(slot(24), rcxVReg),
+					m.allocateInstr().asMovRR(rcxVReg, rdxVReg, true),
+					m.allocateInstr().asAluRmiR(aluRmiROpcodeAdd, newOperandReg(rcxVReg), raxVReg, true),
+					m.allocateInstr().asImm(rcxVReg, 1, true),
+				}
+			},
+			exp: "movq 24(%rsp), %rcx\nmovq %rcx, %rdx\nadd %rcx, %rax\nmovabsq $1, %rcx",
+		},
+		{
+			name: "scalar float copied elsewhere",
+			setup: func(m *machine, slot func(uint32) operand) []*instruction {
+				return []*instruction{
+					m.allocateInstr().asXmmUnaryRmR(sseOpcodeMovsd, slot(8), xmm1VReg),
+					m.allocateInstr().asXmmUnaryRmR(sseOpcodeMovapd, newOperandReg(xmm1VReg), xmm2VReg),
+					m.allocateInstr().asXmmUnaryRmR(sseOpcodeMovsd, slot(40), xmm1VReg),
+				}
+			},
+			exp: "movsd 8(%rsp), %xmm2\nmovsd 40(%rsp), %xmm1",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, m := newSetupWithMockContext()
