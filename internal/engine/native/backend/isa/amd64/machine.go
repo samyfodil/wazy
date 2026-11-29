@@ -243,7 +243,7 @@ type preemptIsland struct {
 // itself is materialized by emitTrapIslands after register allocation.
 func (m *machine) getOrCreateTrapIsland(code nativeapi.ExitCode) label {
 	for _, ti := range m.trapIslands {
-		if ti.code == code {
+		if ti.code == code && !ti.src.Valid() {
 			return ti.l
 		}
 	}
@@ -1286,15 +1286,8 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 		execCtx, code := instr.ExitWithCodeData()
 		m.lowerExitWithCode(m.c.VRegOf(execCtx), code)
 	case ssa.OpcodeExitIfTrueWithCode:
-		execCtx, c, code := instr.ExitIfTrueWithCodeData()
-		if instr.SourceOffset().Valid() {
-			// When source offset info is tracked (debug info), keep the exit
-			// sequence inline so the recorded trap address maps back to this
-			// specific site.
-			m.lowerExitIfTrueWithCode(m.c.VRegOf(execCtx), c, code)
-		} else {
-			m.lowerExitIfTrueWithCodeShared(c, code)
-		}
+		_, c, code := instr.ExitIfTrueWithCodeData()
+		m.lowerExitIfTrueWithCodeShared(c, code, instr.SourceOffset())
 	case ssa.OpcodeLoad:
 		ptr, offset, typ := instr.LoadData()
 		dst := m.c.VRegOf(instr.Return())
@@ -1988,30 +1981,14 @@ func (m *machine) lowerTrapCondToFlag(condDef backend.SSAValueDefinition) cond {
 	return condFromSSAIntCmpCond(c)
 }
 
-func (m *machine) lowerExitIfTrueWithCode(execCtx regalloc.VReg, cond ssa.Value, code nativeapi.ExitCode) {
-	condDef := m.c.ValueDefinition(cond)
-
-	// We need to copy the execution context to a temp register, because if it's spilled,
-	// it might end up being reloaded inside the exiting branch. A pinned one is never spilled.
-	execCtxTmp := execCtx
-	if execCtx != execCtxArgVReg {
-		execCtxTmp = m.copyToTmp(execCtx)
-	}
-
-	trapCond := m.lowerTrapCondToFlag(condDef)
-
-	jmpIf := m.allocateInstr()
-	m.insert(jmpIf)
-	l := m.lowerExitWithCode(execCtxTmp, code)
-	jmpIf.asJmpIf(trapCond.invert(), newOperandLabel(l))
-}
-
 // lowerExitIfTrueWithCodeShared lowers a conditional trap by branching to a
 // per-function trap island shared by all sites trapping with the same exit
 // code, instead of inlining the whole exit sequence at each site. The hot
 // path falls through (the branch is taken only when trapping), and the
 // island is materialized once, after register allocation, by emitTrapIslands.
-func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.ExitCode) {
+// A site whose source offset is tracked (debug info) gets an island of its own,
+// so that the recorded trap address still maps back to it.
+func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.ExitCode, src ssa.SourceOffset) {
 	condDef := m.c.ValueDefinition(cond)
 
 	// No per-site exec-context save: the island reloads execCtx from the
@@ -2023,7 +2000,13 @@ func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.E
 	trapCond := m.lowerTrapCondToFlag(condDef)
 
 	jmpIf := m.allocateInstr()
-	jmpIf.asJmpIf(trapCond, newOperandLabel(m.getOrCreateTrapIsland(code)))
+	var island label
+	if src.Valid() {
+		island = m.newTrapIsland(code, src)
+	} else {
+		island = m.getOrCreateTrapIsland(code)
+	}
+	jmpIf.asJmpIf(trapCond, newOperandLabel(island))
 	m.insert(jmpIf)
 }
 

@@ -433,7 +433,7 @@ type preemptIsland struct {
 // itself is materialized by emitTrapIslands after register allocation.
 func (m *machine) getOrCreateTrapIsland(code nativeapi.ExitCode) label {
 	for _, ti := range m.trapIslands {
-		if ti.code == code {
+		if ti.code == code && !ti.src.Valid() {
 			return ti.l
 		}
 	}

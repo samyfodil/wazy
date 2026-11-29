@@ -483,15 +483,8 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 		execCtx, code := instr.ExitWithCodeData()
 		m.lowerExitWithCode(m.compiler.VRegOf(execCtx), code)
 	case ssa.OpcodeExitIfTrueWithCode:
-		execCtx, c, code := instr.ExitIfTrueWithCodeData()
-		if instr.SourceOffset().Valid() {
-			// When source offset info is tracked (debug info), keep the exit
-			// sequence inline so the recorded trap address maps back to this
-			// specific site.
-			m.lowerExitIfTrueWithCode(m.compiler.VRegOf(execCtx), c, code)
-		} else {
-			m.lowerExitIfTrueWithCodeShared(c, code)
-		}
+		_, c, code := instr.ExitIfTrueWithCodeData()
+		m.lowerExitIfTrueWithCodeShared(c, code, instr.SourceOffset())
 	case ssa.OpcodeStore, ssa.OpcodeIstore8, ssa.OpcodeIstore16, ssa.OpcodeIstore32:
 		m.lowerStore(instr)
 	case ssa.OpcodeLoad:
@@ -2947,34 +2940,25 @@ func invertTrapCond(c cond) cond {
 	}
 }
 
-func (m *machine) lowerExitIfTrueWithCode(execCtxVReg regalloc.VReg, cond ssa.Value, code nativeapi.ExitCode) {
-	condDef := m.compiler.ValueDefinition(cond)
-	trapCond := m.lowerTrapCond(condDef)
-
-	// We need to copy the execution context to a temp register, because if it's spilled,
-	// it might end up being reloaded inside the exiting branch.
-	execCtxTmp := m.copyToTmp(execCtxVReg)
-
-	// We have to skip the entire exit sequence if the condition is false.
-	cbr := m.allocateInstr()
-	m.insert(cbr)
-	m.lowerExitWithCode(execCtxTmp, code)
-	// conditional branch target is after exit.
-	l := m.insertBrTargetLabel()
-	cbr.asCondBr(invertTrapCond(trapCond), l, false /* ignored */)
-}
-
 // lowerExitIfTrueWithCodeShared lowers a conditional trap by branching to a
 // per-function trap island shared by all sites trapping with the same exit
 // code, instead of inlining the whole exit sequence at each site. The hot
 // path falls through (the branch is taken only when trapping), and the
 // island is materialized once, after register allocation, by emitTrapIslands.
-func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.ExitCode) {
+// A site whose source offset is tracked (debug info) gets an island of its own,
+// so that the recorded trap address still maps back to it.
+func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.ExitCode, src ssa.SourceOffset) {
 	condDef := m.compiler.ValueDefinition(cond)
 	trapCond := m.lowerTrapCond(condDef)
 
+	var island label
+	if src.Valid() {
+		island = m.newTrapIsland(code, src)
+	} else {
+		island = m.getOrCreateTrapIsland(code)
+	}
 	cbr := m.allocateInstr()
-	cbr.asCondBr(trapCond, m.getOrCreateTrapIsland(code), false /* ignored */)
+	cbr.asCondBr(trapCond, island, false /* ignored */)
 	m.insert(cbr)
 }
 

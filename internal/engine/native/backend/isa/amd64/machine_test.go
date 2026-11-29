@@ -303,38 +303,33 @@ L2:
 `, m.Format())
 }
 
-// The exit takes a copy of the execution context, which a reload cannot put in the exiting branch, but
-// not of the pinned one, which is never spilled.
-func TestMachine_lowerExitIfTrueWithCode(t *testing.T) {
-	exit := func(execCtx string) string {
-		return strings.ReplaceAll(`
+// A trap whose source offset is tracked branches to an island of its own, so that its address maps back
+// to it; the others share one per exit code.
+func TestMachine_lowerExitIfTrueWithCodeShared(t *testing.T) {
+	ctx, b, m := newSetupWithMockContext()
+	m.nextLabel = 1
+	p := b.CurrentBlock().AddParam(b, ssa.TypeI32)
+	ctx.vRegMap[p] = raxVReg
+	for _, src := range []ssa.SourceOffset{10, 20, ssa.SourceOffsetUnknown, ssa.SourceOffsetUnknown} {
+		m.lowerExitIfTrueWithCodeShared(p, nativeapi.ExitCodeUnreachable, src)
+	}
+	m.FlushPendingInstructions()
+	m.rootInstr = m.perBlockHead
+	require.Equal(t, `
 	testl %eax, %eax
-	jz L2
-	mov.q %rsp, 56(CTX)
-	mov.q %rbp, 640(CTX)
-	movl $3, %ebp
-	mov.l %rbp, (CTX)
-L1:
-	lea L1, %rbp
-	mov.q %rbp, 48(CTX)
-	exit_sequence CTX
-L2:
-`, "CTX", execCtx)
-	}
-	for _, pinned := range []bool{false, true} {
-		ctx, b, m := newSetupWithMockContext()
-		m.nextLabel = 1
-		p := b.CurrentBlock().AddParam(b, ssa.TypeI32)
-		ctx.vRegMap[p] = raxVReg
-		execCtx, exp := execCtxArgVReg, exit("%r15")
-		if !pinned {
-			execCtx, exp = ctx.AllocateVReg(ssa.TypeI64), "\n\tmovq %r1?, %r2?"+exit("%r2?")
-		}
-		m.lowerExitIfTrueWithCode(execCtx, p, nativeapi.ExitCodeUnreachable)
-		m.FlushPendingInstructions()
-		m.rootInstr = m.perBlockHead
-		require.Equal(t, exp, m.Format(), pinned)
-	}
+	jnz L1
+	testl %eax, %eax
+	jnz L2
+	testl %eax, %eax
+	jnz L3
+	testl %eax, %eax
+	jnz L3
+`, m.Format())
+	require.Equal(t, []trapIsland{
+		{code: nativeapi.ExitCodeUnreachable, l: 1, src: 10},
+		{code: nativeapi.ExitCodeUnreachable, l: 2, src: 20},
+		{code: nativeapi.ExitCodeUnreachable, l: 3, src: ssa.SourceOffsetUnknown},
+	}, m.trapIslands)
 }
 
 // A yield, keeping 32 bytes below the frame, leaves a function that makes no call

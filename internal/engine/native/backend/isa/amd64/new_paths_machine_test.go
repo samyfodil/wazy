@@ -403,9 +403,10 @@ func TestMachine_LowerInstr_exitIfTrueWithCode_sourceOffset(t *testing.T) {
 		require.False(t, strings.Contains(formatEmittedInstructionsInCurrentBlock(m), "exit_sequence"))
 	})
 
-	t.Run("source offset keeps the sequence inline", func(t *testing.T) {
+	t.Run("source offset gets an island of its own", func(t *testing.T) {
 		m := lower(t, ssa.SourceOffset(0x1234))
-		require.Zero(t, len(m.trapIslands))
-		require.True(t, strings.Contains(formatEmittedInstructionsInCurrentBlock(m), "exit_sequence"))
+		require.Equal(t, 1, len(m.trapIslands))
+		require.Equal(t, ssa.SourceOffset(0x1234), m.trapIslands[0].src)
+		require.False(t, strings.Contains(formatEmittedInstructionsInCurrentBlock(m), "exit_sequence"))
 	})
 }
