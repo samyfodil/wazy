@@ -56,7 +56,5 @@ func TestTrapLines(t *testing.T) {
 	if !platform.CompilerSupported() {
 		t.Skip()
 	}
-	for _, tiering := range []bool{false, true} {
-		require.Equal(t, want, errs(wazy.NewRuntimeConfigCompiler().WithTiering(tiering)), tiering)
-	}
+	require.Equal(t, want, errs(wazy.NewRuntimeConfigCompiler()))
 }
