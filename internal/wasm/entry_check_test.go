@@ -33,7 +33,8 @@ func solveCallWork(imports uint32, sizes []uint32, calls [][2]uint32, indirect [
 	for _, r := range referenced {
 		refs[r] = struct{}{}
 	}
-	return b.solve(refs)
+	needs, work, _ := b.solve(refs)
+	return needs, work
 }
 
 func TestEntryCheckBuilder(t *testing.T) {
@@ -56,7 +57,7 @@ func TestEntryCheckBuilder(t *testing.T) {
 		// As "recursion through an indirect call", but the call checks first.
 		b := &entryCheckBuilder{size: []uint32{small, small}, indirect: make([]uint32, 2), unbounded: make([]bool, 2), foreign: true}
 		b.callIndirect(0)
-		needs, work := b.solve(map[Index]struct{}{0: {}})
+		needs, work, _ := b.solve(map[Index]struct{}{0: {}})
 		require.Equal(t, []bool{false, false}, needs)
 		require.Equal(t, []uint32{0, small}, work)
 	})
@@ -172,6 +173,37 @@ func TestCallWork(t *testing.T) {
 		_, work := solveCallWork(0, []uint32{1, PreemptBudget/2 + 1}, [][2]uint32{{0, 1}, {0, 1}}, nil, nil, nil)
 		require.Equal(t, []uint32{0, PreemptBudget/2 + 1}, work)
 	})
+}
+
+// An entry check reports the work it bounds: a recursive function's, its own body; one checked to keep a
+// caller's calls within PreemptBudget, more than half of it, since its caller makes at least two such calls.
+func TestEntryCheckWork(t *testing.T) {
+	b := &entryCheckBuilder{size: []uint32{100, 7}, indirect: make([]uint32, 2), unbounded: make([]bool, 2)}
+	b.call(0, 0)
+	b.call(0, 1)
+	_, _, checked := b.solve(nil)
+	require.Equal(t, []uint32{107, 0}, checked)
+
+	// f_i calls f_{i+1} twice: a call tree of 2^29 calls.
+	const n = 30
+	sizes := make([]uint32, n)
+	b = &entryCheckBuilder{size: sizes, indirect: make([]uint32, n), unbounded: make([]bool, n)}
+	for i := range n - 1 {
+		sizes[i] = 5
+		b.call(Index(i), Index(i+1))
+		b.call(Index(i), Index(i+1))
+	}
+	sizes[n-1] = 2
+	needs, _, checked := b.solve(nil)
+	var count int
+	for i, w := range checked {
+		require.Equal(t, needs[i], w != 0, "f%d", i)
+		if needs[i] {
+			count++
+			require.True(t, w > PreemptBudget/2 && w <= 5+PreemptBudget, "f%d: %d", i, w)
+		}
+	}
+	require.True(t, count > 0)
 }
 
 func TestTarjan(t *testing.T) {
