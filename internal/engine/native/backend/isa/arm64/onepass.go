@@ -327,9 +327,17 @@ func (o *onePass) newSlot() int64 {
 
 // load emits a load of size bits from base+off into dst, off a multiple of the size.
 func (o *onePass) load(dst regalloc.VReg, base regalloc.VReg, off int64, bits byte) {
-	a := o.m.amodePool.Allocate()
-	*a = addressMode{kind: addressModeKindRegUnsignedImm12, rn: base, imm: off}
-	o.loadMode(dst, a, bits)
+	o.loadMode(dst, o.offset(base, off, bits), bits)
+}
+
+// offset returns the addressing mode for an access of size bits at base+off. An offset too far for an
+// immediate, a frame slot's in a function of thousands of them, goes in tmpRegVReg, which nothing holds
+// across a load or a store.
+func (o *onePass) offset(base regalloc.VReg, off int64, bits byte) *addressMode {
+	o.lowering()
+	a := o.m.resolveAddressModeForOffset(off, bits, base, true)
+	o.flushPending()
+	return a
 }
 
 // loadMode emits a load of size bits from a into dst, an integer or a float register.
@@ -344,8 +352,7 @@ func (o *onePass) loadMode(dst regalloc.VReg, a *addressMode, bits byte) {
 }
 
 func (o *onePass) store(src regalloc.VReg, base regalloc.VReg, off int64, bits byte) {
-	a := o.m.amodePool.Allocate()
-	*a = addressMode{kind: addressModeKindRegUnsignedImm12, rn: base, imm: off}
+	a := o.offset(base, off, bits)
 	i := o.m.allocateInstr()
 	i.asStore(operandNR(src), a, bits)
 	o.emit(i)
@@ -712,8 +719,9 @@ func (o *onePass) assignLocals() {
 		arg := &abi.Args[2+i]
 		l := &o.locals[i]
 		if arg.Kind == backend.ABIArgKindStack {
-			// Above the return address, at an offset the frame decides: see LowerParams.
-			dst := tmpRegVReg
+			// Above the return address, at an offset the frame decides: see LowerParams. Not through
+			// tmpRegVReg, which a store to a far slot takes.
+			dst := opScratch
 			if l.fp {
 				dst = opFScratch
 			}
@@ -1285,8 +1293,10 @@ func (o *onePass) access(offset uint32, size int64, bits byte) (*addressMode, re
 	case offsetFitsInAddressModeKindRegSignedImm9(off):
 		*a = addressMode{kind: addressModeKindRegSignedImm9, rn: opScratch, imm: off}
 	default:
+		// Added in now: a spill before the access, to a far slot, takes tmpRegVReg.
 		o.constant(tmpRegVReg, off, true)
-		*a = addressMode{kind: addressModeKindRegReg, rn: opScratch, rm: tmpRegVReg, extOp: extendOpUXTX}
+		o.alu(aluOpAdd, opScratch, operandNR(opScratch), operandNR(tmpRegVReg), true)
+		*a = addressMode{kind: addressModeKindRegUnsignedImm12, rn: opScratch}
 	}
 	return a, regalloc.RealRegInvalid
 }

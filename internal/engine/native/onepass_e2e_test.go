@@ -604,3 +604,58 @@ func TestOnePassStackParamsInSlots(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(want), res[0])
 }
+
+// TestOnePassFarSlots runs a function with more locals than a load's immediate offset reaches the slots
+// of, as Zig's test runner has, and an access at an offset too far for one either.
+func TestOnePassFarSlots(t *testing.T) {
+	restore, ok := native.SetTierUpForTest(1 << 40)
+	if !ok {
+		t.Skip("no one-pass compiler on this architecture")
+	}
+	defer restore()
+
+	const locals, far, mid, zero = 5000, 4999, 4500, 4000
+	get := func(i uint32) []byte { return append([]byte{wasm.OpcodeLocalGet}, leb128.EncodeUint32(i)...) }
+	set := func(i uint32) []byte { return append([]byte{wasm.OpcodeLocalSet}, leb128.EncodeUint32(i)...) }
+	memarg := append([]byte{3}, leb128.EncodeUint32(40000)...)
+	var body []byte
+	add := func(b ...[]byte) {
+		for _, x := range b {
+			body = append(body, x...)
+		}
+	}
+	// far = 3x; mid = far+1; memory[zero+40000] = mid; the result is far + memory[zero+40000] + zero.
+	add(get(0), []byte{wasm.OpcodeI64Const, 3, wasm.OpcodeI64Mul}, set(far))
+	add(get(far), []byte{wasm.OpcodeI64Const, 1, wasm.OpcodeI64Add}, set(mid))
+	add(get(zero), []byte{wasm.OpcodeI32WrapI64}, get(mid), []byte{wasm.OpcodeI64Store}, memarg)
+	add(get(far), get(zero), []byte{wasm.OpcodeI32WrapI64, wasm.OpcodeI64Load}, memarg)
+	add([]byte{wasm.OpcodeI64Add}, get(zero), []byte{wasm.OpcodeI64Add, wasm.OpcodeEnd})
+
+	localTypes := make([]wasm.ValueType, locals-1)
+	for i := range localTypes {
+		localTypes[i] = wasm.ValueTypeI64
+	}
+	i64 := wasm.ValueTypeI64
+	m := &wasm.Module{
+		TypeSection:     []wasm.FunctionType{{Params: []wasm.ValueType{i64}, Results: []wasm.ValueType{i64}}},
+		FunctionSection: []wasm.Index{0},
+		MemorySection:   []wasm.Memory{{Min: 1}},
+		CodeSection:     []wasm.Code{{Body: body, LocalTypes: localTypes}},
+		ExportSection:   []wasm.Export{{Name: "f", Type: wasm.ExternTypeFunc, Index: 0}},
+	}
+
+	taken, _ := native.OnePassStats()
+	ctx := context.Background()
+	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	defer r.Close(ctx)
+	mod, err := r.Instantiate(ctx, binaryencoding.EncodeModule(m))
+	require.NoError(t, err)
+	now, _ := native.OnePassStats()
+	require.Equal(t, int64(1), now-taken)
+
+	for _, x := range []int64{1, -3, 1 << 40} {
+		res, err := mod.ExportedFunction("f").Call(ctx, uint64(x))
+		require.NoError(t, err)
+		require.Equal(t, uint64(6*x+1), res[0], "x=%d", x)
+	}
+}
