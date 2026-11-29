@@ -2832,6 +2832,9 @@ func (m *machine) Encode(ctx context.Context) (err error) {
 		switch p.instr.kind {
 		case jmp, jmpIf, lea, xmmUnaryRmR, xmmRmRVex:
 			target := p.instr.jmpLabel()
+			if p.instr.kind == jmp || p.instr.kind == jmpIf {
+				target = m.threadJump(target)
+			}
 			targetOffset := m.labelPositionPool.Get(int(target)).binaryOffset
 			imm32Offset := p.imm32Offset
 			jmpOffset := int32(targetOffset - (p.imm32Offset + 4)) // +4 because RIP points to the next instruction.
@@ -2841,7 +2844,7 @@ func (m *machine) Encode(ctx context.Context) (err error) {
 			// Each entry is the offset from the beginning of the jmpTableIsland instruction in 8 bytes.
 			targets := m.jmpTableTargets[p.instr.u1]
 			for i, l := range targets {
-				targetOffset := m.labelPositionPool.Get(int(l)).binaryOffset
+				targetOffset := m.labelPositionPool.Get(int(m.threadJump(label(l)))).binaryOffset
 				jmpOffset := targetOffset - tableBegin
 				binary.LittleEndian.PutUint64(buf[tableBegin+int64(i)*8:], uint64(jmpOffset))
 			}
@@ -2850,6 +2853,29 @@ func (m *machine) Encode(ctx context.Context) (err error) {
 		}
 	}
 	return
+}
+
+// threadJump returns where a jump to l can go instead: where l's block is only an unconditional jump,
+// such as the block a br_table's edge has to itself when it moves nothing, that jump's target.
+func (m *machine) threadJump(l label) label {
+	for range 4 {
+		if l == labelReturn || l == labelInvalid {
+			return l
+		}
+		pos := m.labelPositionPool.Get(int(l))
+		if pos == nil || pos.sb == nil || pos.begin == nil {
+			return l
+		}
+		cur := pos.begin
+		for cur != pos.end && (cur.kind == nop0 || cur.kind == sourceOffsetInfo) {
+			cur = cur.next
+		}
+		if cur.kind != jmp || cur.op1.kind != operandKindLabel || cur.op1.label() == l {
+			return l
+		}
+		l = cur.op1.label()
+	}
+	return l
 }
 
 // ResolveRelocations implements backend.Machine.

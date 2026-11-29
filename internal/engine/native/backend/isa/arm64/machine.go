@@ -672,7 +672,7 @@ func (m *machine) resolveRelativeAddresses(ctx context.Context) {
 	for cur := m.rootInstr; cur != nil; cur = cur.next {
 		switch cur.kind {
 		case br:
-			target := cur.brLabel()
+			target := m.threadJump(cur.brLabel())
 			offsetOfTarget := m.labelPositionPool.Get(int(target)).binaryOffset
 			diff := offsetOfTarget - currentOffset
 			divided := diff >> 2
@@ -703,7 +703,7 @@ func (m *machine) resolveRelativeAddresses(ctx context.Context) {
 			tableIndex := cur.u1
 			targets := m.jmpTableTargets[tableIndex]
 			for i := range targets {
-				l := label(targets[i])
+				l := m.threadJump(label(targets[i]))
 				offsetOfTarget := m.labelPositionPool.Get(int(l)).binaryOffset
 				diff := offsetOfTarget - (currentOffset + cur.brTableBegin())
 				targets[i] = uint32(diff)
@@ -714,6 +714,30 @@ func (m *machine) resolveRelativeAddresses(ctx context.Context) {
 		}
 		currentOffset += cur.size()
 	}
+}
+
+// threadJump returns where a jump to l can go instead: where l's block is only an unconditional branch,
+// such as the block a br_table's edge has to itself when it moves nothing, that branch's target. A
+// conditional branch keeps its target, which its range was checked against.
+func (m *machine) threadJump(l label) label {
+	for range 4 {
+		if l == labelReturn || l == labelInvalid {
+			return l
+		}
+		pos := m.labelPositionPool.Get(int(l))
+		if pos == nil || pos.sb == nil || pos.begin == nil {
+			return l
+		}
+		cur := pos.begin
+		for cur != pos.end && (cur.kind == nop0 || cur.kind == emitSourceOffsetInfo) {
+			cur = cur.next
+		}
+		if cur.kind != br || cur.brLabel() == l {
+			return l
+		}
+		l = cur.brLabel()
+	}
+	return l
 }
 
 const (

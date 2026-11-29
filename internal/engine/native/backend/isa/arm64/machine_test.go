@@ -247,3 +247,44 @@ L10000000:
 		})
 	}
 }
+
+func TestMachine_threadJump(t *testing.T) {
+	_, b, m := newSetupWithMockContext()
+	block := func(l label, body ...*instruction) {
+		pos := m.labelPositionPool.GetOrAllocate(int(l))
+		pos.sb = b.AllocateBasicBlock()
+		pos.begin = m.allocateInstr()
+		pos.begin.asNop0WithLabel(l)
+		cur := pos.begin
+		for _, i := range body {
+			cur = linkInstr(cur, i)
+		}
+		pos.end = cur
+	}
+	br := func(l label) *instruction {
+		i := m.allocateInstr()
+		i.asBr(l)
+		return i
+	}
+	ret := func() *instruction {
+		i := m.allocateInstr()
+		i.asRet()
+		return i
+	}
+	block(1, br(2))
+	block(2, br(3))
+	block(3, ret())
+	block(4, br(4))
+	block(6)
+	for l := label(10); l < 15; l++ {
+		block(l, br(l+1))
+	}
+	block(15, ret())
+	m.labelPositionPool.GetOrAllocate(20)
+
+	for _, tc := range []struct{ from, to label }{
+		{1, 3}, {2, 3}, {3, 3}, {4, 4}, {6, 6}, {10, 14}, {20, 20}, {30, 30}, {labelReturn, labelReturn},
+	} {
+		require.Equal(t, tc.to, m.threadJump(tc.from), tc.from)
+	}
+}

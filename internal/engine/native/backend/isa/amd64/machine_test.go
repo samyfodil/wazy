@@ -666,3 +666,35 @@ func Test_machine_lowerAddConstToFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestMachine_threadJump(t *testing.T) {
+	_, b, m := newSetupWithMockContext()
+	block := func(l label, body ...*instruction) {
+		pos := m.labelPositionPool.GetOrAllocate(int(l))
+		pos.sb = b.AllocateBasicBlock()
+		pos.begin = m.allocateInstr().asNop0WithLabel(l)
+		cur := pos.begin
+		for _, i := range body {
+			cur = linkInstr(cur, i)
+		}
+		pos.end = cur
+	}
+	jmp := func(l label) *instruction { return m.allocateInstr().asJmp(newOperandLabel(l)) }
+	block(1, jmp(2))
+	block(2, jmp(3))
+	block(3, m.allocateInstr().asRet())
+	block(4, jmp(4))
+	block(5, m.allocateInstr().asJmp(newOperandReg(raxVReg)))
+	block(6)
+	for l := label(10); l < 15; l++ {
+		block(l, jmp(l+1))
+	}
+	block(15, m.allocateInstr().asRet())
+	m.labelPositionPool.GetOrAllocate(20)
+
+	for _, tc := range []struct{ from, to label }{
+		{1, 3}, {2, 3}, {3, 3}, {4, 4}, {5, 5}, {6, 6}, {10, 14}, {20, 20}, {30, 30}, {labelReturn, labelReturn},
+	} {
+		require.Equal(t, tc.to, m.threadJump(tc.from), tc.from)
+	}
+}
