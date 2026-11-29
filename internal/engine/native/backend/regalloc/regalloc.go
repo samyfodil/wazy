@@ -1204,11 +1204,16 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			// Note that currently I assume that such instructions define only the pre colored real registers, not the VRegs
 			// that require allocations. If we need to support such case, we need to add the logic to handle it here,
 			// though is there any such instruction?
+			var defined RegSet
+			for _, def := range defs {
+				defined = defined.add(def.RealReg())
+			}
 			for _, def := range defs {
 				if !def.IsRealReg() {
 					panic("BUG: multiple defs should be on real registers")
 				}
 				r := def.RealReg()
+				a.moveAsideOccupant(f, instr, r, pc, currentUsedSet|defined)
 				s.writtenRegSet = s.writtenRegSet.add(r)
 				if s.regsInUse.has(r) {
 					s.releaseRealReg(r)
@@ -1223,6 +1228,9 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 				r := def.RealReg()
 				s.writtenRegSet = s.writtenRegSet.add(r)
 				if a.allocatableSet.has(r) {
+					// A value still needed moves out of the way, rather than to the stack: the copy of a
+					// division's dividend into rax, say, would otherwise spill the divisor that was there.
+					a.moveAsideOccupant(f, instr, r, pc, currentUsedSet)
 					if s.regsInUse.has(r) {
 						s.releaseRealReg(r)
 					}
@@ -1803,8 +1811,20 @@ func (a *Allocator[I, B, F]) moveAsideOccupant(f F, instr I, r RealReg, pc progr
 	if occ == nil || occ.v.IsRealReg() || occ.lastUse == pc || s.nextUseOf(occ) == -1 {
 		return
 	}
+	// A call coming before its next use takes a caller-saved register from it anyway.
+	if a.evictionCost(occ, r) >= 3<<32 {
+		return
+	}
 	typ := occ.v.RegType()
-	free := s.findAllocatable(a.allocatable[typ], inUse.add(r))
+	// Where it is wanted next if that is free, else preferably not a register something overwrites while
+	// the value is still live, which would only move it on.
+	free := occ.desiredLoc.realReg()
+	if free == RealRegInvalid || free == r || inUse.has(free) || s.regsInUse.has(free) || !a.allocatableSet.has(free) {
+		free = s.findAllocatable(a.allocatable[typ], inUse.add(r)|occ.crosses)
+	}
+	if free == RealRegInvalid {
+		free = s.findAllocatable(a.allocatable[typ], inUse.add(r))
+	}
 	if free == RealRegInvalid {
 		return
 	}
