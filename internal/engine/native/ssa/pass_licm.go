@@ -51,6 +51,8 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 		}
 	}
 
+	sometimes := b.sometimesLimits(loopOf, loopBlocks, defBlk, clobbers)
+
 	for _, blk := range b.reversePostOrderedBasicBlocks {
 		if blk.invalid || loopOf[blk.id] == nil {
 			continue
@@ -84,6 +86,13 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 					}
 				}
 				target = b.intConstTarget(loopOf[blk.id], intConsts)
+			}
+			if target != nil && cur.opcode == OpcodeIsub && b.isConstValue(cur.v2) &&
+				sometimes[loopOf[blk.id]] >= 2 && !b.everyIteration(blk, loopOf[blk.id]) {
+				// A bounds check's limit costs an instruction where it is, and a register across the
+				// whole loop before it. Where a large loop's cases each take limits of their own, those
+				// registers are what it spills: their limits stay where they are taken.
+				target = nil
 			}
 			if target != nil {
 				blk.removeInstruction(cur)
@@ -480,6 +489,52 @@ var maxHoistedFloatConsts = func() int {
 }()
 
 const maxHoistedIntConsts = 16
+
+// sometimesLimits counts, for each loop of more than smallLoopBlocks blocks, the distinct bounds-check
+// limits, a loop-invariant length less a constant, taken in its blocks that do not run on every iteration.
+// A memory's length is reloaded in each block, so loads of the same field count as one length.
+func (b *builder) sometimesLimits(loopOf []*basicBlock, loopBlocks map[*basicBlock]int, defBlk []*basicBlock, clobbers []bool) map[*basicBlock]int {
+	type limit struct {
+		header *basicBlock
+		v      Value
+		field  uint64
+		k      uint64
+	}
+	seen := make(map[limit]struct{})
+	counts := make(map[*basicBlock]int)
+	for _, blk := range b.reversePostOrderedBasicBlocks {
+		h := loopOf[blk.id]
+		if blk.invalid || h == nil || loopBlocks[h] <= smallLoopBlocks || b.everyIteration(blk, h) {
+			continue
+		}
+		for cur := blk.rootInstr; cur != nil; cur = cur.next {
+			if cur.opcode != OpcodeIsub {
+				continue
+			}
+			k := b.InstructionOfValue(b.resolveAlias(cur.v2))
+			if k == nil || k.opcode != OpcodeIconst {
+				continue
+			}
+			l := limit{header: h, k: k.ConstantVal()}
+			v := b.resolveAlias(cur.v)
+			if ld := b.InstructionOfValue(v); ld != nil && ld.contextLoad {
+				if clobbers[h.id] {
+					continue
+				}
+				l.v, l.field = ld.v, ld.u1
+			} else if d := defBlk[v.ID()]; d != nil && d != h && b.isDominatedBy(h, d) {
+				l.v = v
+			} else {
+				continue
+			}
+			if _, ok := seen[l]; !ok {
+				seen[l] = struct{}{}
+				counts[h]++
+			}
+		}
+	}
+	return counts
+}
 
 // smallLoopBlocks is the most blocks a loop has whose integer constants all go before it.
 const smallLoopBlocks = 16
