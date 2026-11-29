@@ -25,7 +25,8 @@ func passMergeBoundsChecksOpt(b *builder) {
 			next := cur.next
 			switch {
 			case isBoundsCheck(cur):
-				if first != nil && b.mergeBoundsCheck(blk, first, cur) {
+				// Checks from two places in the source stay apart, so that a trap is where its access is.
+				if first != nil && first.sourceOffset == cur.sourceOffset && b.mergeBoundsCheck(blk, first, cur) {
 					first = nil
 				} else {
 					first = cur
