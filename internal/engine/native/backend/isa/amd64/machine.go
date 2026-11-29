@@ -3195,7 +3195,7 @@ func (m *machine) lowerIDivRemSequenceAfterRegAlloc(i *instruction) {
 		jnz.asJmpIf(condNZ, newOperandLabel(nz))
 	}
 
-	var ifRemNeg1 *instruction
+	var ifRemNeg1, ifOne *instruction
 	if signed {
 		var neg1 uint64
 		if _64 {
@@ -3270,6 +3270,11 @@ func (m *machine) lowerIDivRemSequenceAfterRegAlloc(i *instruction) {
 		// Zeros DX register to have 2*x.Type().Bits() dividend over DX and AX registers.
 		zeros := m.allocateInstr().asZeros(rdxVReg)
 		m.insert(zeros)
+		// A divisor of 1 leaves the quotient and remainder where they already are, the dividend in AX and
+		// zero in DX, and skips a division of tens of cycles where it is slow: Euclid's algorithm ends on one.
+		m.insert(m.allocateInstr().asCmpRmiR(true, newOperandImm32(1), divisor, _64))
+		ifOne = m.allocateInstr()
+		m.insert(ifOne)
 	}
 
 	div := m.allocateInstr()
@@ -3281,6 +3286,9 @@ func (m *machine) lowerIDivRemSequenceAfterRegAlloc(i *instruction) {
 	// If we are compiling a Rem instruction, when the divisor is -1 we land at the end of the function.
 	if ifRemNeg1 != nil {
 		ifRemNeg1.asJmpIf(condZ, newOperandLabel(end))
+	}
+	if ifOne != nil {
+		ifOne.asJmpIf(condZ, newOperandLabel(end))
 	}
 }
 
