@@ -1358,6 +1358,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 		value := state.pop()
 		baseAddr := state.pop()
 		addr := c.memOpSetup(memIndex, baseAddr, offset, opSize)
+		addr, disp = c.displacedAddress(memIndex, addr, disp, opSize)
 		builder.AllocateInstruction().
 			AsStore(opcode, value, addr, disp).
 			Insert(builder)
@@ -1410,6 +1411,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 			break
 		}
 		addr := c.memOpSetup(memIndex, baseAddr, offset, opSize)
+		addr, disp = c.displacedAddress(memIndex, addr, disp, opSize)
 		load := builder.AllocateInstruction()
 		switch op {
 		case wasm.OpcodeI32Load:
@@ -5180,6 +5182,58 @@ func (c *Compiler) recordRangeSafeBound(memIndex wasm.Index, baseAddr ssa.Value,
 	}
 	c.recordKnownSafeBound(baseAddrID, ceil, address)
 	return address
+}
+
+// displacedBase is a value displacedAddress made in blk: a + b, or for b invalid, a + hi.
+type displacedBase struct {
+	blk  ssa.BasicBlock
+	a, b ssa.Value
+	hi   uint32
+	v    ssa.Value
+}
+
+// displacedAddress returns the address and displacement an access of size bytes disp bytes past addr
+// goes through. Where arm64's displacement cannot reach that far, it is memory's base plus disp's
+// multiples of 4096 plus the index addr adds to the base, the rest of disp being the displacement: the
+// first sum is the same for all of a block's accesses in that range, and before a loop for all of the
+// loop's (see ssa.Instruction.MarkDisplacedBase), and the second for the accesses through one index.
+// Static data a C program reads through tables at 64 KiB and up takes one add per index so, where it
+// took one per access.
+func (c *Compiler) displacedAddress(memIndex wasm.Index, addr ssa.Value, disp uint32, size uint64) (ssa.Value, uint32) {
+	if !c.sharesDisplacedAddress || disp < 4096 || uint64(disp)%size == 0 && uint64(disp)/size < 4096 {
+		return addr, disp
+	}
+	builder := c.ssaBuilder
+	def := builder.InstructionOfValue(addr)
+	if def == nil || def.Opcode() != ssa.OpcodeIadd {
+		return addr, disp
+	}
+	memBase, index := def.Arg2()
+	if memBase != builder.FindValueInLinearPath(c.memoryBaseVariables[memIndex]) {
+		return addr, disp
+	}
+	blk := builder.CurrentBlock()
+	if len(c.displacedBases) > 0 && c.displacedBases[0].blk != blk {
+		c.displacedBases = c.displacedBases[:0]
+	}
+	sum := func(a, b ssa.Value, hi uint32) ssa.Value {
+		for _, d := range c.displacedBases {
+			if d.a == a && d.b == b && d.hi == hi {
+				return d.v
+			}
+		}
+		var v ssa.Value
+		if b.Valid() {
+			v = builder.AllocateInstruction().AsIadd(a, b).Insert(builder).Return()
+		} else {
+			k := builder.AllocateInstruction().AsIconst64(uint64(hi)).Insert(builder).Return()
+			v = builder.AllocateInstruction().AsIadd(a, k).MarkDisplacedBase().Insert(builder).Return()
+		}
+		c.displacedBases = append(c.displacedBases, displacedBase{blk: blk, a: a, b: b, hi: hi, v: v})
+		return v
+	}
+	hi := disp &^ 0xfff
+	return sum(sum(memBase, ssa.ValueInvalid, hi), index, 0), disp - hi
 }
 
 // sharesAddress reports whether an access disp bytes past a base address goes through the absolute

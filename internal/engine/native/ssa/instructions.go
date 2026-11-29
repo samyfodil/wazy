@@ -54,6 +54,8 @@ type Instruction struct {
 	inlinedCall bool
 	// tailCallsOut marks a call that may return from another module's function. See MarkTailCallsOut.
 	tailCallsOut bool
+	// displacedBase marks an add of a memory's base and a constant. See MarkDisplacedBase.
+	displacedBase bool
 }
 
 // SourceOffset represents the offset of the source of an instruction.
@@ -105,6 +107,15 @@ func (i *Instruction) Lowered() bool {
 // caller. This is what lets a try_table cost nothing until something throws.
 func (i *Instruction) MarkMayThrow() {
 	i.mayThrow = true
+}
+
+// MarkDisplacedBase marks this add, of a memory's base and a constant, as the base of accesses that far
+// into the memory, which their own displacement could not reach as cheaply. Unlike other address
+// arithmetic, passLoopInvariantCodeMotionOpt moves it out of a loop, and one copy before the loop serves
+// all the loop's.
+func (i *Instruction) MarkDisplacedBase() *Instruction {
+	i.displacedBase = true
+	return i
 }
 
 // MarkContextLoad marks this load as reading module state, such as a memory's base or length, that

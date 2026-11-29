@@ -88,7 +88,7 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 			if target != nil {
 				blk.removeInstruction(cur)
 				b.resolveArgumentAlias(cur)
-				if cur.opcode == OpcodeIsub {
+				if cur.opcode == OpcodeIsub || cur.displacedBase {
 					if same := b.limitLike(target, cur); same != nil {
 						b.alias(cur.rValue, same.rValue)
 						defBlk[cur.rValue.ID()] = target
@@ -266,10 +266,11 @@ func (b *builder) licmTarget(instr *Instruction, header *basicBlock, loopOf, def
 // is outside it exactly when its defining block strictly dominates the header.
 // A subtraction of a constant counts its constant as outside, which hoisting
 // clones: a memory's length less an access size is a bounds check's limit, the
-// same for every access of that size in the loop (see cloneConstOperand).
+// same for every access of that size in the loop (see cloneConstOperand). So
+// does a MarkDisplacedBase add: a memory's base plus a constant.
 func (b *builder) invariantIn(instr *Instruction, header *basicBlock, defBlk []*basicBlock) bool {
 	v1, v2, v3, vs := instr.Args()
-	if instr.opcode == OpcodeIsub && b.isConstValue(v2) {
+	if (instr.opcode == OpcodeIsub || instr.displacedBase) && b.isConstValue(v2) {
 		return b.definedOutside(v1, header, defBlk)
 	}
 	for _, v := range [...]Value{v1, v2, v3} {
@@ -301,6 +302,9 @@ func (b *builder) definedOutside(v Value, header *basicBlock, defBlk []*basicBlo
 func hoistableFromLoop(instr *Instruction) bool {
 	if instr.sideEffect() != sideEffectNone {
 		return false
+	}
+	if instr.displacedBase {
+		return true
 	}
 	switch instr.opcode {
 	// The three groups below are all the same trade. Each of these folds into
@@ -422,14 +426,15 @@ func (b *builder) cloneConstOperand(target *basicBlock, sub *Instruction) {
 	sub.v2 = clone.rValue
 }
 
-// limitLike returns the subtraction already in blk of the same constant from the same value as sub, if any.
+// limitLike returns the subtraction already in blk of the same constant from the same value as sub, if any,
+// or for a MarkDisplacedBase add, the same add.
 func (b *builder) limitLike(blk *basicBlock, sub *Instruction) *Instruction {
 	k := b.InstructionOfValue(b.resolveAlias(sub.v2))
 	if k == nil || k.opcode != OpcodeIconst {
 		return nil
 	}
 	for cur := blk.rootInstr; cur != nil; cur = cur.next {
-		if cur.opcode != OpcodeIsub || cur == sub || b.resolveAlias(cur.v) != b.resolveAlias(sub.v) {
+		if cur.opcode != sub.opcode || cur.displacedBase != sub.displacedBase || cur == sub || b.resolveAlias(cur.v) != b.resolveAlias(sub.v) {
 			continue
 		}
 		if c := b.InstructionOfValue(b.resolveAlias(cur.v2)); c != nil && c.opcode == OpcodeIconst && c.ConstantVal() == k.ConstantVal() && c.typ == k.typ {

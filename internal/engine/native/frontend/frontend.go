@@ -78,6 +78,10 @@ type Compiler struct {
 	// A deliberately coarse ceiling: ship correct now, add the memory-aware merge
 	// if multi-memory codegen benchmarks show it's worth it.
 	multiMemory bool
+	// displacedBases are the bases of accesses far into a memory made in the current block; see
+	// displacedAddress.
+	displacedBases []displacedBase
+
 	// sharesDisplacedAddress makes an access at a nonzero displacement from a base address go through the
 	// absolute address an earlier access through that base computed, rather than compute its own. It is
 	// worth it only where the addressing mode cannot fold base, index and displacement together: amd64
@@ -557,6 +561,7 @@ func (c *Compiler) Init(idx, typIndex wasm.Index, typ *wasm.FunctionType, localT
 	c.selfInlinable = leafUnknown
 	c.pendingEhEntries = c.pendingEhEntries[:0]
 	c.clearSafeBounds()
+	c.displacedBases = c.displacedBases[:0]
 	c.varLengthKnownSafeBoundWithIDPool.Reset()
 	c.knownSafeBoundsAtTheEndOfBlocks = c.knownSafeBoundsAtTheEndOfBlocks[:0]
 }
