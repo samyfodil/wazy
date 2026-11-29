@@ -1792,6 +1792,12 @@ func TestInstruction_encode(t *testing.T) {
 		{want: "41c4404d", setup: func(i *instruction) { i.asVecLoad1R(v1VReg, operandNR(x2VReg), vecArrangement8H) }},
 		{want: "41c8404d", setup: func(i *instruction) { i.asVecLoad1R(v1VReg, operandNR(x2VReg), vecArrangement4S) }},
 		{want: "41cc404d", setup: func(i *instruction) { i.asVecLoad1R(v1VReg, operandNR(x2VReg), vecArrangement2D) }},
+		{want: "2384404d", setup: func(i *instruction) { i.asVecLoad1Lane(v3VReg, x1VReg, regalloc.VRegInvalid, vecArrangementD, 1) }},
+		{want: "2384c94d", setup: func(i *instruction) { i.asVecLoad1Lane(v3VReg, x1VReg, x9VReg, vecArrangementD, 1) }},
+		{want: "2390400d", setup: func(i *instruction) { i.asVecLoad1Lane(v3VReg, x1VReg, regalloc.VRegInvalid, vecArrangementS, 1) }},
+		{want: "2380c94d", setup: func(i *instruction) { i.asVecLoad1Lane(v3VReg, x1VReg, x9VReg, vecArrangementS, 2) }},
+		{want: "2390c94d", setup: func(i *instruction) { i.asVecLoad1Lane(v3VReg, x1VReg, x9VReg, vecArrangementS, 3) }},
+		{want: "f185400d", setup: func(i *instruction) { i.asVecLoad1Lane(v17VReg, x15VReg, regalloc.VRegInvalid, vecArrangementD, 0) }},
 		{want: "0200e1b8", setup: func(i *instruction) {
 			i.asAtomicRmw(atomicRmwOpAdd, x0VReg, x1VReg, x2VReg, 4)
 		}},

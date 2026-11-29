@@ -69,7 +69,7 @@ func testVecMap(t *testing.T) {
 	frontend.VecPlanHook = nil
 	require.NoError(t, err)
 	if runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" {
-		require.Equal(t, 26, vectorized, "every loop of the module but skip2's and pick's should be vectorized")
+		require.Equal(t, 31, vectorized, "every loop of the module but skip2's and pick's should be vectorized")
 	}
 	interp := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigInterpreter())
 	defer interp.Close(ctx)
@@ -227,6 +227,31 @@ func testVecMap(t *testing.T) {
 		{"fill3 not a multiple", call{"fill3", []uint64{4, 9001}}},
 		{"fill3 short", call{"fill3", []uint64{4, 2}}},
 		{"fill3 runs off the end", call{"fill3", []uint64{memSize - 3000, 3000}}},
+		{"colaxpy", call{"colaxpy", []uint64{0, 8192, 4000, 960}}},
+		{"colaxpy short", call{"colaxpy", []uint64{0, 8192, 4000, 48}}},
+		{"colaxpy the scale is stored", call{"colaxpy", []uint64{0, 8192, 16, 960}}},
+		{"colaxpy out in a column's gap", call{"colaxpy", []uint64{8200, 8192, 4000, 480}}},
+		{"colaxpy out on the column", call{"colaxpy", []uint64{8192 + 960*5, 8192, 4000, 480}}},
+		{"colaxpy the column ends at the end", call{"colaxpy", []uint64{0, memSize - (119*960 + 8), 4000, 960}}},
+		{"colaxpy the column runs off the end", call{"colaxpy", []uint64{0, memSize - (119*960 + 4), 4000, 960}}},
+		{"field32", call{"field32", []uint64{0, 20000, 80000, 1000, api.EncodeF32(1.5)}}},
+		{"field32 chunks", call{"field32", []uint64{0, 20000, 100000, 5000, api.EncodeF32(-0.25)}}},
+		{"field32 misaligned", call{"field32", []uint64{3, 20001, 100002, 777, api.EncodeF32(3)}}},
+		{"field32 short", call{"field32", []uint64{0, 20000, 80000, 5, api.EncodeF32(3)}}},
+		{"field32 stores into the records", call{"field32", []uint64{20004, 20000, 80000, 1000, api.EncodeF32(2)}}},
+		{"field32 the records end at the end", call{"field32", []uint64{0, memSize - (999*12 + 8), 40000, 1000, api.EncodeF32(2)}}},
+		{"field32 the records run off the end", call{"field32", []uint64{0, memSize - (999*12 + 7), 40000, 1000, api.EncodeF32(2)}}},
+		{"colsum", call{"colsum", []uint64{0, 2000}}},
+		{"colsum chunks", call{"colsum", []uint64{0, 3000}}},
+		{"colsum short", call{"colsum", []uint64{4, 3}}},
+		{"colsum to the end", call{"colsum", []uint64{memSize - (1999*20 + 4), 1000}}},
+		{"colsum runs off the end", call{"colsum", []uint64{memSize - (1999*20 + 3), 1000}}},
+		{"overlap64", call{"overlap64", []uint64{0, 40000, 3000, 0x5555aaaa0f0f00ff}}},
+		{"overlap64 misaligned", call{"overlap64", []uint64{5, 40003, 1001, 1}}},
+		{"overlap64 reads what it stores", call{"overlap64", []uint64{0, 8, 1000, 7}}},
+		{"overlap64 runs off the end", call{"overlap64", []uint64{0, memSize - 4000, 1000, 7}}},
+		{"colsq", call{"colsq", []uint64{0, 16384, 1500}}},
+		{"colsq runs off the end", call{"colsq", []uint64{0, memSize - 6400, 101}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

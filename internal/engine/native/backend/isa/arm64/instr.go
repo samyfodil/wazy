@@ -115,6 +115,7 @@ var defKinds = [numInstructionKinds]defKind{
 	fpuLoad64:            defKindRD,
 	fpuLoad128:           defKindRD,
 	vecLoad1R:            defKindRD,
+	vecLoad1Lane:         defKindRD,
 	loadFpuConst32:       defKindRD,
 	loadFpuConst64:       defKindRD,
 	loadFpuConst128:      defKindRD,
@@ -273,6 +274,7 @@ var useKinds = [numInstructionKinds]useKind{
 	loadFpuConstPooled:   useKindNone,
 	fpuConstPoolData:     useKindNone,
 	vecLoad1R:            useKindRN,
+	vecLoad1Lane:         useKindRN,
 	cSel:                 useKindRNRM,
 	fpuCSel:              useKindRNRM,
 	movToVec:             useKindRN,
@@ -685,6 +687,17 @@ func (i *instruction) asVecLoad1R(rd regalloc.VReg, rn operand, arr vecArrangeme
 	i.rd = rd
 	i.rn = rn
 	i.u1 = uint64(arr)
+}
+
+// asVecLoad1Lane is ld1 {rd.arr}[index], [rn], loading one lane and keeping the others, and with post, a
+// valid register, adding post to rn after.
+func (i *instruction) asVecLoad1Lane(rd, rn, post regalloc.VReg, arr vecArrangement, index vecIndex) {
+	i.kind = vecLoad1Lane
+	i.rd = rd
+	i.rn = operandNR(rn)
+	i.rm = operandNR(post)
+	i.u1 = uint64(arr)
+	i.u2 = uint64(index)
 }
 
 func (i *instruction) asCSet(rd regalloc.VReg, mask bool, c condFlag) {
@@ -1780,6 +1793,11 @@ func (i *instruction) String() (str string) {
 		str = fmt.Sprintf("source_offset_info %d", ssa.SourceOffset(i.u1))
 	case vecLoad1R:
 		str = fmt.Sprintf("ld1r {%s}, [%s]", formatVRegVec(i.rd, vecArrangement(i.u1), vecIndexNone), formatVRegSized(i.rn.nr(), 64))
+	case vecLoad1Lane:
+		str = fmt.Sprintf("ld1 {%s}, [%s]", formatVRegVec(i.rd, vecArrangement(i.u1), vecIndex(i.u2)), formatVRegSized(i.rn.nr(), 64))
+		if i.rm.nr().Valid() {
+			str += ", " + formatVRegSized(i.rm.nr(), 64)
+		}
 	case loadConstBlockArg:
 		str = fmt.Sprintf("load_const_block_arg %s, %#x", formatVRegSized(i.rd, 64), i.u1)
 	default:
@@ -1960,6 +1978,8 @@ const (
 	fpuConstPoolData
 	// vecLoad1R represents a load of a one single-element structure that replicates to all lanes of a vector.
 	vecLoad1R
+	// vecLoad1Lane represents a load of one element into one lane of a vector, the others kept.
+	vecLoad1Lane
 	// fpuToInt represents a conversion from FP to integer.
 	fpuToInt
 	// intToFpu represents a conversion from integer to FP.
