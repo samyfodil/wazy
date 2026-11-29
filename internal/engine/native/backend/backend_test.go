@@ -478,7 +478,7 @@ L2 (SSA Block: blk2):
 L11:
 L5 (SSA Block: blk5):
 L6 (SSA Block: blk6):
-	sub $1, %ecx
+	lea -1(%rcx), %ecx
 	jmp L2
 L1 (SSA Block: blk1):
 	movq %rbp, %rsp
@@ -1948,7 +1948,7 @@ L0 (SSA Block: blk0):
 	sub $16, %rsp
 	mov.q %r15, (%rsp)
 	movq 16(%r14), %rax
-	sub $4, %rax
+	lea -4(%rax), %rax
 	cmpq %rax, %rcx
 	jnbe L2
 	movq 8(%r14), %rax
@@ -2411,7 +2411,7 @@ L5 (SSA Block: blk5):
 	popq %rbp
 	ret
 L7 (SSA Block: blk7):
-	sub $1, %ecx
+	lea -1(%rcx), %ecx
 	lea (%rax,%rdi,1), %esi
 	movq %rbp, %rsp
 	popq %rbp

@@ -2137,6 +2137,14 @@ func (m *machine) lowerAluRmiROp(si *ssa.Instruction, op aluRmiROpcode) {
 		return
 	}
 
+	// So is a subtraction of a constant, an add of its negation: a bounds check's limit, the memory's
+	// length less the access's end, takes one instruction where the length stays in its register. A
+	// 64-bit one's negation needs to fit the displacement, which -2^31's does not.
+	if op == aluRmiROpcodeSub && rm.kind == operandKindImm32 && (!_64 || int32(rm.imm32()) != math.MinInt32) {
+		m.insert(m.allocateInstr().asLEA(newOperandMem(m.newAmodeImmReg(-rm.imm32(), rn.reg())), rd, _64))
+		return
+	}
+
 	// rn is being overwritten, so we first copy its value to a temp register,
 	// in case it is referenced again later.
 	tmp := m.copyToTmp(rn.reg())
