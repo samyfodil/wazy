@@ -774,12 +774,10 @@ var onePassTaken, onePassDeclined atomic.Int64
 // OnePassStats returns how many functions the one-pass compiler took and left so far.
 func OnePassStats() (taken, declined int64) { return onePassTaken.Load(), onePassDeclined.Load() }
 
-// onePassDeclinedReason is why the one-pass compiler last left a function, where it says.
-var onePassDeclinedReason = func() string { return "" }
-
 // fastCompiler is a backend.Compiler whose machine is a backend.FastCompiler.
 type fastCompiler interface {
 	CompileFast(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) ([]byte, []backend.RelocationInfo, bool)
+	FastDeclined() string
 }
 
 func (e *engine) compileLocalWasmFunction(
@@ -805,7 +803,7 @@ func (e *engine) compileLocalWasmFunction(
 			}
 			onePassDeclined.Add(1)
 			if nativeapi.PrintTiering {
-				fmt.Fprintf(os.Stderr, "onepass leave %d %d %s\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body), onePassDeclinedReason())
+				fmt.Fprintf(os.Stderr, "onepass leave %d %d %s\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body), op.FastDeclined())
 			}
 		}
 	}

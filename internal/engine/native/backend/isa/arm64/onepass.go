@@ -30,7 +30,6 @@ func (m *machine) Compile(ctx context.Context, mod *wasm.Module, localIndex wasm
 	o := &m.onePass
 	o.reset(m, mod, localIndex, offsets)
 	if !o.Run(mod, localIndex, o.typ, o.localTypes, o.regsOnly, cheapConst) {
-		OnePassDeclined = o.Declined
 		return false
 	}
 	typeIndex := mod.FunctionSection[localIndex]
@@ -57,8 +56,8 @@ func (m *machine) Compile(ctx context.Context, mod *wasm.Module, localIndex wasm
 	return true
 }
 
-// OnePassDeclined is why the one-pass compiler last left a function, for WAZY_ONEPASS=v with one worker.
-var OnePassDeclined string
+// Declined implements backend.FastCompiler.
+func (m *machine) Declined() string { return m.onePass.Declined }
 
 type (
 	onePass struct {
@@ -254,7 +253,7 @@ func (o *onePass) reset(m *machine, mod *wasm.Module, localIndex wasm.Index, off
 }
 
 func (o *onePass) decline(why string, args ...any) bool {
-	OnePassDeclined = fmt.Sprintf(why, args...)
+	o.Declined = fmt.Sprintf(why, args...)
 	return false
 }
 

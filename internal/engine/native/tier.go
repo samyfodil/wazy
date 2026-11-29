@@ -143,7 +143,7 @@ func (c *callEngine) tierUp() {
 // requestTierUp queues local function index for the optimizer, once.
 func (cm *compiledModule) requestTierUp(index wasm.Index) {
 	t := cm.tier
-	t.slots[index].budget = math.MaxInt64
+	atomic.StoreInt64(&t.slots[index].budget, math.MaxInt64)
 	t.mu.Lock()
 	skip := t.requested[index] || t.closed || cm.module.CodeSection[index].Body == nil
 	t.requested[index] = true

@@ -482,6 +482,8 @@ const bodiesChunk = 16 << 10
 // and no register allocation, or reports that it cannot.
 type FastCompiler interface {
 	Compile(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) bool
+	// Declined is why Compile last left a function.
+	Declined() string
 }
 
 // CompileFast compiles local function localIndex of m with the machine's FastCompiler, and returns its
@@ -496,6 +498,14 @@ func (c *compiler) CompileFast(ctx context.Context, m *wasm.Module, localIndex w
 		return nil, nil, false
 	}
 	return c.buf, c.relocations, true
+}
+
+// FastDeclined is why CompileFast last left a function.
+func (c *compiler) FastDeclined() string {
+	if op, ok := c.mach.(FastCompiler); ok {
+		return op.Declined()
+	}
+	return ""
 }
 
 func (c *compiler) Buf() []byte {
