@@ -623,7 +623,7 @@ func (m *machine) LowerConditionalBranch(b *ssa.Instruction) {
 		// First, perform the comparison and set the flag.
 		xd, yd := m.c.ValueDefinition(x), m.c.ValueDefinition(y)
 		if !m.tryLowerBandToFlag(xd, yd) {
-			m.lowerIcmpToFlag(xd, yd, x.Type() == ssa.TypeI64)
+			m.lowerIcmpToFlag(xd, yd, c, x.Type() == ssa.TypeI64)
 		}
 
 		// Then perform the conditional branch.
@@ -1558,7 +1558,7 @@ func (m *machine) lowerFcmp(instr *ssa.Instruction) {
 
 func (m *machine) lowerIcmp(instr *ssa.Instruction) {
 	x, y, c := instr.IcmpData()
-	m.lowerIcmpToFlag(m.c.ValueDefinition(x), m.c.ValueDefinition(y), x.Type() == ssa.TypeI64)
+	m.lowerIcmpToFlag(m.c.ValueDefinition(x), m.c.ValueDefinition(y), c, x.Type() == ssa.TypeI64)
 	rd := m.c.VRegOf(instr.Return())
 	tmp := m.c.AllocateVReg(ssa.TypeI32)
 	m.insert(m.allocateInstr().asSetcc(condFromSSAIntCmpCond(c), tmp))
@@ -1605,7 +1605,7 @@ func (m *machine) lowerSelect(x, y, cval, ret ssa.Value) {
 	case ssa.OpcodeIcmp:
 		icmp := cvalDef.Instr
 		xc, yc, cc := icmp.IcmpData()
-		m.lowerIcmpToFlag(m.c.ValueDefinition(xc), m.c.ValueDefinition(yc), xc.Type() == ssa.TypeI64)
+		m.lowerIcmpToFlag(m.c.ValueDefinition(xc), m.c.ValueDefinition(yc), cc, xc.Type() == ssa.TypeI64)
 		cond = condFromSSAIntCmpCond(cc)
 		icmp.MarkLowered()
 	default: // TODO: match ssa.OpcodeFcmp for optimization, but seems a bit complex.
@@ -1976,7 +1976,7 @@ func (m *machine) lowerTrapCondToFlag(condDef backend.SSAValueDefinition) cond {
 	x, y, c := cvalInstr.IcmpData()
 	xx, yy := m.c.ValueDefinition(x), m.c.ValueDefinition(y)
 	if !m.tryLowerBandToFlag(xx, yy) {
-		m.lowerIcmpToFlag(xx, yy, x.Type() == ssa.TypeI64)
+		m.lowerIcmpToFlag(xx, yy, c, x.Type() == ssa.TypeI64)
 	}
 	return condFromSSAIntCmpCond(c)
 }
@@ -2136,7 +2136,6 @@ func (m *machine) lowerAluRmiROp(si *ssa.Instruction, op aluRmiROpcode) {
 		m.insert(m.allocateInstr().asLEA(newOperandMem(am), rd, _64))
 		return
 	}
-
 	// So is a subtraction of a constant, an add of its negation: a bounds check's limit, the memory's
 	// length less the access's end, takes one instruction where the length stays in its register. A
 	// 64-bit one's negation needs to fit the displacement, which -2^31's does not.
@@ -2871,11 +2870,64 @@ func (m *machine) ResolveRelocations(refToBinaryOffset []int, _ int, binary []by
 // CallTrampolineIslandInfo implements backend.Machine CallTrampolineIslandInfo.
 func (m *machine) CallTrampolineIslandInfo(_ int) (_, _ int, _ error) { return }
 
-func (m *machine) lowerIcmpToFlag(xd, yd backend.SSAValueDefinition, _64 bool) {
+func (m *machine) lowerIcmpToFlag(xd, yd backend.SSAValueDefinition, c ssa.IntegerCmpCond, _64 bool) {
+	if m.tryLowerCmpMemImm(xd, yd, c) {
+		return
+	}
 	x := m.getOperand_Reg(xd)
 	y := m.getOperand_Mem_Imm32_Reg(yd)
 	cmp := m.allocateInstr().asCmpRmiR(true, y, x.reg(), _64)
 	m.insert(cmp)
+}
+
+// tryLowerCmpMemImm compares x, a load only the comparison reads, with y, a constant, in memory:
+// `cmpb $114, 1(%rbx,%r10,1)` in place of a load into a register to compare there. A zero-extended
+// byte compares as the byte itself, for equality and the unsigned conditions, with a constant a byte
+// holds. It reports false, emitting nothing, for any other comparison.
+func (m *machine) tryLowerCmpMemImm(xd, yd backend.SSAValueDefinition, c ssa.IntegerCmpCond) bool {
+	if !xd.IsFromInstr() || !yd.IsFromInstr() || !yd.Instr.Constant() {
+		return false
+	}
+	k := yd.Instr.ConstantVal()
+	op := xd.Instr.Opcode()
+	var size uint8
+	switch op {
+	case ssa.OpcodeUload8:
+		switch c {
+		case ssa.IntegerCmpCondEqual, ssa.IntegerCmpCondNotEqual,
+			ssa.IntegerCmpCondUnsignedLessThan, ssa.IntegerCmpCondUnsignedLessThanOrEqual,
+			ssa.IntegerCmpCondUnsignedGreaterThan, ssa.IntegerCmpCondUnsignedGreaterThanOrEqual:
+		default:
+			return false
+		}
+		if k > 0xff {
+			return false
+		}
+		size = 1
+	case ssa.OpcodeLoad:
+		switch xd.Instr.Return().Type() {
+		case ssa.TypeI32:
+			size = 4
+		case ssa.TypeI64:
+			size = 8
+		default:
+			return false
+		}
+		if _, ok := asImm32Operand(k, size == 4); !ok {
+			return false
+		}
+	default:
+		return false
+	}
+	if !m.c.MatchInstr(xd, op) {
+		return false
+	}
+	ptr, offset, _ := xd.Instr.LoadData()
+	mem := newOperandMem(m.lowerToAddressMode(ptr, offset))
+	xd.Instr.MarkLowered()
+	yd.Instr.MarkLowered()
+	m.insert(m.allocateInstr().asCmpMemImm(mem, uint32(k), size))
+	return true
 }
 
 func (m *machine) lowerFcmpToFlags(instr *ssa.Instruction) (f1, f2 cond, and bool) {

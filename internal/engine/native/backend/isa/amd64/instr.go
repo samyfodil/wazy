@@ -260,6 +260,8 @@ func (i *instruction) String() string {
 		return fmt.Sprintf("exit_sequence %s", i.op1.format(true))
 	case preemptCheck:
 		return fmt.Sprintf("testb $0x80, %s", i.op1.format(true))
+	case cmpMemImm:
+		return fmt.Sprintf("cmp%s $%d, %s", map[uint64]string{1: "b", 4: "l", 8: "q"}[i.u2], int32(i.u1), i.op1.format(true))
 	case yield:
 		return fmt.Sprintf("yield *%s", i.op1.format(true))
 	case vecMap:
@@ -993,6 +995,10 @@ const (
 	// stack bound never does. See ssa.OpcodePreemptRequested.
 	preemptCheck
 
+	// cmpMemImm is `cmp $imm, mem` of u2 bytes, 1, 4 or 8: it compares a value in memory with the
+	// immediate u1, sign-extended to 8 bytes, as cmpRmiR compares registers.
+	cmpMemImm
+
 	// yield is the slow path of a preemption check, `pushq %ctx; callq *off(%ctx);
 	// add $8, %rsp`: it calls the yield trampoline, whose address the execution context
 	// in op1's base holds, with that context on the stack. The trampoline preserves
@@ -1321,6 +1327,8 @@ func (k instructionKind) String() string {
 		return "exit_sequence"
 	case preemptCheck:
 		return "preemptCheck"
+	case cmpMemImm:
+		return "cmpMemImm"
 	case vecMap:
 		return "vecMap"
 	case yield:
@@ -1387,6 +1395,14 @@ func (a aluRmiROpcode) String() string {
 // asPreemptCheck makes i the test of the sign bit of Go's preemption word, whose
 // top byte is at amode; the preempt register is reserved, so the allocator never
 // sees it. Its flags are NZ when preemption is requested.
+func (i *instruction) asCmpMemImm(mem operand, imm uint32, size uint8) *instruction {
+	i.kind = cmpMemImm
+	i.op1 = mem
+	i.u1 = uint64(imm)
+	i.u2 = uint64(size)
+	return i
+}
+
 func (i *instruction) asPreemptCheck(amode *amode) *instruction {
 	i.kind = preemptCheck
 	i.op1 = newOperandMem(amode)
@@ -2678,6 +2694,7 @@ var defKinds = [instrMax]defKind{
 	neg:                    defKindNone,
 	nopUseReg:              defKindNone,
 	preemptCheck:           defKindNone,
+	cmpMemImm:              defKindNone,
 	yield:                  defKindNone,
 	vecMap:                 defKindVecMap,
 	tailCall:               defKindCall,
@@ -2784,6 +2801,7 @@ var useKinds = [instrMax]useKind{
 	neg:                    useKindOp1,
 	nopUseReg:              useKindOp1,
 	preemptCheck:           useKindNone,
+	cmpMemImm:              useKindOp1,
 	yield:                  useKindOp1,
 	vecMap:                 useKindVecMap,
 	tailCall:               useKindCall,

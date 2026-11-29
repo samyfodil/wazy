@@ -31,6 +31,28 @@ func TestInstruction_format_encode(t *testing.T) {
 			wantFormat: "testb $0x80, 7(%r13)",
 			want:       "41f6450780",
 		},
+		{
+			setup: func(i *instruction) {
+				i.asCmpMemImm(newOperandMem(newAmodeRegRegShift(1, rbxVReg, r10VReg, 0)), 0x72, 1)
+			},
+			wantFormat: "cmpb $114, 1(%rbx,%r10,1)",
+			want:       "42807c130172",
+		},
+		{
+			setup:      func(i *instruction) { i.asCmpMemImm(newOperandMem(newAmodeImmReg(8, raxVReg)), 5, 4) },
+			wantFormat: "cmpl $5, 8(%rax)",
+			want:       "83780805",
+		},
+		{
+			setup:      func(i *instruction) { i.asCmpMemImm(newOperandMem(newAmodeImmReg(0, r12VReg)), 1000, 4) },
+			wantFormat: "cmpl $1000, (%r12)",
+			want:       "41813c24e8030000",
+		},
+		{
+			setup:      func(i *instruction) { i.asCmpMemImm(newOperandMem(newAmodeImmReg(16, rspVReg)), 0xffffffff, 8) },
+			wantFormat: "cmpq $-1, 16(%rsp)",
+			want:       "48837c2410ff",
+		},
 		// Three-operand AVX scalar arithmetic, as llvm-mc encodes it.
 		{
 			setup:      func(i *instruction) { i.asXmmRmRVex(sseOpcodeAddsd, newOperandReg(xmm3VReg), xmm2VReg, xmm1VReg) },

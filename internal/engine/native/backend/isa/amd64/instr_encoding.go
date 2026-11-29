@@ -734,6 +734,27 @@ func (i *instruction) encode(c backend.Compiler) (needsLabelResolution bool) {
 		encodeEncMem(c, legacyPrefixesNone, 0xf6, 1, 0, i.op1.addressMode(), rexInfo(0).clearW())
 		c.EmitByte(0x80)
 
+	case cmpMemImm:
+		rex := rexInfo(0).clearW()
+		if i.u2 == 8 {
+			rex = rex.setW()
+		}
+		imm := uint32(i.u1)
+		switch {
+		case i.u2 == 1:
+			// 80 /7 ib: cmp r/m8, imm8.
+			encodeEncMem(c, legacyPrefixesNone, 0x80, 1, 7, i.op1.addressMode(), rex)
+			c.EmitByte(byte(imm))
+		case lower8willSignExtendTo32(imm):
+			// 83 /7 ib.
+			encodeEncMem(c, legacyPrefixesNone, 0x83, 1, 7, i.op1.addressMode(), rex)
+			c.EmitByte(byte(imm))
+		default:
+			// 81 /7 id.
+			encodeEncMem(c, legacyPrefixesNone, 0x81, 1, 7, i.op1.addressMode(), rex)
+			c.Emit4Bytes(imm)
+		}
+
 	case cmpRmiR:
 		var opcode uint32
 		isCmp := i.u1 != 0
