@@ -3016,6 +3016,51 @@ func Test_loopCheck(t *testing.T) {
 `, format(actual.Operations))
 }
 
+// An entry check in a loop-free call tree bounds more than half a wasm.PreemptBudget of code, so it stands
+// for more than half of checkEvery: the interpreter acts on it as often as the compiler's check.
+func Test_entryCheckUnitsOfACallTree(t *testing.T) {
+	const n = 30
+	m := &wasm.Module{TypeSection: []wasm.FunctionType{v_v}}
+	for i := range n {
+		m.FunctionSection = append(m.FunctionSection, 0)
+		body := []byte{wasm.OpcodeNop, wasm.OpcodeEnd}
+		if i < n-1 {
+			body = []byte{wasm.OpcodeCall, byte(i + 1), wasm.OpcodeCall, byte(i + 1), wasm.OpcodeEnd}
+		}
+		m.CodeSection = append(m.CodeSection, wasm.Code{Body: body})
+	}
+	require.NoError(t, m.Validate(api.CoreFeaturesV2))
+	c, err := newCompiler(api.CoreFeaturesV2, 0, m)
+	require.NoError(t, err)
+	var checked int
+	for i := range n {
+		actual, err := c.Next()
+		require.NoError(t, err)
+		require.Equal(t, m.FunctionNeedsEntryCheck[i], actual.Operations[0].Kind == operationKindBuiltinFunctionCheckExitCode, "f%d", i)
+		if m.FunctionNeedsEntryCheck[i] {
+			checked++
+			require.True(t, actual.Operations[0].U1 > checkEvery/2, "f%d: %d", i, actual.Operations[0].U1)
+		}
+	}
+	require.True(t, checked > 0)
+}
+
+func Test_entryCheckUnits(t *testing.T) {
+	unit := uint32(wasm.PreemptBudget / checkEvery)
+	for _, tc := range []struct {
+		work  uint32
+		units uint64
+	}{
+		{work: 1, units: 1},
+		{work: unit - 1, units: 1},
+		{work: 10 * unit, units: 10},
+		{work: wasm.PreemptBudget, units: checkEvery},
+		{work: math.MaxUint32, units: checkEvery},
+	} {
+		require.Equal(t, tc.units, entryCheckUnits(tc.work), "work %d", tc.work)
+	}
+}
+
 // A function that recurses is checked on entry, unless its body opens with a
 // loop, whose own check every call runs first.
 func Test_entryCheck(t *testing.T) {

@@ -45,11 +45,15 @@ type Module struct {
 	// to the function runs at most, when that is sure to be short, and zero otherwise. See
 	// entryCheckBuilder.
 	FunctionCallWork []uint32
+	// FunctionEntryCheckWork is indexed by local function index and holds, for a function
+	// FunctionNeedsEntryCheck names, how much wasm code, in bytes, a call to it runs before it reaches
+	// another check, so the interpreter, which acts on only some checks, can tell how much one stands for.
+	FunctionEntryCheckWork []uint32
 	// ForeignFuncRefs is true when another module's function may reach this module's indirect calls,
 	// which then check for preemption first, as calls to imports do. See Module.foreignFuncRefs.
 	ForeignFuncRefs bool
-	// entryChecks collects FunctionNeedsEntryCheck's and FunctionCallWork's inputs while the functions
-	// are validated.
+	// entryChecks collects FunctionNeedsEntryCheck's, FunctionCallWork's and FunctionEntryCheckWork's
+	// inputs while the functions are validated.
 	entryChecks *entryCheckBuilder
 
 	// TypeSection contains the unique FunctionType of functions imported or defined in this module.
@@ -560,7 +564,7 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 	if enabledFeatures.IsEnabled(api.CoreFeatureExceptionHandling) {
 		m.mayThrow = &mayThrowBuilder{direct: make([]bool, len(functions)), imports: m.ImportFunctionCount}
 	}
-	m.FunctionNeedsEntryCheck, m.FunctionCallWork = nil, nil
+	m.FunctionNeedsEntryCheck, m.FunctionCallWork, m.FunctionEntryCheckWork = nil, nil, nil
 	m.FunctionCallEffects = nil
 	m.callEffects = newCallEffectsBuilder(m, uint32(len(functions)-len(m.FunctionSection)))
 	m.ForeignFuncRefs = m.foreignFuncRefs(declaredFuncIndexes, functions, globals, tags)
@@ -580,7 +584,7 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 			return fmt.Errorf("invalid %s: %w", m.funcDesc(SectionIDFunction, Index(idx)), err)
 		}
 	}
-	m.FunctionNeedsEntryCheck, m.FunctionCallWork = m.entryChecks.solve(declaredFuncIndexes)
+	m.FunctionNeedsEntryCheck, m.FunctionCallWork, m.FunctionEntryCheckWork = m.entryChecks.solve(declaredFuncIndexes)
 	m.entryChecks = nil
 	m.FunctionCallEffects = m.callEffects.solve()
 	m.callEffects = nil
