@@ -69,7 +69,7 @@ func testVecMap(t *testing.T) {
 	frontend.VecPlanHook = nil
 	require.NoError(t, err)
 	if runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" {
-		require.Equal(t, 24, vectorized, "every loop of the module but skip2's and pick's should be vectorized")
+		require.Equal(t, 26, vectorized, "every loop of the module but skip2's and pick's should be vectorized")
 	}
 	interp := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigInterpreter())
 	defer interp.Close(ctx)
@@ -217,6 +217,16 @@ func testVecMap(t *testing.T) {
 		{"fscale pivot zero", call{"fscale", []uint64{0, 500, f64(0), 8000}}},
 		{"fscale pivot negative zero", call{"fscale", []uint64{0, 500, f64(math.Copysign(0, -1)), 8000}}},
 		{"fscale pivot two", call{"fscale", []uint64{0, 500, f64(2), 8000}}},
+		{"hashfill", call{"hashfill", []uint64{0, 0, 20000}}},
+		{"hashfill from a start", call{"hashfill", []uint64{64, 1001, 9001}}},
+		{"hashfill misaligned", call{"hashfill", []uint64{3, 0, 600}}},
+		{"hashfill short", call{"hashfill", []uint64{0, 0, 6}}},
+		{"hashfill counter wraps", call{"hashfill", []uint64{0, api.EncodeI32(-1000), 1000}}},
+		{"hashfill runs off the end", call{"hashfill", []uint64{memSize - 4000, 0, 2000}}},
+		{"fill3", call{"fill3", []uint64{0, 9000}}},
+		{"fill3 not a multiple", call{"fill3", []uint64{4, 9001}}},
+		{"fill3 short", call{"fill3", []uint64{4, 2}}},
+		{"fill3 runs off the end", call{"fill3", []uint64{memSize - 3000, 3000}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

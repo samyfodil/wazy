@@ -311,4 +311,48 @@
         (f64.mul (f64.load (i32.add (local.get $a) (local.get $j)))
                  (f64.load (i32.add (local.get $a) (i32.shl (local.get $k) (i32.const 3))))))
       (br_if $l (i32.ne (local.tee $j (i32.add (local.get $j) (i32.const 8))) (local.get $n)))))
+
+  ;; Unrolled by two as clang emits a fill: the copy one element on stores first, each element is a hash of
+  ;; the counter, and the ne that ends it has the counter on its right. n is where the counter stops.
+  (func (export "hashfill") (param $p i32) (param $i i32) (param $n i32)
+    (local $t i32)
+    (loop $l
+      (i32.store (i32.add (local.get $p) (i32.const 4))
+        (i32.and
+          (i32.xor
+            (i32.shr_u
+              (local.tee $t
+                (i32.mul
+                  (i32.xor
+                    (i32.shr_u (local.tee $t (i32.add (local.get $i) (i32.const -1640531526))) (i32.const 16))
+                    (local.get $t))
+                  (i32.const -2048144789)))
+              (i32.const 13))
+            (local.get $t))
+          (i32.const 255)))
+      (i32.store (local.get $p)
+        (i32.and
+          (i32.xor
+            (i32.shr_u
+              (local.tee $t
+                (i32.mul
+                  (i32.xor
+                    (i32.shr_u (local.tee $t (i32.add (local.get $i) (i32.const -1640531527))) (i32.const 16))
+                    (local.get $t))
+                  (i32.const -2048144789)))
+              (i32.const 13))
+            (local.get $t))
+          (i32.const 255)))
+      (local.set $p (i32.add (local.get $p) (i32.const 8)))
+      (br_if $l (i32.ne (local.get $n) (local.tee $i (i32.add (local.get $i) (i32.const 2)))))))
+
+  ;; Unrolled by three, its stores out of order: d[3k+j] = (3k+j) * 7 + 5, counting up to n by lt_u.
+  (func (export "fill3") (param $d i32) (param $n i32)
+    (local $i i32)
+    (loop $l
+      (i32.store offset=8 (local.get $d) (i32.add (i32.mul (i32.add (local.get $i) (i32.const 2)) (i32.const 7)) (i32.const 5)))
+      (i32.store (local.get $d) (i32.add (i32.mul (local.get $i) (i32.const 7)) (i32.const 5)))
+      (i32.store offset=4 (local.get $d) (i32.add (i32.mul (i32.add (local.get $i) (i32.const 1)) (i32.const 7)) (i32.const 5)))
+      (local.set $d (i32.add (local.get $d) (i32.const 12)))
+      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 3))) (local.get $n)))))
 )

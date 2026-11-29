@@ -1,7 +1,9 @@
 package frontend
 
 import (
+	"cmp"
 	"runtime"
+	"slices"
 
 	"github.com/samyfodil/wazy/internal/leb128"
 	"github.com/samyfodil/wazy/internal/wasm"
@@ -1248,6 +1250,10 @@ func (pl *vecPlanner) normalizeExit() bool {
 		pl.why = "exit condition"
 		return false
 	}
+	// ne holds either way round, so the moving side may be on the right.
+	if p.condOp == wasm.OpcodeI32Ne && p.stride(p.condA) == 0 && p.stride(p.condB) != 0 {
+		p.condA, p.condB = p.condB, p.condA
+	}
 	// A counter may count down only to an exact equality: lt_s and lt_u need it to count up.
 	if d := int32(p.stride(p.condA)); d == 0 || d < 0 && p.condOp != wasm.OpcodeI32Ne || p.stride(p.condB) != 0 {
 		pl.why = "exit step"
@@ -1267,6 +1273,10 @@ func (pl *vecPlanner) affines() []vecAffine {
 	}
 	return append(out, p.condA, p.condB)
 }
+
+// iotaStep returns how far the iota a moves from one element to the next: an unrolled body's copies are
+// consecutive elements, so its stride per source iteration splits among them.
+func (p *vecPlan) iotaStep(a vecAffine) uint32 { return p.stride(a) / p.unroll }
 
 // stride returns how far, in bytes, an address advances per source iteration.
 func (p *vecPlan) stride(a vecAffine) uint32 {
@@ -1292,6 +1302,20 @@ func (pl *vecPlanner) reroll() bool {
 			return false
 		}
 	}
+	// The copies may store in any order, highest element first among them: copy zero is the lowest.
+	ref := p.stores[0]
+	for _, s := range p.stores {
+		if _, ok := shiftOf(ref, s); !ok {
+			pl.why = "store shift"
+			return false
+		}
+	}
+	slices.SortStableFunc(p.stores, func(a, b vecAccess) int {
+		da, _ := shiftOf(ref, a)
+		db, _ := shiftOf(ref, b)
+		return cmp.Compare(da, db)
+	})
+	p.unroll = u
 	for k, s := range p.stores {
 		if p.stride(s.addr) != stride {
 			pl.why = "store stride"
@@ -1306,7 +1330,6 @@ func (pl *vecPlanner) reroll() bool {
 			return false
 		}
 	}
-	p.unroll = u
 	return pl.selfPartners(p.stores[0].node)
 }
 
@@ -1352,7 +1375,7 @@ func shiftOf(a, b vecAccess) (int64, bool) {
 func (pl *vecPlanner) sameShifted(a, b uint8, shift int64) bool {
 	p := &pl.p
 	na, nb := p.nodes[a], p.nodes[b]
-	if na.op != nb.op || na.arg != nb.arg && na.op != vecOpLoad && na.op != vecOpInvAff {
+	if na.op != nb.op || na.arg != nb.arg && na.op != vecOpLoad && na.op != vecOpInvAff && na.op != vecOpIota {
 		return false
 	}
 	switch {
@@ -1369,7 +1392,14 @@ func (pl *vecPlanner) sameShifted(a, b uint8, shift int64) bool {
 	case na.op == vecOpInvAff:
 		return p.invAffs[na.arg] == p.invAffs[nb.arg]
 	case na.op == vecOpIota:
-		return false // A copy's iota moves on from copy zero's.
+		// A copy's iota moves on from copy zero's by a step per element it is further on.
+		ia, ib := p.invAffs[na.arg], p.invAffs[nb.arg]
+		k, s := shift/int64(p.elemSize), p.stride(ia)
+		if shift%int64(p.elemSize) != 0 || p.unroll == 0 || s%p.unroll != 0 {
+			return false
+		}
+		ia.konst += uint32(k) * (s / p.unroll)
+		return ia == ib
 	case na.op == vecOpConst:
 		return na.bits == nb.bits
 	case vecUnaryOp(na.op):

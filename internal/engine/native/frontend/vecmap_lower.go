@@ -454,7 +454,7 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 				v = aff(p.invAffs[nd.arg])
 			case vecOpIota:
 				it32 := builder.AllocateInstruction().AsIreduce(it, ssa.TypeI32).Insert(builder).Return()
-				v = bin(ssa.OpcodeIadd, aff(p.invAffs[nd.arg]), mulK(it32, uint64(p.stride(p.invAffs[nd.arg]))))
+				v = bin(ssa.OpcodeIadd, aff(p.invAffs[nd.arg]), mulK(it32, uint64(p.iotaStep(p.invAffs[nd.arg]))))
 			case vecOpLoad:
 				acc := p.loads[nd.arg]
 				if p.stride(acc.addr) == 0 {
@@ -584,7 +584,7 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 		case vecInvIotaBase:
 			continue
 		case vecInvIotaStep:
-			invs[k] = i32(p.stride(iotas[src.arg]))
+			invs[k] = i32(p.iotaStep(iotas[src.arg]))
 		case vecInvLoad:
 			lo := invLoOf(int(src.arg))
 			inBounds(lo, i64(e))
@@ -642,7 +642,7 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 		done32 := builder.AllocateInstruction().AsIreduce(doneSoFar, ssa.TypeI32).Insert(builder).Return()
 		for k, src := range invSrc {
 			if src.kind == vecInvIotaBase {
-				invs[k] = toVec(bin(ssa.OpcodeIadd, iotaBase[src.arg], mulK(done32, uint64(p.stride(iotas[src.arg])))))
+				invs[k] = toVec(bin(ssa.OpcodeIadd, iotaBase[src.arg], mulK(done32, uint64(p.iotaStep(iotas[src.arg])))))
 			}
 		}
 	}
