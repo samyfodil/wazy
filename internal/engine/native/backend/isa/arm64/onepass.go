@@ -594,6 +594,23 @@ func (o *onePass) writable(e opEntry) regalloc.RealReg {
 	return t
 }
 
+// inRegister is the register e's value already is in, with no instruction to put it there, or
+// RealRegInvalid.
+func (o *onePass) inRegister(e opEntry) regalloc.RealReg {
+	switch e.kind {
+	case opReg:
+		return e.reg
+	case opLocalRef:
+		return o.locals[e.idx].reg
+	case opConst:
+		if e.imm == 0 && !e.fp {
+			return xzr
+		}
+		return o.hoistedReg(e)
+	}
+	return regalloc.RealRegInvalid
+}
+
 // into puts e's value in register dst, releasing what held it.
 func (o *onePass) into(dst regalloc.VReg, e opEntry) {
 	switch e.kind {
@@ -1467,14 +1484,25 @@ func (o *onePass) beforeCall(ft *wasm.FunctionType, abi *backend.FunctionABI) {
 			o.moves = append(o.moves, opMove{dst: arg.Reg.RealReg(), e: e})
 			continue
 		}
-		r := o.read(e)
+		// The register arguments may hold every temporary, and none is left on the stack to spill: an
+		// argument in no register goes through opLimit, whose bound a call drops anyway, a float's bits
+		// as well as an integer's.
+		src := opLimit
+		if r := o.inRegister(e); r != regalloc.RealRegInvalid {
+			src = vreg(r)
+		} else {
+			o.into(opLimit, e)
+			o.limit = 0
+		}
 		o.lowering()
 		a := m.resolveAddressModeForOffset(arg.Offset-slots, arg.Type.Bits(), spVReg, true)
 		o.flushPending()
 		st := m.allocateInstr()
-		st.asStore(operandNR(vreg(r)), a, arg.Type.Bits())
+		st.asStore(operandNR(src), a, arg.Type.Bits())
 		o.emit(st)
-		o.release(r)
+		if src != opLimit {
+			o.release(src.RealReg())
+		}
 	}
 	if m.maxRequiredStackSizeForCalls < slots+16 {
 		m.maxRequiredStackSizeForCalls = slots + 16

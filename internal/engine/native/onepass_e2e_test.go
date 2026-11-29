@@ -538,3 +538,69 @@ func TestOnePassStackParams(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, sum(passed)+vals[len(vals)-1], math.Float64frombits(res[0]))
 }
+
+// TestOnePassStackParamsInSlots calls with more params than there are registers for, every one the result
+// of an instruction, as TinyGo's netip.AddrFrom16 takes its 16 bytes: they fill every temporary, so the
+// deepest are spilled to slots, the first to go on the stack among them, and that one must get there with no
+// temporary free and none left on the operand stack to spill.
+func TestOnePassStackParamsInSlots(t *testing.T) {
+	restore, ok := native.SetTierUpForTest(1 << 40)
+	if !ok {
+		t.Skip("no one-pass compiler on this architecture")
+	}
+	defer restore()
+
+	const n = 17
+	i32 := wasm.ValueTypeI32
+	params := make([]wasm.ValueType, n)
+	for k := range params {
+		params[k] = i32
+	}
+	// callee is the sum of its params, each times its place counting from one.
+	var callee []byte
+	for k := range n {
+		callee = append(callee, wasm.OpcodeLocalGet, byte(k), wasm.OpcodeI32Const, byte(k+1), wasm.OpcodeI32Mul)
+		if k > 0 {
+			callee = append(callee, wasm.OpcodeI32Add)
+		}
+	}
+	callee = append(callee, wasm.OpcodeEnd)
+	// caller passes its param plus 56, then the 16 bytes at its param.
+	caller := []byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Const, 56, wasm.OpcodeI32Add}
+	for k := range n - 1 {
+		caller = append(caller, wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Load8U, 0, byte(k))
+	}
+	caller = append(caller, wasm.OpcodeCall, 0, wasm.OpcodeEnd)
+	bytes := make([]byte, n-1)
+	for k := range bytes {
+		bytes[k] = byte(3*k + 200)
+	}
+	m := &wasm.Module{
+		TypeSection: []wasm.FunctionType{
+			{Params: params, Results: []wasm.ValueType{i32}},
+			{Params: []wasm.ValueType{i32}, Results: []wasm.ValueType{i32}},
+		},
+		FunctionSection: []wasm.Index{0, 1},
+		MemorySection:   []wasm.Memory{{Min: 1}},
+		CodeSection:     []wasm.Code{{Body: callee}, {Body: caller}},
+		ExportSection:   []wasm.Export{{Name: "caller", Type: wasm.ExternTypeFunc, Index: 1}},
+	}
+
+	taken, _ := native.OnePassStats()
+	ctx := context.Background()
+	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	defer r.Close(ctx)
+	mod, err := r.Instantiate(ctx, binaryencoding.EncodeModule(m))
+	require.NoError(t, err)
+	now, _ := native.OnePassStats()
+	require.Equal(t, int64(2), now-taken)
+	require.True(t, mod.Memory().Write(100, bytes))
+
+	want := uint32(100 + 56)
+	for k, b := range bytes {
+		want += uint32(k+2) * uint32(b)
+	}
+	res, err := mod.ExportedFunction("caller").Call(ctx, 100)
+	require.NoError(t, err)
+	require.Equal(t, uint64(want), res[0])
+}
