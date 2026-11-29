@@ -491,21 +491,18 @@ var condBranchMatches = [...]ssa.Opcode{ssa.OpcodeIcmp, ssa.OpcodeFcmp}
 
 func (m *machine) lowerBrTable(index ssa.Value, targets ssa.Values) {
 	_v := m.getOperand_Reg(m.c.ValueDefinition(index))
-	v := m.copyToTmp(_v.reg())
-
 	targetCount := len(targets.View())
 
-	// First, we need to do the bounds check.
-	maxIndex := m.c.AllocateVReg(ssa.TypeI32)
-	m.lowerIconst(maxIndex, uint64(targetCount-1), false)
-	cmp := m.allocateInstr().asCmpRmiR(true, newOperandReg(maxIndex), v, false)
-	m.insert(cmp)
+	// An index past the table goes straight to the default, the last target. A clamp would keep the
+	// default's slot in the table, but makes the indirect jump wait on the comparison every time. The
+	// register allocator adds nothing after the branch that the default needs: what it reloads there is
+	// for the table lookup alone.
+	v := m.c.AllocateVReg(ssa.TypeI64)
+	m.insert(m.allocateInstr().asMovzxRmR(extModeLQ, _v, v))
+	m.insert(m.allocateInstr().asCmpRmiR(true, newOperandImm32(uint32(targetCount-1)), v, false))
+	defaultBlk := m.c.SSABuilder().BasicBlock(ssa.BasicBlockID(targets.View()[targetCount-1]))
+	m.insert(m.allocateInstr().asJmpIf(condNB, newOperandLabel(ssaBlockLabel(defaultBlk))))
 
-	// Then do the conditional move maxIndex to v if v > maxIndex.
-	cmov := m.allocateInstr().asCmove(condNB, newOperandReg(maxIndex), v, false)
-	m.insert(cmov)
-
-	// Now that v has the correct index. Load the address of the jump table into the addr.
 	addr := m.c.AllocateVReg(ssa.TypeI64)
 	leaJmpTableAddr := m.allocateInstr()
 	m.insert(leaJmpTableAddr)
