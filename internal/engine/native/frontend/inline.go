@@ -28,7 +28,7 @@ func (c *Compiler) isInlinableLeaf(fnIndex uint32) bool {
 		return false
 	}
 	i := fnIndex - c.m.ImportFunctionCount
-	if int(i) >= len(c.m.CodeSection) {
+	if int(i) >= len(c.m.CodeSection) || i >= nativeapi.MaxInlinedCallee {
 		return false
 	}
 	if len(c.leafKinds) != len(c.m.CodeSection) {
@@ -134,12 +134,13 @@ func (c *Compiler) inlineLeaf(fnIndex uint32) {
 	}
 
 	c.wasmFunctionBody = code.Body
+	outer := c.inlinedCallee
 	c.inlinedCallee = i + 1
 	for state.pc = 0; state.pc < len(code.Body)-1; {
 		c.lowerCurrentOpcode()
 		c.syncKnownSafeBounds()
 	}
-	c.inlinedCallee = 0
+	c.inlinedCallee = outer
 
 	c.inlineLocals = c.wasmLocalToVariable
 	c.wasmFunctionBody, state.pc, c.wasmLocalToVariable = body, pc, locals
@@ -150,7 +151,7 @@ func (c *Compiler) inlineLeaf(fnIndex uint32) {
 // a backtrace through one has a frame for the copy (see ssa.Instruction.MarkInlinedCall).
 func (c *Compiler) isInlinableSelf(fnIndex uint32) bool {
 	if !c.inlineLeaves || c.needListener || c.needSourceOffsetInfo || c.inlinedCallee != 0 || c.inlineBase != 0 ||
-		fnIndex != c.m.ImportFunctionCount+c.wasmLocalFunctionIndex {
+		fnIndex != c.m.ImportFunctionCount+c.wasmLocalFunctionIndex || c.wasmLocalFunctionIndex >= nativeapi.MaxInlinedCallee {
 		return false
 	}
 	if c.selfInlinable == leafUnknown {
@@ -174,7 +175,7 @@ func (c *Compiler) inlineSelf(fnIndex uint32) {
 	state := c.state()
 
 	locals := c.wasmLocalToVariable
-	c.wasmLocalToVariable = c.inlineLocals[:0]
+	c.wasmLocalToVariable = c.selfLocals[:0]
 	args := state.values[len(state.values)-len(typ.Params):]
 	for j, t := range typ.Params {
 		v := builder.DeclareVariable(WasmTypeToSSAType(t))
@@ -209,7 +210,7 @@ func (c *Compiler) inlineSelf(fnIndex uint32) {
 	c.inlinedCallee, c.inlineBase = 0, 0
 	state.pc, c.branchHintAt = pc, hintAt
 
-	c.inlineLocals = c.wasmLocalToVariable
+	c.selfLocals = c.wasmLocalToVariable
 	c.wasmLocalToVariable = locals
 }
 
@@ -234,7 +235,12 @@ func zeroOf(b ssa.Builder, t ssa.Type) ssa.Value {
 // lowering it carries the callee, so the trap's backtrace can still show the frame a call would have
 // had: see callEngine.addInlinedFrame.
 func (c *Compiler) memoryOutOfBoundsCode() nativeapi.ExitCode {
-	return nativeapi.ExitCodeMemoryOutOfBounds | nativeapi.ExitCode(c.inlinedCallee)<<8
+	var copies nativeapi.ExitCode
+	if c.inlineBase > 0 && c.inlinedCallee != c.wasmLocalFunctionIndex+1 { // a leaf inlined in a copy
+		copies = 1
+	}
+	return nativeapi.ExitCodeMemoryOutOfBounds | nativeapi.ExitCode(c.inlinedCallee)<<8 |
+		copies<<nativeapi.InlinedFramesShift
 }
 
 // foldInlined simplifies an add, or or mul of a constant 0 or 1 inside a body inlineLeaf is lowering.

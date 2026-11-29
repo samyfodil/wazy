@@ -54,6 +54,15 @@ const (
 
 const ExitCodeMask = 0xff
 
+// InlinedFramesShift and MaxInlinedCallee lay out the payload of an ExitCodeMemoryOutOfBounds raised in
+// code the compiler inlined: below InlinedFramesShift, one more than the local index of the innermost
+// function inlined, and above it, how many copies of the function holding the access, each lowered in
+// place of a call to it, enclose that one.
+const (
+	InlinedFramesShift = 30
+	MaxInlinedCallee   = 1<<(InlinedFramesShift-8) - 1
+)
+
 // String implements fmt.Stringer.
 func (e ExitCode) String() string {
 	switch e {

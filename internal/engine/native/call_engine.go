@@ -380,14 +380,23 @@ func withInlinedFrames(addrs []uintptr) []uintptr {
 	return out
 }
 
-// addInlinedFrame adds the frame of the local function index, whose body the compiler lowered
-// in place of a call in the function holding addr (see frontend.Compiler.inlineLeaf), so a trap
-// in it shows the frame the call would have had. Such a body is never compiled with listeners or
-// source information.
-func (c *callEngine) addInlinedFrame(builder wasmdebug.ErrorBuilder, addr uintptr, index wasm.Index) {
-	if cm := c.compiledModuleOf(addr); cm != nil {
+// addInlinedFrames adds the frames of the functions whose bodies the compiler lowered in place of calls
+// in the function holding addr (see frontend.Compiler.inlineLeaf and inlineSelf), where an
+// out-of-bounds exit with code ec was raised, so the trap shows the frames the calls would have had:
+// the innermost function's, then one of the function holding addr for each copy of its body around it.
+// Such a body is never compiled with listeners or source information.
+func (c *callEngine) addInlinedFrames(builder wasmdebug.ErrorBuilder, addr uintptr, ec nativeapi.ExitCode) {
+	cm := c.compiledModuleOf(addr)
+	if cm == nil {
+		return
+	}
+	add := func(index wasm.Index) {
 		def := cm.module.FunctionDefinition(cm.module.ImportFunctionCount + index)
 		builder.AddFrame(def.DebugName(), def.ParamTypes(), def.ResultTypes(), nil)
+	}
+	add(wasm.Index(ec>>8&nativeapi.MaxInlinedCallee - 1))
+	for range ec >> nativeapi.InlinedFramesShift {
+		add(cm.functionIndexOf(addr))
 	}
 }
 
@@ -674,7 +683,7 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			builder := wasmdebug.NewErrorBuilder()
 			if c.execCtx.stackPointerBeforeGoCall != nil {
 				if ec := c.execCtx.exitCode; ec&nativeapi.ExitCodeMask == nativeapi.ExitCodeMemoryOutOfBounds && ec>>8 != 0 {
-					c.addInlinedFrame(builder, uintptr(unsafe.Pointer(c.execCtx.goCallReturnAddress)), wasm.Index(ec>>8-1))
+					c.addInlinedFrames(builder, uintptr(unsafe.Pointer(c.execCtx.goCallReturnAddress)), ec)
 				}
 				def, lsn := c.addFrame(builder, uintptr(unsafe.Pointer(c.execCtx.goCallReturnAddress)))
 				if lsn != nil {

@@ -115,6 +115,8 @@ type Compiler struct {
 	// leafKinds caches isInlinableLeaf per local function, and inlineLocals is inlineLeaf's scratch.
 	leafKinds    []byte
 	inlineLocals []ssa.Variable
+	// selfLocals is inlineSelf's: a leaf inlined in a copy must not reuse the copy's variables.
+	selfLocals []ssa.Variable
 	// inlineLeaves turns isInlinableLeaf on; see SetInlineLeaves.
 	inlineLeaves bool
 	// vecMap turns vector map loops on; see SetVecMap.

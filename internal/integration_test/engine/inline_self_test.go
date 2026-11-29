@@ -57,6 +57,12 @@ func TestInlineSelf(t *testing.T) {
 	for a := uint64(0); a <= 6; a++ {
 		calls = append(calls, call{"pair", []uint64{a, 3}})
 	}
+	for n := uint64(0); n <= 12; n++ {
+		calls = append(calls, call{"mixed", []uint64{n}})
+	}
+	for k := uint64(0); k <= 12; k++ {
+		calls = append(calls, call{"walk", []uint64{65536 - 4*k, 10}})
+	}
 	for _, c := range calls {
 		want := run(wazy.NewRuntimeConfigInterpreter(), c.name, c.params...)
 		got := run(wazy.NewRuntimeConfigCompiler(), c.name, c.params...)
