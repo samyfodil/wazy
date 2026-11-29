@@ -192,7 +192,8 @@ type cloneMark struct {
 // memory, where only pure instructions, loads and other bounds checks run between them: the earlier one
 // checks the greater ceiling of the two, and the later one goes. Two fields of a struct read one after
 // the other then cost one check. A check that would have trapped later traps earlier instead, as out of
-// bounds still, with nothing observable having happened between.
+// bounds still, with nothing observable having happened between. With debug info, where a trap reports
+// its place in the source, only a check of the same place widens.
 func passWidenMemoryBoundsOpt(b *builder) {
 	type open struct {
 		base, memLen ValueID
@@ -216,7 +217,12 @@ func passWidenMemoryBoundsOpt(b *builder) {
 					opens = append(opens, open{base: base, memLen: memLen, ceil: ceil, check: cur, ext: ext, lenV: lenV})
 					break
 				}
-				if o := &opens[i]; ceil > o.ceil {
+				if o := &opens[i]; ceil > o.ceil && o.check.sourceOffset != cur.sourceOffset {
+					// The earlier check trapping for this access would put the trap at the earlier one's
+					// place in the source: this one stays, and checks for those after it.
+					*o = open{base: base, memLen: memLen, ceil: ceil, check: cur, ext: ext, lenV: lenV}
+					break
+				} else if ceil > o.ceil {
 					// memLen < zext(base) + ceil: the form that holds for any ceiling.
 					k := b.insertBefore(blk, o.check, b.AllocateInstruction().AsIconst64(ceil))
 					end := b.insertBefore(blk, o.check, b.AllocateInstruction().AsIadd(o.ext, k))
