@@ -20,7 +20,6 @@ func NewBackend() backend.Machine {
 		cpuFeatures:                         platform.CpuFeatures,
 		regAlloc:                            regalloc.NewAllocator[*instruction, *labelPosition, *regAllocFn](regInfo),
 		spillSlots:                          map[regalloc.VRegID]int64{},
-		threadBegins:                        map[*instruction]label{},
 		remat:                               map[regalloc.VRegID]uint64{},
 		amodePool:                           nativeapi.NewPool[amode](nil),
 		labelPositionPool:                   nativeapi.NewIDedPool[labelPosition](resetLabelPosition),
@@ -87,6 +86,8 @@ type (
 		// backend.Machine.EhCtxSlotOffsets. P3.0 groundwork; nothing reads
 		// the slots yet.
 		hasEHContext bool
+		// ctxPinned is set by PinContext: see execCtxArgVReg.
+		ctxPinned bool
 		// yields are the yields lowered so far: see reloadYieldContexts.
 		yields        []*instruction
 		currentABI    *backend.FunctionABI
@@ -99,13 +100,15 @@ type (
 		// remat holds the bits of each float constant LICM pinned, by its VReg: spilling one stores
 		// nothing and reloading it loads the constant again. See insertReloadRegisterAt.
 		remat map[regalloc.VRegID]uint64
-		// threadTargets and threadBegins are threadJumps' scratch.
+		// threadTargets is threadJumps' scratch.
 		threadTargets []label
-		threadBegins  map[*instruction]label
 		// threadJumpsBuf is threadJumps' scratch.
 		threadJumpsBuf, threadCondJumpsBuf []*instruction
 		// foldRegs is foldReloads' scratch.
 		foldRegs []regalloc.VReg
+		// onePass is Compile's state, kept to reuse its slices.
+		onePass onePass
+
 		// jmpTableTargets holds the labels of the jump table targets.
 		jmpTableTargets [][]uint32
 		// jmpTableTargetNext is the index to the jmpTableTargets slice to be used for the next jump table.
@@ -221,6 +224,9 @@ func (m *machine) getOrAllocateConstLabel(i *int, _var []byte) label {
 type trapIsland struct {
 	code nativeapi.ExitCode
 	l    label
+	// src is where in the wasm binary the one trap the island serves is, for an island of its own:
+	// see newTrapIsland.
+	src ssa.SourceOffset
 }
 
 // preemptIsland is the out-of-line half of a masked preemption check: at l, it
@@ -237,12 +243,18 @@ type preemptIsland struct {
 // itself is materialized by emitTrapIslands after register allocation.
 func (m *machine) getOrCreateTrapIsland(code nativeapi.ExitCode) label {
 	for _, ti := range m.trapIslands {
-		if ti.code == code {
+		if ti.code == code && !ti.src.Valid() {
 			return ti.l
 		}
 	}
+	return m.newTrapIsland(code, ssa.SourceOffsetUnknown)
+}
+
+// newTrapIsland returns the label of a trap island for the given exit code of the one trap at src in the
+// wasm binary, which a trap's source position then maps to, or of a shared one if src is not valid.
+func (m *machine) newTrapIsland(code nativeapi.ExitCode, src ssa.SourceOffset) label {
 	l, _ := m.allocateLabel()
-	m.trapIslands = append(m.trapIslands, trapIsland{code: code, l: l})
+	m.trapIslands = append(m.trapIslands, trapIsland{code: code, l: l, src: src})
 	return l
 }
 
@@ -262,6 +274,7 @@ func (m *machine) Reset() {
 
 	m.stackBoundsCheckDisabled = false
 	m.hasEHContext = false
+	m.ctxPinned = false
 	m.yields = m.yields[:0]
 	m.regAlloc.Reset()
 	m.labelPositionPool.Reset()
@@ -386,9 +399,24 @@ func (m *machine) EhCtxSlotOffsets() (execCtxOffset, moduleCtxOffset int64) {
 // (execCtx only -- reloaded there instead of being re-saved at every trap
 // site; see lowerExitIfTrueWithCodeShared / emitTrapIslands). Trap islands are
 // created during lowering, so len(trapIslands) is final by RegAlloc time. Yields
-// use it where it is there: see reloadYieldContexts.
+// use it where it is there: see reloadYieldContexts. A function that pins the
+// execution context needs neither.
 func (m *machine) needsCtxSlot() bool {
-	return m.hasEHContext || len(m.trapIslands) > 0
+	return m.hasEHContext || len(m.trapIslands) > 0 && !m.ctxPinned
+}
+
+// execCtxKept reports whether execCtxArgVReg holds the execution context throughout the function, which
+// is known once registers are allocated: it does if the function pins it, or never writes it.
+func (m *machine) execCtxKept() bool {
+	if m.ctxPinned {
+		return true
+	}
+	for _, r := range m.clobberedRegs {
+		if r == execCtxArgVReg {
+			return false
+		}
+	}
+	return true
 }
 
 // RegAlloc implements backend.Machine.
@@ -399,9 +427,16 @@ func (m *machine) RegAlloc() {
 	// many spill slots this function ends up needing.
 	if m.needsCtxSlot() {
 		m.spillSlotSize = ehCtxReservedSlotSize
-		m.reloadYieldContexts()
+		if !m.ctxPinned {
+			m.reloadYieldContexts()
+		}
 	}
 	m.regAllocStarted = true
+	if m.ctxPinned {
+		m.regAlloc.Reserve(ctxRegs)
+	} else {
+		m.regAlloc.Reserve(0)
+	}
 	m.regAlloc.DoAllocation(&m.regAllocFn)
 	// Now that we know the final spill slot size, we must align spillSlotSize to 16 bytes.
 	m.spillSlotSize = (m.spillSlotSize + 15) &^ 15
@@ -456,21 +491,18 @@ var condBranchMatches = [...]ssa.Opcode{ssa.OpcodeIcmp, ssa.OpcodeFcmp}
 
 func (m *machine) lowerBrTable(index ssa.Value, targets ssa.Values) {
 	_v := m.getOperand_Reg(m.c.ValueDefinition(index))
-	v := m.copyToTmp(_v.reg())
-
 	targetCount := len(targets.View())
 
-	// First, we need to do the bounds check.
-	maxIndex := m.c.AllocateVReg(ssa.TypeI32)
-	m.lowerIconst(maxIndex, uint64(targetCount-1), false)
-	cmp := m.allocateInstr().asCmpRmiR(true, newOperandReg(maxIndex), v, false)
-	m.insert(cmp)
+	// An index past the table goes straight to the default, the last target. A clamp would keep the
+	// default's slot in the table, but makes the indirect jump wait on the comparison every time. The
+	// register allocator adds nothing after the branch that the default needs: what it reloads there is
+	// for the table lookup alone.
+	v := m.c.AllocateVReg(ssa.TypeI64)
+	m.insert(m.allocateInstr().asMovzxRmR(extModeLQ, _v, v))
+	m.insert(m.allocateInstr().asCmpRmiR(true, newOperandImm32(uint32(targetCount-1)), v, false))
+	defaultBlk := m.c.SSABuilder().BasicBlock(ssa.BasicBlockID(targets.View()[targetCount-1]))
+	m.insert(m.allocateInstr().asJmpIf(condNB, newOperandLabel(ssaBlockLabel(defaultBlk))))
 
-	// Then do the conditional move maxIndex to v if v > maxIndex.
-	cmov := m.allocateInstr().asCmove(condNB, newOperandReg(maxIndex), v, false)
-	m.insert(cmov)
-
-	// Now that v has the correct index. Load the address of the jump table into the addr.
 	addr := m.c.AllocateVReg(ssa.TypeI64)
 	leaJmpTableAddr := m.allocateInstr()
 	m.insert(leaJmpTableAddr)
@@ -588,7 +620,7 @@ func (m *machine) LowerConditionalBranch(b *ssa.Instruction) {
 		// First, perform the comparison and set the flag.
 		xd, yd := m.c.ValueDefinition(x), m.c.ValueDefinition(y)
 		if !m.tryLowerBandToFlag(xd, yd) {
-			m.lowerIcmpToFlag(xd, yd, x.Type() == ssa.TypeI64)
+			m.lowerIcmpToFlag(xd, yd, c, x.Type() == ssa.TypeI64)
 		}
 
 		// Then perform the conditional branch.
@@ -625,20 +657,49 @@ func (m *machine) LowerConditionalBranch(b *ssa.Instruction) {
 
 		cvalDef.Instr.MarkLowered()
 	default:
-		v := m.getOperand_Reg(cvalDef)
-
 		var cc cond
 		if b.Opcode() == ssa.OpcodeBrz {
 			cc = condZ
 		} else {
 			cc = condNZ
 		}
+		if m.lowerAddConstToFlag(cvalDef, b) {
+			m.insert(m.allocateInstr().asJmpIf(cc, newOperandLabel(target)))
+			return
+		}
+		v := m.getOperand_Reg(cvalDef)
 
 		// Perform test %v, %v to set the flag.
 		cmp := m.allocateInstr().asCmpRmiR(false, v, v.reg(), false)
 		m.insert(cmp)
 		m.insert(m.allocateInstr().asJmpIf(cc, newOperandLabel(target)))
 	}
+}
+
+// lowerAddConstToFlag lowers def, the value branch tests against zero, when it is an add of a
+// constant made right before branch: the add sets the flag itself, and fuses with the jump, rather than
+// leaving it to a test of its own. A loop counting down to its preemption check is one (see
+// ssa.Builder.Countdown). The sum may have other uses, so it is made as usual, into its own register.
+func (m *machine) lowerAddConstToFlag(def backend.SSAValueDefinition, branch *ssa.Instruction) bool {
+	if !def.IsFromInstr() || def.Instr.Opcode() != ssa.OpcodeIadd || def.Instr.Next() != branch || def.Instr.Lowered() {
+		return false
+	}
+	x, y := def.Instr.Arg2()
+	yDef := m.c.ValueDefinition(y)
+	if !yDef.IsFromInstr() || !yDef.Instr.Constant() {
+		return false
+	}
+	_64 := x.Type().Bits() == 64
+	imm, ok := asImm32Operand(yDef.Instr.ConstantVal(), !_64)
+	if !ok {
+		return false
+	}
+	rn := m.getOperand_Reg(m.c.ValueDefinition(x))
+	tmp := m.copyToTmp(rn.reg())
+	m.insert(m.allocateInstr().asAluRmiR(aluRmiROpcodeAdd, imm, tmp, _64))
+	m.copyTo(tmp, m.c.VRegOf(def.Instr.Return()))
+	def.Instr.MarkLowered()
+	return true
 }
 
 // LowerInstr implements backend.Machine.
@@ -1222,15 +1283,8 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 		execCtx, code := instr.ExitWithCodeData()
 		m.lowerExitWithCode(m.c.VRegOf(execCtx), code)
 	case ssa.OpcodeExitIfTrueWithCode:
-		execCtx, c, code := instr.ExitIfTrueWithCodeData()
-		if instr.SourceOffset().Valid() {
-			// When source offset info is tracked (debug info), keep the exit
-			// sequence inline so the recorded trap address maps back to this
-			// specific site.
-			m.lowerExitIfTrueWithCode(m.c.VRegOf(execCtx), c, code)
-		} else {
-			m.lowerExitIfTrueWithCodeShared(c, code)
-		}
+		_, c, code := instr.ExitIfTrueWithCodeData()
+		m.lowerExitIfTrueWithCodeShared(c, code, instr.SourceOffset())
 	case ssa.OpcodeLoad:
 		ptr, offset, typ := instr.LoadData()
 		dst := m.c.VRegOf(instr.Return())
@@ -1501,7 +1555,7 @@ func (m *machine) lowerFcmp(instr *ssa.Instruction) {
 
 func (m *machine) lowerIcmp(instr *ssa.Instruction) {
 	x, y, c := instr.IcmpData()
-	m.lowerIcmpToFlag(m.c.ValueDefinition(x), m.c.ValueDefinition(y), x.Type() == ssa.TypeI64)
+	m.lowerIcmpToFlag(m.c.ValueDefinition(x), m.c.ValueDefinition(y), c, x.Type() == ssa.TypeI64)
 	rd := m.c.VRegOf(instr.Return())
 	tmp := m.c.AllocateVReg(ssa.TypeI32)
 	m.insert(m.allocateInstr().asSetcc(condFromSSAIntCmpCond(c), tmp))
@@ -1548,7 +1602,7 @@ func (m *machine) lowerSelect(x, y, cval, ret ssa.Value) {
 	case ssa.OpcodeIcmp:
 		icmp := cvalDef.Instr
 		xc, yc, cc := icmp.IcmpData()
-		m.lowerIcmpToFlag(m.c.ValueDefinition(xc), m.c.ValueDefinition(yc), xc.Type() == ssa.TypeI64)
+		m.lowerIcmpToFlag(m.c.ValueDefinition(xc), m.c.ValueDefinition(yc), cc, xc.Type() == ssa.TypeI64)
 		cond = condFromSSAIntCmpCond(cc)
 		icmp.MarkLowered()
 	default: // TODO: match ssa.OpcodeFcmp for optimization, but seems a bit complex.
@@ -1919,24 +1973,9 @@ func (m *machine) lowerTrapCondToFlag(condDef backend.SSAValueDefinition) cond {
 	x, y, c := cvalInstr.IcmpData()
 	xx, yy := m.c.ValueDefinition(x), m.c.ValueDefinition(y)
 	if !m.tryLowerBandToFlag(xx, yy) {
-		m.lowerIcmpToFlag(xx, yy, x.Type() == ssa.TypeI64)
+		m.lowerIcmpToFlag(xx, yy, c, x.Type() == ssa.TypeI64)
 	}
 	return condFromSSAIntCmpCond(c)
-}
-
-func (m *machine) lowerExitIfTrueWithCode(execCtx regalloc.VReg, cond ssa.Value, code nativeapi.ExitCode) {
-	condDef := m.c.ValueDefinition(cond)
-
-	// We need to copy the execution context to a temp register, because if it's spilled,
-	// it might end up being reloaded inside the exiting branch.
-	execCtxTmp := m.copyToTmp(execCtx)
-
-	trapCond := m.lowerTrapCondToFlag(condDef)
-
-	jmpIf := m.allocateInstr()
-	m.insert(jmpIf)
-	l := m.lowerExitWithCode(execCtxTmp, code)
-	jmpIf.asJmpIf(trapCond.invert(), newOperandLabel(l))
 }
 
 // lowerExitIfTrueWithCodeShared lowers a conditional trap by branching to a
@@ -1944,7 +1983,9 @@ func (m *machine) lowerExitIfTrueWithCode(execCtx regalloc.VReg, cond ssa.Value,
 // code, instead of inlining the whole exit sequence at each site. The hot
 // path falls through (the branch is taken only when trapping), and the
 // island is materialized once, after register allocation, by emitTrapIslands.
-func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.ExitCode) {
+// A site whose source offset is tracked (debug info) gets an island of its own,
+// so that the recorded trap address still maps back to it.
+func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.ExitCode, src ssa.SourceOffset) {
 	condDef := m.c.ValueDefinition(cond)
 
 	// No per-site exec-context save: the island reloads execCtx from the
@@ -1956,7 +1997,13 @@ func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.E
 	trapCond := m.lowerTrapCondToFlag(condDef)
 
 	jmpIf := m.allocateInstr()
-	jmpIf.asJmpIf(trapCond, newOperandLabel(m.getOrCreateTrapIsland(code)))
+	var island label
+	if src.Valid() {
+		island = m.newTrapIsland(code, src)
+	} else {
+		island = m.getOrCreateTrapIsland(code)
+	}
+	jmpIf.asJmpIf(trapCond, newOperandLabel(island))
 	m.insert(jmpIf)
 }
 
@@ -2084,6 +2131,13 @@ func (m *machine) lowerAluRmiROp(si *ssa.Instruction, op aluRmiROpcode) {
 			am = m.newAmodeRegRegShift(0, rn.reg(), rm.reg(), 0)
 		}
 		m.insert(m.allocateInstr().asLEA(newOperandMem(am), rd, _64))
+		return
+	}
+	// So is a subtraction of a constant, an add of its negation: a bounds check's limit, the memory's
+	// length less the access's end, takes one instruction where the length stays in its register. A
+	// 64-bit one's negation needs to fit the displacement, which -2^31's does not.
+	if op == aluRmiROpcodeSub && rm.kind == operandKindImm32 && (!_64 || int32(rm.imm32()) != math.MinInt32) {
+		m.insert(m.allocateInstr().asLEA(newOperandMem(m.newAmodeImmReg(-rm.imm32(), rn.reg())), rd, _64))
 		return
 	}
 
@@ -2341,7 +2395,7 @@ func (m *machine) reloadYieldContexts() {
 
 func (m *machine) lowerCall(si *ssa.Instruction) {
 	isDirectCall := si.Opcode() == ssa.OpcodeCall
-	indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize := m.prepareCall(si, isDirectCall)
+	indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize, saved := m.prepareCall(si, isDirectCall)
 
 	if isMemmove {
 		// Go's memmove *might* use all xmm0-xmm15, so we need to release them.
@@ -2374,11 +2428,10 @@ func (m *machine) lowerCall(si *ssa.Instruction) {
 	if isDirectCall {
 		call := m.allocateInstr().asCall(directCallee, calleeABI)
 		call.mayThrow = si.MayThrow()
-		call.b1 = si.InlinedCall()
+		call.inlinedFrames = si.InlinedFrames()
 		m.insert(call)
 	} else {
-		ptrOp := m.getOperand_Mem_Reg(m.c.ValueDefinition(indirectCalleePtr))
-		callInd := m.allocateInstr().asCallIndirect(ptrOp, calleeABI)
+		callInd := m.allocateInstr().asCallIndirect(m.calleePtrOperand(indirectCalleePtr, saved), calleeABI)
 		callInd.mayThrow = si.MayThrow()
 		m.insert(callInd)
 	}
@@ -2390,10 +2443,16 @@ func (m *machine) lowerCall(si *ssa.Instruction) {
 		m.insert(m.allocateInstr().asNopUseReg(regInfo.RealRegToVReg[rdx]))
 	}
 
+	m.restoreCtx(saved)
 	m.insertReturns(si, calleeABI, stackSlotSize)
 }
 
-func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value, ssa.FuncRef, bool, *backend.FunctionABI, int64) {
+// prepareCall moves the arguments of the call si where its callee takes them. For a wasm function, that
+// is the module context too, when the callee's is not this function's own: then, and whenever the call
+// may come back with another module's, it saves this function's own into a vreg, which restoreCtx puts
+// back after the call. A call a throw may resume at comes back with the thrower's registers, which may
+// not even hold the execution context, so it saves that too.
+func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value, ssa.FuncRef, bool, *backend.FunctionABI, int64, savedCtx) {
 	var indirectCalleePtr ssa.Value
 	var directCallee ssa.FuncRef
 	var sigID ssa.SignatureID
@@ -2404,7 +2463,8 @@ func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value
 	} else {
 		indirectCalleePtr, sigID, args, isMemmove = si.CallIndirectData()
 	}
-	calleeABI := m.c.GetFunctionABI(m.c.SSABuilder().ResolveSignature(sigID))
+	sig := m.c.SSABuilder().ResolveSignature(sigID)
+	calleeABI := m.c.GetFunctionABI(sig)
 
 	stackSlotSize := int64(calleeABI.AlignedArgResultStackSlotSize())
 	if m.maxRequiredStackSizeForCalls < stackSlotSize+16 {
@@ -2414,12 +2474,59 @@ func (m *machine) prepareCall(si *ssa.Instruction, isDirectCall bool) (ssa.Value
 	// Note: See machine.SetupPrologue for the stack layout.
 	// The stack pointer decrease/increase will be inserted later in the compilation.
 
-	for i, arg := range args {
+	first := 0
+	saved := savedCtx{execCtx: regalloc.VRegInvalid, moduleCtx: regalloc.VRegInvalid}
+	if sig.WasmFunction {
+		first = 2
+		moduleCtx := m.c.VRegOf(args[1])
+		// A proper tail call, all of whose arguments are in registers, does not come back.
+		properTailCall := stackSlotSize == 0 && (si.Opcode() == ssa.OpcodeTailCallReturnCall || si.Opcode() == ssa.OpcodeTailCallReturnCallIndirect)
+		if !properTailCall && (moduleCtx != moduleCtxArgVReg || si.TailCallsOut() || si.MayThrow()) {
+			saved.moduleCtx = m.c.AllocateVReg(ssa.TypeI64)
+			m.InsertMove(saved.moduleCtx, moduleCtxArgVReg, ssa.TypeI64)
+		}
+		if si.MayThrow() {
+			saved.execCtx = m.c.AllocateVReg(ssa.TypeI64)
+			m.InsertMove(saved.execCtx, execCtxArgVReg, ssa.TypeI64)
+		}
+		if moduleCtx != moduleCtxArgVReg {
+			m.InsertMove(moduleCtxArgVReg, moduleCtx, ssa.TypeI64)
+			saved.moduleCtxSet = true
+		}
+	}
+	for i := first; i < len(args); i++ {
+		arg := args[i]
 		reg := m.c.VRegOf(arg)
 		def := m.c.ValueDefinition(arg)
 		m.callerGenVRegToFunctionArg(calleeABI, i, reg, def, stackSlotSize)
 	}
-	return indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize
+	return indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize, saved
+}
+
+// savedCtx holds what prepareCall saved of the context registers, or invalid vregs, and whether it set
+// moduleCtxArgVReg to the callee's.
+type savedCtx struct {
+	execCtx, moduleCtx regalloc.VReg
+	moduleCtxSet       bool
+}
+
+// calleePtrOperand is the operand an indirect call takes its callee from: the load of it, where that is
+// not off a module context prepareCall has replaced with the callee's.
+func (m *machine) calleePtrOperand(ptr ssa.Value, saved savedCtx) operand {
+	if saved.moduleCtxSet {
+		return m.getOperand_Reg(m.c.ValueDefinition(ptr))
+	}
+	return m.getOperand_Mem_Reg(m.c.ValueDefinition(ptr))
+}
+
+// restoreCtx puts back the context registers prepareCall saved.
+func (m *machine) restoreCtx(saved savedCtx) {
+	if saved.execCtx.Valid() {
+		m.InsertMove(execCtxArgVReg, saved.execCtx, ssa.TypeI64)
+	}
+	if saved.moduleCtx.Valid() {
+		m.InsertMove(moduleCtxArgVReg, saved.moduleCtx, ssa.TypeI64)
+	}
 }
 
 func (m *machine) insertReturns(si *ssa.Instruction, calleeABI *backend.FunctionABI, stackSlotSize int64) {
@@ -2438,7 +2545,7 @@ func (m *machine) insertReturns(si *ssa.Instruction, calleeABI *backend.Function
 
 func (m *machine) lowerTailCall(si *ssa.Instruction) {
 	isDirectCall := si.Opcode() == ssa.OpcodeTailCallReturnCall
-	indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize := m.prepareCall(si, isDirectCall)
+	indirectCalleePtr, directCallee, isMemmove, calleeABI, stackSlotSize, saved := m.prepareCall(si, isDirectCall)
 	if isMemmove {
 		panic("memmove not supported in tail calls")
 	}
@@ -2464,11 +2571,13 @@ func (m *machine) lowerTailCall(si *ssa.Instruction) {
 		call := m.allocateInstr().asCall(directCallee, calleeABI)
 		m.insert(call)
 	case !isDirectCall && !isAllRegs:
-		ptrOp := m.getOperand_Mem_Reg(m.c.ValueDefinition(indirectCalleePtr))
-		callInd := m.allocateInstr().asCallIndirect(ptrOp, calleeABI)
+		callInd := m.allocateInstr().asCallIndirect(m.calleePtrOperand(indirectCalleePtr, saved), calleeABI)
 		m.insert(callInd)
 	}
 
+	// A proper tail call leaves the callee's module context to this function's caller, which
+	// FunctionTailCallsOut has it restore.
+	m.restoreCtx(saved)
 	// If this is a proper tail call, returns will be cleared in the postRegAlloc phase.
 	m.insertReturns(si, calleeABI, stackSlotSize)
 }
@@ -2720,6 +2829,9 @@ func (m *machine) Encode(ctx context.Context) (err error) {
 		switch p.instr.kind {
 		case jmp, jmpIf, lea, xmmUnaryRmR, xmmRmRVex:
 			target := p.instr.jmpLabel()
+			if p.instr.kind == jmp || p.instr.kind == jmpIf {
+				target = m.threadJump(target)
+			}
 			targetOffset := m.labelPositionPool.Get(int(target)).binaryOffset
 			imm32Offset := p.imm32Offset
 			jmpOffset := int32(targetOffset - (p.imm32Offset + 4)) // +4 because RIP points to the next instruction.
@@ -2729,7 +2841,7 @@ func (m *machine) Encode(ctx context.Context) (err error) {
 			// Each entry is the offset from the beginning of the jmpTableIsland instruction in 8 bytes.
 			targets := m.jmpTableTargets[p.instr.u1]
 			for i, l := range targets {
-				targetOffset := m.labelPositionPool.Get(int(l)).binaryOffset
+				targetOffset := m.labelPositionPool.Get(int(m.threadJump(label(l)))).binaryOffset
 				jmpOffset := targetOffset - tableBegin
 				binary.LittleEndian.PutUint64(buf[tableBegin+int64(i)*8:], uint64(jmpOffset))
 			}
@@ -2738,6 +2850,29 @@ func (m *machine) Encode(ctx context.Context) (err error) {
 		}
 	}
 	return
+}
+
+// threadJump returns where a jump to l can go instead: where l's block is only an unconditional jump,
+// such as the block a br_table's edge has to itself when it moves nothing, that jump's target.
+func (m *machine) threadJump(l label) label {
+	for range 4 {
+		if l == labelReturn || l == labelInvalid {
+			return l
+		}
+		pos := m.labelPositionPool.Get(int(l))
+		if pos == nil || pos.sb == nil || pos.begin == nil {
+			return l
+		}
+		cur := pos.begin
+		for cur != pos.end && (cur.kind == nop0 || cur.kind == sourceOffsetInfo) {
+			cur = cur.next
+		}
+		if cur.kind != jmp || cur.op1.kind != operandKindLabel || cur.op1.label() == l {
+			return l
+		}
+		l = cur.op1.label()
+	}
+	return l
 }
 
 // ResolveRelocations implements backend.Machine.
@@ -2758,11 +2893,64 @@ func (m *machine) ResolveRelocations(refToBinaryOffset []int, _ int, binary []by
 // CallTrampolineIslandInfo implements backend.Machine CallTrampolineIslandInfo.
 func (m *machine) CallTrampolineIslandInfo(_ int) (_, _ int, _ error) { return }
 
-func (m *machine) lowerIcmpToFlag(xd, yd backend.SSAValueDefinition, _64 bool) {
+func (m *machine) lowerIcmpToFlag(xd, yd backend.SSAValueDefinition, c ssa.IntegerCmpCond, _64 bool) {
+	if m.tryLowerCmpMemImm(xd, yd, c) {
+		return
+	}
 	x := m.getOperand_Reg(xd)
 	y := m.getOperand_Mem_Imm32_Reg(yd)
 	cmp := m.allocateInstr().asCmpRmiR(true, y, x.reg(), _64)
 	m.insert(cmp)
+}
+
+// tryLowerCmpMemImm compares x, a load only the comparison reads, with y, a constant, in memory:
+// `cmpb $114, 1(%rbx,%r10,1)` in place of a load into a register to compare there. A zero-extended
+// byte compares as the byte itself, for equality and the unsigned conditions, with a constant a byte
+// holds. It reports false, emitting nothing, for any other comparison.
+func (m *machine) tryLowerCmpMemImm(xd, yd backend.SSAValueDefinition, c ssa.IntegerCmpCond) bool {
+	if !xd.IsFromInstr() || !yd.IsFromInstr() || !yd.Instr.Constant() {
+		return false
+	}
+	k := yd.Instr.ConstantVal()
+	op := xd.Instr.Opcode()
+	var size uint8
+	switch op {
+	case ssa.OpcodeUload8:
+		switch c {
+		case ssa.IntegerCmpCondEqual, ssa.IntegerCmpCondNotEqual,
+			ssa.IntegerCmpCondUnsignedLessThan, ssa.IntegerCmpCondUnsignedLessThanOrEqual,
+			ssa.IntegerCmpCondUnsignedGreaterThan, ssa.IntegerCmpCondUnsignedGreaterThanOrEqual:
+		default:
+			return false
+		}
+		if k > 0xff {
+			return false
+		}
+		size = 1
+	case ssa.OpcodeLoad:
+		switch xd.Instr.Return().Type() {
+		case ssa.TypeI32:
+			size = 4
+		case ssa.TypeI64:
+			size = 8
+		default:
+			return false
+		}
+		if _, ok := asImm32Operand(k, size == 4); !ok {
+			return false
+		}
+	default:
+		return false
+	}
+	if !m.c.MatchInstr(xd, op) {
+		return false
+	}
+	ptr, offset, _ := xd.Instr.LoadData()
+	mem := newOperandMem(m.lowerToAddressMode(ptr, offset))
+	xd.Instr.MarkLowered()
+	yd.Instr.MarkLowered()
+	m.insert(m.allocateInstr().asCmpMemImm(mem, uint32(k), size))
+	return true
 }
 
 func (m *machine) lowerFcmpToFlags(instr *ssa.Instruction) (f1, f2 cond, and bool) {
@@ -3004,7 +3192,7 @@ func (m *machine) lowerIDivRemSequenceAfterRegAlloc(i *instruction) {
 		jnz.asJmpIf(condNZ, newOperandLabel(nz))
 	}
 
-	var ifRemNeg1 *instruction
+	var ifRemNeg1, ifOne *instruction
 	if signed {
 		var neg1 uint64
 		if _64 {
@@ -3079,6 +3267,11 @@ func (m *machine) lowerIDivRemSequenceAfterRegAlloc(i *instruction) {
 		// Zeros DX register to have 2*x.Type().Bits() dividend over DX and AX registers.
 		zeros := m.allocateInstr().asZeros(rdxVReg)
 		m.insert(zeros)
+		// A divisor of 1 leaves the quotient and remainder where they already are, the dividend in AX and
+		// zero in DX, and skips a division of tens of cycles where it is slow: Euclid's algorithm ends on one.
+		m.insert(m.allocateInstr().asCmpRmiR(true, newOperandImm32(1), divisor, _64))
+		ifOne = m.allocateInstr()
+		m.insert(ifOne)
 	}
 
 	div := m.allocateInstr()
@@ -3090,6 +3283,9 @@ func (m *machine) lowerIDivRemSequenceAfterRegAlloc(i *instruction) {
 	// If we are compiling a Rem instruction, when the divisor is -1 we land at the end of the function.
 	if ifRemNeg1 != nil {
 		ifRemNeg1.asJmpIf(condZ, newOperandLabel(end))
+	}
+	if ifOne != nil {
+		ifOne.asJmpIf(condZ, newOperandLabel(end))
 	}
 }
 

@@ -7,7 +7,7 @@ const TypeInvalid = typeInvalid
 // each producing one vector of lanes, an op's A and B naming earlier ops. The last op is the element's
 // value, stored through pointer Store unless Store is negative, and the program folds the values of the
 // ops Reduces names into the totals it returns, in that order. Every pointer advances one element per
-// element, and each load reads the element its pointer is at.
+// element, unless Strides says otherwise, and each load reads the element its pointer is at.
 //
 // In a Spaced program Elem is TypeI64 and an op W says is 4 bytes wide is an i32 in the low half of each
 // lane, whatever the high half holds. Its invariants of that width arrive zero-extended, so an and with
@@ -19,6 +19,42 @@ type VecProgram struct {
 	Store      int
 	Reduces    []VecReduce
 	Ops        []VecOp
+	// Strides, when set, is how many bytes each pointer advances per element. A pointer whose stride is
+	// not the size of Elem is only loaded from, a lane at a time.
+	Strides []uint32
+}
+
+// Strided reports whether pointer k steps by other than an element.
+func (p *VecProgram) Strided(k uint8) bool {
+	return p.Strides != nil && p.Strides[k] != uint32(p.Elem.Size())
+}
+
+// VecMaxGathers is how many strided pointers a program may have.
+const VecMaxGathers = 4
+
+// Gather returns which of the strided pointers, counting from zero, pointer k is, or -1 when it is not one.
+func (p *VecProgram) Gather(k uint8) int {
+	if !p.Strided(k) {
+		return -1
+	}
+	g := 0
+	for i := uint8(0); i < k; i++ {
+		if p.Strided(i) {
+			g++
+		}
+	}
+	return g
+}
+
+// Gathers returns how many pointers are strided.
+func (p *VecProgram) Gathers() int {
+	n := 0
+	for k := range p.Strides {
+		if p.Strided(uint8(k)) {
+			n++
+		}
+	}
+	return n
 }
 
 // VecReduce is one total of a VecProgram: op Root's values folded with Op, an integer VecOpAdd, VecOpBand,
@@ -82,9 +118,10 @@ func (op VecOp) Binary() bool {
 }
 
 // NeedsScratch reports whether the expansion needs a register of its own: to set up an iota, to narrow
-// the operands of a VecOpMulU on an instruction set whose multiplication wants them so, or to fold totals.
+// the operands of a VecOpMulU on an instruction set whose multiplication wants them so, to fold totals,
+// or to gather a vector wider than 128 bits from halves.
 func (p *VecProgram) NeedsScratch() bool {
-	if len(p.Reduces) > 0 {
+	if len(p.Reduces) > 0 || p.Gathers() > 0 {
 		return true
 	}
 	for _, op := range p.Ops {
@@ -108,7 +145,7 @@ const VecMapRegs = 16
 // Folded reports whether op i is a load the op using it reads from memory instead: a load used once, as
 // the second operand of a binary op. Only a backend that folds such loads asks.
 func (p *VecProgram) Folded(i int) bool {
-	if p.Ops[i].Kind != VecOpLoad || i == len(p.Ops)-1 {
+	if p.Ops[i].Kind != VecOpLoad || i == len(p.Ops)-1 || p.Strided(p.Ops[i].Arg) {
 		return false
 	}
 	uses, asB := 0, false

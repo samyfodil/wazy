@@ -13,6 +13,7 @@ type (
 		blocks          []*mockBlock
 		befores, afters []storeOrReloadInfo
 		lnfRoots        []*mockBlock
+		clobbered       []VReg
 	}
 
 	storeOrReloadInfo struct {
@@ -162,8 +163,7 @@ func (m *mockFunction) ReloadRegisterAfter(v VReg, instr *mockInstr) {
 
 // ClobberedRegisters implements Function.ClobberedRegisters.
 func (m *mockFunction) ClobberedRegisters(regs []VReg) {
-	// TODO implement me
-	panic("implement me")
+	m.clobbered = append(m.clobbered[:0], regs...)
 }
 
 // Done implements Function.Done.

@@ -51,6 +51,8 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 		}
 	}
 
+	sometimes := b.sometimesLimits(loopOf, loopBlocks, defBlk, clobbers)
+
 	for _, blk := range b.reversePostOrderedBasicBlocks {
 		if blk.invalid || loopOf[blk.id] == nil {
 			continue
@@ -85,10 +87,17 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 				}
 				target = b.intConstTarget(loopOf[blk.id], intConsts)
 			}
+			if target != nil && cur.opcode == OpcodeIsub && b.isConstValue(cur.v2) &&
+				sometimes[loopOf[blk.id]] >= 2 && !b.everyIteration(blk, loopOf[blk.id]) {
+				// A bounds check's limit costs an instruction where it is, and a register across the
+				// whole loop before it. Where a large loop's cases each take limits of their own, those
+				// registers are what it spills: their limits stay where they are taken.
+				target = nil
+			}
 			if target != nil {
 				blk.removeInstruction(cur)
 				b.resolveArgumentAlias(cur)
-				if cur.opcode == OpcodeIsub {
+				if cur.opcode == OpcodeIsub || cur.displacedBase {
 					if same := b.limitLike(target, cur); same != nil {
 						b.alias(cur.rValue, same.rValue)
 						defBlk[cur.rValue.ID()] = target
@@ -266,10 +275,11 @@ func (b *builder) licmTarget(instr *Instruction, header *basicBlock, loopOf, def
 // is outside it exactly when its defining block strictly dominates the header.
 // A subtraction of a constant counts its constant as outside, which hoisting
 // clones: a memory's length less an access size is a bounds check's limit, the
-// same for every access of that size in the loop (see cloneConstOperand).
+// same for every access of that size in the loop (see cloneConstOperand). So
+// does a MarkDisplacedBase add: a memory's base plus a constant.
 func (b *builder) invariantIn(instr *Instruction, header *basicBlock, defBlk []*basicBlock) bool {
 	v1, v2, v3, vs := instr.Args()
-	if instr.opcode == OpcodeIsub && b.isConstValue(v2) {
+	if (instr.opcode == OpcodeIsub || instr.displacedBase) && b.isConstValue(v2) {
 		return b.definedOutside(v1, header, defBlk)
 	}
 	for _, v := range [...]Value{v1, v2, v3} {
@@ -301,6 +311,9 @@ func (b *builder) definedOutside(v Value, header *basicBlock, defBlk []*basicBlo
 func hoistableFromLoop(instr *Instruction) bool {
 	if instr.sideEffect() != sideEffectNone {
 		return false
+	}
+	if instr.displacedBase {
+		return true
 	}
 	switch instr.opcode {
 	// The three groups below are all the same trade. Each of these folds into
@@ -422,14 +435,15 @@ func (b *builder) cloneConstOperand(target *basicBlock, sub *Instruction) {
 	sub.v2 = clone.rValue
 }
 
-// limitLike returns the subtraction already in blk of the same constant from the same value as sub, if any.
+// limitLike returns the subtraction already in blk of the same constant from the same value as sub, if any,
+// or for a MarkDisplacedBase add, the same add.
 func (b *builder) limitLike(blk *basicBlock, sub *Instruction) *Instruction {
 	k := b.InstructionOfValue(b.resolveAlias(sub.v2))
 	if k == nil || k.opcode != OpcodeIconst {
 		return nil
 	}
 	for cur := blk.rootInstr; cur != nil; cur = cur.next {
-		if cur.opcode != OpcodeIsub || cur == sub || b.resolveAlias(cur.v) != b.resolveAlias(sub.v) {
+		if cur.opcode != sub.opcode || cur.displacedBase != sub.displacedBase || cur == sub || b.resolveAlias(cur.v) != b.resolveAlias(sub.v) {
 			continue
 		}
 		if c := b.InstructionOfValue(b.resolveAlias(cur.v2)); c != nil && c.opcode == OpcodeIconst && c.ConstantVal() == k.ConstantVal() && c.typ == k.typ {
@@ -476,6 +490,52 @@ var maxHoistedFloatConsts = func() int {
 
 const maxHoistedIntConsts = 16
 
+// sometimesLimits counts, for each loop of more than smallLoopBlocks blocks, the distinct bounds-check
+// limits, a loop-invariant length less a constant, taken in its blocks that do not run on every iteration.
+// A memory's length is reloaded in each block, so loads of the same field count as one length.
+func (b *builder) sometimesLimits(loopOf []*basicBlock, loopBlocks map[*basicBlock]int, defBlk []*basicBlock, clobbers []bool) map[*basicBlock]int {
+	type limit struct {
+		header *basicBlock
+		v      Value
+		field  uint64
+		k      uint64
+	}
+	seen := make(map[limit]struct{})
+	counts := make(map[*basicBlock]int)
+	for _, blk := range b.reversePostOrderedBasicBlocks {
+		h := loopOf[blk.id]
+		if blk.invalid || h == nil || loopBlocks[h] <= smallLoopBlocks || b.everyIteration(blk, h) {
+			continue
+		}
+		for cur := blk.rootInstr; cur != nil; cur = cur.next {
+			if cur.opcode != OpcodeIsub {
+				continue
+			}
+			k := b.InstructionOfValue(b.resolveAlias(cur.v2))
+			if k == nil || k.opcode != OpcodeIconst {
+				continue
+			}
+			l := limit{header: h, k: k.ConstantVal()}
+			v := b.resolveAlias(cur.v)
+			if ld := b.InstructionOfValue(v); ld != nil && ld.contextLoad {
+				if clobbers[h.id] {
+					continue
+				}
+				l.v, l.field = ld.v, ld.u1
+			} else if d := defBlk[v.ID()]; d != nil && d != h && b.isDominatedBy(h, d) {
+				l.v = v
+			} else {
+				continue
+			}
+			if _, ok := seen[l]; !ok {
+				seen[l] = struct{}{}
+				counts[h]++
+			}
+		}
+	}
+	return counts
+}
+
 // smallLoopBlocks is the most blocks a loop has whose integer constants all go before it.
 const smallLoopBlocks = 16
 
@@ -506,14 +566,16 @@ func (blk *basicBlock) pinnedConstLike(instr *Instruction) *Instruction {
 var hoistIntConsts = runtime.GOARCH == "arm64"
 
 // everyIteration reports whether blk, in the loop headed by header, runs on every iteration: it dominates
-// every block the loop branches back from, but for the path that yields to the runtime when it asks. A
+// every block the loop branches back from, but for the paths that check whether the runtime asks it to
+// yield, and yield, after a countdown or strip-mined stretch of iterations (see Countdown). A dispatch
+// loop's cases that each check on their way back are not those: only one of them runs an iteration. A
 // constant used only in some of a dispatch loop's cases, kept in a register across the whole loop, costs
 // the other cases a register; one taking three instructions or more to make goes before the loop anyway,
 // and so does any constant of a loop of at most smallLoopBlocks blocks, which has no many cases.
 func (b *builder) everyIteration(blk, header *basicBlock) bool {
 	for _, p := range header.preds {
 		pred := p.blk
-		if !b.isDominatedBy(pred, header) || b.isDominatedBy(pred, blk) || pred.yields() {
+		if !b.isDominatedBy(pred, header) || b.isDominatedBy(pred, blk) || pred.yields() || pred.stretchCheck {
 			continue
 		}
 		return false

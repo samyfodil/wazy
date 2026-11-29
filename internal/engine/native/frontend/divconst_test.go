@@ -4,6 +4,8 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+
+	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 )
 
 // Test_magicS32 runs the arithmetic sdiv32 emits, in Go, against Go's own division, for every divisor
@@ -23,7 +25,7 @@ func Test_magicS32(t *testing.T) {
 		if d&(d-1) == 0 || -d&(-d-1) == 0 {
 			continue // A power of two, which sPow2 takes.
 		}
-		m, sh := magicS32(d)
+		m, sh := nativeapi.MagicS32(d)
 		for _, x := range xs {
 			hi := int32((int64(x) * int64(m)) >> 32)
 			var q int32

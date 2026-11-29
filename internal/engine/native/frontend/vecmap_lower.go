@@ -53,6 +53,9 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 	if _, ok := prog.Assign(false); !ok || prog.Ptrs > vecMaxPtrs || prog.Ptrs+len(prog.Reduces)-1 > vecMaxPtrs {
 		return false
 	}
+	if prog.Gathers() > ssa.VecMaxGathers {
+		return false
+	}
 	// Invariants reach the program as the float type of their size, which is what carries them in a
 	// vector register.
 	vtyp := ssa.TypeF32
@@ -323,9 +326,18 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 	inBounds := func(base, size ssa.Value) {
 		skipIf(bin(ssa.OpcodeIadd, base, size), memLen, ssa.IntegerCmpCondUnsignedGreaterThan)
 	}
+	// strideOf is how far a moving access steps per element, and span how many bytes its elements reach
+	// over, from the first one's start to the last one's end.
+	strideOf := func(acc vecAccess) uint64 { return uint64(p.elemStride(acc.addr)) }
+	span := func(acc vecAccess) ssa.Value {
+		if st := strideOf(acc); st != e {
+			return bin(ssa.OpcodeIadd, mulK(elems, st), i64(e-st))
+		}
+		return bytes
+	}
 	for i := range streams {
 		streams[i].base = walk(streams[i].acc)
-		inBounds(streams[i].base, bytes)
+		inBounds(streams[i].base, span(streams[i].acc))
 	}
 
 	// Every access the scalar loop makes is one the guards cover, used by the computation or not: a load
@@ -340,12 +352,12 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 		}
 	}
 	// pin leaves unless acc's first element is shift bytes past stream st's, which the planner found
-	// it is but for wrapping. It cannot wrap when its address computation adds at most less than one
-	// iteration's stride to the stream's: the stream's range, in bounds, ends below 4 GiB by at least
-	// that much in every iteration.
+	// it is but for wrapping. It cannot wrap when its address computation adds to the stream's less than
+	// the stream's elements of one iteration reach: the stream's range, in bounds, ends below 4 GiB by at
+	// least that much in every iteration.
 	pin := func(acc vecAccess, st int, shift int64) {
 		rep := streams[st].acc
-		if d := int32(acc.addr.konst - rep.addr.konst); d >= 0 && uint64(d) < u*e {
+		if d := int32(acc.addr.konst - rep.addr.konst); d >= 0 && uint64(d) < (u-1)*strideOf(rep)+e {
 			return
 		}
 		want := bin(ssa.OpcodeIadd, streams[st].base, i64(uint64(shift)))
@@ -360,7 +372,7 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 		}
 		switch k := int(p.partner[i]); {
 		case k < 0:
-			inBounds(walk(l), bytes)
+			inBounds(walk(l), span(l))
 		default:
 			pin(l, streamOfLoad[k], p.pshift[i])
 		}
@@ -395,7 +407,7 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 	}
 	for i := range streams {
 		if st := &streams[i]; !st.store {
-			disjoint(st.base, bytes)
+			disjoint(st.base, span(st.acc))
 		}
 	}
 
@@ -454,13 +466,13 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 				v = aff(p.invAffs[nd.arg])
 			case vecOpIota:
 				it32 := builder.AllocateInstruction().AsIreduce(it, ssa.TypeI32).Insert(builder).Return()
-				v = bin(ssa.OpcodeIadd, aff(p.invAffs[nd.arg]), mulK(it32, uint64(p.stride(p.invAffs[nd.arg]))))
+				v = bin(ssa.OpcodeIadd, aff(p.invAffs[nd.arg]), mulK(it32, uint64(p.elemStride(p.invAffs[nd.arg]))))
 			case vecOpLoad:
 				acc := p.loads[nd.arg]
 				if p.stride(acc.addr) == 0 {
 					v = load(invLoOf(int(nd.arg)), nd.typ)
 				} else {
-					v = load(bin(ssa.OpcodeIadd, walk(acc), off), nd.typ)
+					v = load(bin(ssa.OpcodeIadd, walk(acc), mulK(it, strideOf(acc))), nd.typ)
 				}
 			case vecOpZext:
 				v = zext(scalar(nd.a))
@@ -584,7 +596,7 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 		case vecInvIotaBase:
 			continue
 		case vecInvIotaStep:
-			invs[k] = i32(p.stride(iotas[src.arg]))
+			invs[k] = i32(p.elemStride(iotas[src.arg]))
 		case vecInvLoad:
 			lo := invLoOf(int(src.arg))
 			inBounds(lo, i64(e))
@@ -642,7 +654,7 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 		done32 := builder.AllocateInstruction().AsIreduce(doneSoFar, ssa.TypeI32).Insert(builder).Return()
 		for k, src := range invSrc {
 			if src.kind == vecInvIotaBase {
-				invs[k] = toVec(bin(ssa.OpcodeIadd, iotaBase[src.arg], mulK(done32, uint64(p.stride(iotas[src.arg])))))
+				invs[k] = toVec(bin(ssa.OpcodeIadd, iotaBase[src.arg], mulK(done32, uint64(p.elemStride(iotas[src.arg])))))
 			}
 		}
 	}
@@ -650,10 +662,9 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 	chunk := i64(vecChunk)
 	big := builder.AllocateInstruction().AsIcmp(left, chunk, ssa.IntegerCmpCondUnsignedGreaterThan).Insert(builder).Return()
 	count := builder.AllocateInstruction().AsSelect(big, chunk, left).Insert(builder).Return()
-	offset := mulK(doneSoFar, e)
 	args := c.allocateVarLengthValues(len(streams) + 1 + len(invs))
-	for _, ptr := range ptrs {
-		args = args.Append(builder.VarLengthPool(), bin(ssa.OpcodeIadd, ptr, offset))
+	for i, ptr := range ptrs {
+		args = args.Append(builder.VarLengthPool(), bin(ssa.OpcodeIadd, ptr, mulK(doneSoFar, strideOf(streams[i].acc))))
 	}
 	args = args.Append(builder.VarLengthPool(), count)
 	for _, v := range invs {
@@ -928,6 +939,17 @@ func vecProgramOf(p *vecPlan) (*ssa.VecProgram, []vecInvSource, []vecStream, []v
 		emit(p.stores[0].node)
 	}
 	prog.Invs = len(invSrc)
+	for i, st := range streams {
+		if s := p.elemStride(st.acc.addr); s != p.elemSize {
+			if prog.Strides == nil {
+				prog.Strides = make([]uint32, len(streams))
+				for k := range prog.Strides {
+					prog.Strides[k] = p.elemSize
+				}
+			}
+			prog.Strides[i] = s
+		}
+	}
 	return prog, invSrc, streams, iotas
 }
 

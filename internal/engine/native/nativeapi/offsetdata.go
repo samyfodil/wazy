@@ -109,6 +109,18 @@ const (
 	// ExecutionContextOffsetYieldSavedLR is the offset of `yieldSavedLR`, where arm64 code keeps
 	// the link register while it yields from a preemption check. See ssa.OpcodeYield.
 	ExecutionContextOffsetYieldSavedLR Offset = 744
+	// ExecutionContextOffsetTierUpRequest is the offset of `tierUpRequest`, where one-pass code that has run
+	// out of its budget puts its local function index plus one before it yields, to ask for the optimizer.
+	ExecutionContextOffsetTierUpRequest Offset = 752
+	// ExecutionContextOffsetTierUpModuleContextPtr is the offset of `tierUpModuleContextPtr`, the module
+	// context of the function asking for the optimizer.
+	ExecutionContextOffsetTierUpModuleContextPtr Offset = 760
+	// ExecutionContextOffsetTierUpLoop is the offset of `tierUpLoop`, the loop, counted from one in the
+	// order loops start in the body, whose header a tier-up request came from, or zero for the entry.
+	ExecutionContextOffsetTierUpLoop Offset = 768
+	// ExecutionContextOffsetOSRBuffer is the offset of `osrBuffer`, where one-pass code moving to the
+	// optimizer's code for a loop it is in leaves its locals, one in each 8 bytes, for that code to read.
+	ExecutionContextOffsetOSRBuffer Offset = 776
 )
 
 // AssertSavedRegistersFit panics if a save/restore layout that ends at absolute offset end
@@ -150,7 +162,10 @@ type ModuleContextOffsetData struct {
 	BeforeListenerTrampolines1stElement,
 	AfterListenerTrampolines1stElement,
 	DataInstances1stElement,
-	ElementInstances1stElement Offset
+	ElementInstances1stElement,
+	// TierTable holds the address of the compiled module's tier slots: per local function, the entry of
+	// its optimized code once there is one, and the budget its one-pass code counts down until then.
+	TierTable Offset
 }
 
 // ImportedFunctionOffset returns an offset of the i-th imported function.
@@ -289,6 +304,9 @@ func NewModuleContextOffsetData(m *wasm.Module, withListener bool) ModuleContext
 
 	ret.ElementInstances1stElement = offset
 	offset += 8 // First element of ElementInstances.
+
+	ret.TierTable = offset
+	offset += 8
 
 	ret.TotalSize = int(align16(offset))
 	return ret

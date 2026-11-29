@@ -26,13 +26,41 @@ func NewAllocator[I Instr, B Block[I], F Function[I, B]](allocatableRegs *Regist
 		blockStates:        nativeapi.NewIDedPool[blockState[I, B, F]](resetBlockState[I, B, F]),
 	}
 	a.state.vrStates = nativeapi.NewIDedPool[vrState[I, B, F]](resetVrState[I, B, F])
+	a.state.argRegs = allocatableRegs.CalleeSavedArgRegisters
 	a.state.reset()
-	for _, regs := range allocatableRegs.AllocatableRegisters {
-		for _, r := range regs {
-			a.allocatableSet = a.allocatableSet.add(r)
-		}
-	}
+	a.setAllocatable(0)
 	return a
+}
+
+// Reserve keeps the registers in rs out of the allocations that follow, on top of those RegisterInfo
+// leaves out, until it is called again: a backend can keep registers of its own in some functions only.
+func (a *Allocator[I, B, F]) Reserve(rs RegSet) {
+	if rs != a.reserved {
+		a.setAllocatable(rs)
+	}
+}
+
+func (a *Allocator[I, B, F]) setAllocatable(reserved RegSet) {
+	a.reserved, a.allocatableSet = reserved, 0
+	for typ, regs := range a.regInfo.AllocatableRegisters {
+		all, leaf := a.allRegs[typ][:0], a.leafRegs[typ][:0]
+		for _, r := range regs {
+			if !reserved.has(r) {
+				a.allocatableSet = a.allocatableSet.add(r)
+				all = append(all, r)
+				if !a.regInfo.CalleeSavedRegisters.has(r) {
+					leaf = append(leaf, r)
+				}
+			}
+		}
+		for _, r := range all {
+			if a.regInfo.CalleeSavedRegisters.has(r) {
+				leaf = append(leaf, r)
+			}
+		}
+		a.allRegs[typ], a.leafRegs[typ] = all, leaf
+	}
+	a.allocatable = a.allRegs
 }
 
 type (
@@ -42,8 +70,10 @@ type (
 		// The order matters: the first element is the most preferred one when allocating.
 		AllocatableRegisters [NumRegType][]RealReg
 		CalleeSavedRegisters RegSet
-		CallerSavedRegisters RegSet
-		RealRegToVReg        []VReg
+		// CalleeSavedArgRegisters are the callee-saved registers arguments are passed in.
+		CalleeSavedArgRegisters RegSet
+		CallerSavedRegisters    RegSet
+		RealRegToVReg           []VReg
 		// RealRegName returns the name of the given RealReg for debugging.
 		RealRegName func(r RealReg) string
 		RealRegType func(r RealReg) RegType
@@ -53,8 +83,15 @@ type (
 	Allocator[I Instr, B Block[I], F Function[I, B]] struct {
 		// regInfo is static per ABI/ISA, and is initialized by the machine during Machine.PrepareRegisterAllocator.
 		regInfo *RegisterInfo
-		// allocatableSet is a set of allocatable RealReg derived from regInfo. Static per ABI/ISA.
-		allocatableSet           RegSet
+		// allocatableSet is the set of RealReg allRegs holds.
+		allocatableSet RegSet
+		// reserved is what Reserve keeps out of regInfo's allocatable registers.
+		reserved RegSet
+		// allocatable is the order registers are taken in for the function being allocated: allRegs, or,
+		// for one that makes no call, leafRegs, its callee-saved registers last, as it would save and
+		// restore them for nothing while a register no call is there to clobber is free.
+		allocatable              [NumRegType][]RealReg
+		allRegs, leafRegs        [NumRegType][]RealReg
 		allocatedCalleeSavedRegs []VReg
 		vs                       []VReg
 		ss                       []*vrState[I, B, F]
@@ -97,21 +134,53 @@ type (
 		// that use vrState scratch. See computeNextUseDistances.
 		firstUseBuf []int32
 		distBuf     []int32
-		nextUseWork []B
+		nextUseWork []edge[I, B, F]
 		stamp       int32
 		// outStamp and blockLen are, for the block being allocated, the stamp of its live-outs' distances
 		// and how many instructions it has. See evictionCost.
 		outStamp, blockLen int32
+		// outPending is set while outBlk's live-outs' distances are still to be found: most blocks
+		// evict nothing, and so never need them. See settleOut.
+		outPending bool
+		outBlk     B
+		outF       F
+		// distPending is set while computeNextUseDistances has yet to run for the function being
+		// allocated: it runs when a distance is first needed, and many functions never need one.
+		distPending bool
 		// nextUseAfter is parallel to useBuf: for each use, the program counter of the same value's next
 		// use in the block, programCounterLiveOut if it has none but stays live, or -1 if it dies there.
 		nextUseAfter []programCounter
 		// spills collects the vrStates that recordReload marked spilled, so that scheduleSpills does not
 		// have to rescan every VRegID the function allocated to find the few percent that were.
 		spills []*vrState[I, B, F]
+		// edges holds, for each block edgesOf was asked about, its successors as f.Succ gives them and then
+		// its predecessors as f.Pred does, each with its blockState: both go through the backend's block
+		// wrappers on every call, and the passes over the CFG ask for the same edges over and over.
+		edges     []edge[I, B, F]
+		edgeStack []edge[I, B, F]
+		// instrs records, for each block from instrsBegin, what livenessAnalysis found of its instructions,
+		// from the last: what allocBlock's first walk needs, without asking the instructions again. Each
+		// one's uses end at usesEnd in instrUses.
+		instrs    []instrRecord
+		instrUses []VReg
 
 		// Following two fields are updated while iterating the blocks in the reverse postorder.
 		state       state[I, B, F]
 		blockStates nativeapi.IDedPool[blockState[I, B, F]]
+	}
+
+	// instrRecord is what livenessAnalysis records of an instruction: whether it is a call, and an
+	// indirect one, and whether it is a copy, defining def.
+	instrRecord struct {
+		usesEnd              int32
+		call, indirect, copy bool
+		def                  VReg
+	}
+
+	// edge is a block at the other end of an edge, nil for the return block, and its blockState.
+	edge[I Instr, B Block[I], F Function[I, B]] struct {
+		blk B
+		st  *blockState[I, B, F]
 	}
 
 	// _copy represents a source and destination pair of a copy instruction.
@@ -136,6 +205,16 @@ type (
 
 		// allocatedRegSet is a set of RealReg that are allocated during the allocation phase. This is reset per function.
 		allocatedRegSet RegSet
+		// savesAllCalleeSaved is set once a call a throw may resume at has made allocatedRegSet all of
+		// them. See releaseCalleeSavedRegs.
+		savesAllCalleeSaved bool
+		// writtenRegSet has the registers of RegisterInfo.CalleeSavedArgRegisters that hold anything but
+		// the argument they came in with, whose vreg argVRegs has: that one is the copy of the register
+		// the function starts with, and since a vreg's value never changes, the register keeps its own.
+		writtenRegSet RegSet
+		argVRegs      [64]VRegID
+		// argRegs is RegisterInfo.CalleeSavedArgRegisters.
+		argRegs RegSet
 	}
 
 	blockState[I Instr, B Block[I], F Function[I, B]] struct {
@@ -143,16 +222,23 @@ type (
 		// Allocator.liveInsBuf, as computed by the block-wise pass of livenessAnalysis.
 		liveInsBegin, liveInsEnd int32
 		// loopLiveInsBegin/loopLiveInsEnd delimit the extra live-ins that loopTreeDFS propagates down the
-		// loop nesting forest. Every child of a loop gets the very same set, so they all point at one
-		// range instead of each holding a copy. Empty until loopTreeDFS runs.
+		// loop nesting forest: those of the loop not among the block's own. Empty until loopTreeDFS runs.
 		loopLiveInsBegin, loopLiveInsEnd int32
 		// distBegin indexes Allocator.distBuf: from there, one next-use distance for each of the block's
 		// live-ins and then each of its loop live-ins. See computeNextUseDistances.
 		distBegin int32
 		// queued is whether computeNextUseDistances has the block to visit again.
 		queued bool
+		// depth is the block's loop depth, from loopDepth, once computeNextUseDistances has run.
+		depth uint8
 		// instrCount is how many instructions the block has.
 		instrCount int32
+		// instrsBegin and instrsEnd delimit the block's records in Allocator.instrs, whose uses start at
+		// instrUsesBegin in Allocator.instrUses.
+		instrsBegin, instrsEnd, instrUsesBegin int32
+		// edgesBegin indexes Allocator.edges: the block's nSucc successors, then its nPred predecessors.
+		// nSucc is -1 until edgesOf records them.
+		edgesBegin, nSucc, nPred int32
 		// seen is true if the block is visited during the liveness analysis.
 		seen bool
 		// visited is true if the block is visited during the allocation phase.
@@ -185,6 +271,9 @@ type (
 		// crosses is the fixed registers instructions overwrite while this value is live across them, other
 		// than a call's: in one of those, the value would be moved out of the way there.
 		crosses RegSet
+		// loopMark is the ID of the block loopTreeDFS last found this value live into, from its own
+		// live-ins or from what it propagated there.
+		loopMark int32
 		// firstUse is, while firstUseBlk is that block's ID, where livenessAnalysis found this value first
 		// used in a block, counting instructions from the end.
 		firstUse, firstUseBlk int32
@@ -280,6 +369,11 @@ func (s *state[I, B, F]) reset() {
 	s.argRealRegs = s.argRealRegs[:0]
 	s.vrStates.Reset()
 	s.allocatedRegSet = RegSet(0)
+	s.savesAllCalleeSaved = false
+	s.writtenRegSet = 0
+	for r := range s.argVRegs {
+		s.argVRegs[r] = vRegIDInvalid
+	}
 	s.regsInUse.reset()
 	s.currentBlockID = -1
 }
@@ -292,7 +386,7 @@ func resetVrState[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) {
 	vs.lastUseUpdatedAtBlockID = -1
 	vs.nextUseBlockID = -1
 	vs.crosses = 0
-	vs.firstUseBlk, vs.distStamp, vs.ownStamp = -1, -1, -1
+	vs.firstUseBlk, vs.distStamp, vs.ownStamp, vs.loopMark = -1, -1, -1, -1
 	vs.homeReg = RealRegInvalid
 	vs.feedsReg = RealRegInvalid
 	if vs.feeds != nil {
@@ -341,6 +435,11 @@ func (s *state[I, B, F]) useRealReg(r RealReg, vr *vrState[I, B, F]) {
 	s.regsInUse.add(r, vr)
 	vr.r = r
 	s.allocatedRegSet = s.allocatedRegSet.add(r)
+	// A register's own state stands for what it holds where nothing allocated is in it: the argument it
+	// came in with, or what an instruction wrote to it, which allocBlock records as it sees the write.
+	if s.argRegs.has(r) && !vr.v.IsRealReg() && vr.v.ID() != s.argVRegs[r] {
+		s.writtenRegSet = s.writtenRegSet.add(r)
+	}
 }
 
 func (s *state[I, B, F]) releaseRealReg(r RealReg) {
@@ -482,7 +581,31 @@ func resetBlockState[I Instr, B Block[I], F Function[I, B]](b *blockState[I, B, 
 	b.startFromPredIndex = -1
 	b.liveInsBegin, b.liveInsEnd = 0, 0
 	b.loopLiveInsBegin, b.loopLiveInsEnd = 0, 0
-	b.distBegin, b.instrCount = 0, 0
+	b.distBegin, b.instrCount, b.depth = 0, 0, 0
+	b.nSucc = -1
+}
+
+// edgesOf returns the successors and the predecessors of blk, whose blockState is info.
+func (a *Allocator[I, B, F]) edgesOf(f F, blk B, info *blockState[I, B, F]) (succs, preds []edge[I, B, F]) {
+	if info.nSucc < 0 {
+		var nilBlk B
+		info.edgesBegin = int32(len(a.edges))
+		ns, np := blk.Succs(), blk.Preds()
+		for i := 0; i < ns; i++ {
+			e := edge[I, B, F]{blk: f.Succ(blk, i)}
+			if e.blk != nilBlk {
+				e.st = a.getOrAllocateBlockState(e.blk.ID())
+			}
+			a.edges = append(a.edges, e)
+		}
+		for i := 0; i < np; i++ {
+			p := f.Pred(blk, i)
+			a.edges = append(a.edges, edge[I, B, F]{blk: p, st: a.getOrAllocateBlockState(p.ID())})
+		}
+		info.nSucc, info.nPred = int32(ns), int32(np)
+	}
+	b, m := info.edgesBegin, info.edgesBegin+info.nSucc
+	return a.edges[b:m:m], a.edges[m : m+info.nPred : m+info.nPred]
 }
 
 // liveIns returns the block's own live-in set.
@@ -505,21 +628,29 @@ func (b *blockState[I, B, F]) dump(a *RegisterInfo) {
 
 // DoAllocation performs register allocation on the given Function.
 func (a *Allocator[I, B, F]) DoAllocation(f F) {
+	a.edges = a.edges[:0]
 	a.computeLoopDepths(f)
 	a.livenessAnalysis(f)
 	a.propagateCrossings()
 	a.computeLoopClobbers()
-	a.computeNextUseDistances(f)
+	a.distPending = true
 	a.alloc(f)
 	a.determineCalleeSavedRealRegs(f)
 }
 
+// determineCalleeSavedRealRegs tells f the callee-saved registers its prologue saves: those it allocated,
+// but of RegisterInfo.CalleeSavedArgRegisters only those it writes (see writtenRegSet), since one that
+// only holds the argument it came in with keeps it for the caller. A function a throw may resume, whose
+// abandoned callees restore nothing, saves them all but the reserved ones, which the backend keeps itself:
+// restoring one in an epilogue would undo what it set for a tail call.
 func (a *Allocator[I, B, F]) determineCalleeSavedRealRegs(f F) {
 	a.allocatedCalleeSavedRegs = a.allocatedCalleeSavedRegs[:0]
-	a.state.allocatedRegSet.Range(func(allocatedRealReg RealReg) {
-		if a.regInfo.CalleeSavedRegisters.has(allocatedRealReg) {
-			a.allocatedCalleeSavedRegs = append(a.allocatedCalleeSavedRegs, a.regInfo.RealRegToVReg[allocatedRealReg])
-		}
+	saved := a.state.allocatedRegSet & a.regInfo.CalleeSavedRegisters &^ a.reserved
+	if !a.state.savesAllCalleeSaved {
+		saved &^= a.regInfo.CalleeSavedArgRegisters &^ a.state.writtenRegSet
+	}
+	saved.Range(func(r RealReg) {
+		a.allocatedCalleeSavedRegs = append(a.allocatedCalleeSavedRegs, a.regInfo.RealRegToVReg[r])
 	})
 	f.ClobberedRegisters(a.allocatedCalleeSavedRegs)
 }
@@ -549,6 +680,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 
 	a.liveInsBuf = a.liveInsBuf[:0]
 	a.firstUseBuf = a.firstUseBuf[:0]
+	a.instrs, a.instrUses = a.instrs[:0], a.instrUses[:0]
 	a.feeders = a.feeders[:0]
 
 	for i := range s.realRegStates {
@@ -559,6 +691,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 
 	var nilBlk B
 	var nilInstr I
+	calls := false
 	for blk := f.PostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.PostOrderBlockIteratorNext() {
 		// We should gather phi value data.
 		for _, p := range f.BlockParams(blk, &a.vs) {
@@ -575,15 +708,12 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 			flagDeleted = false
 			flagLive    = true
 		)
-		ns := blk.Succs()
-		for i := 0; i < ns; i++ {
-			succ := f.Succ(blk, i)
+		succs, _ := a.edgesOf(f, blk, info)
+		for _, e := range succs {
+			succ, succInfo := e.blk, e.st
 			if succ == nilBlk {
 				continue
 			}
-
-			succID := succ.ID()
-			succInfo := a.getOrAllocateBlockState(succID)
 			if !succInfo.seen { // This means the back edge.
 				continue
 			}
@@ -600,20 +730,30 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 
 		var n int32
 		var clobbers RegSet
+		info.instrsBegin, info.instrUsesBegin = int32(len(a.instrs)), int32(len(a.instrUses))
 		for instr := blk.InstrRevIteratorBegin(); instr != nilInstr; instr = blk.InstrRevIteratorNext() {
 			n++
-			if instr.IsCopy() {
-				a.recordFeed(instr)
+			isCopy := instr.IsCopy()
+			if isCopy {
+				a.recordArgCopy(instr)
 			}
 
 			var use, def VReg
 			var defIsPhi bool
-			call := instr.IsCall() || instr.IsIndirectCall()
+			indirect := instr.IsIndirectCall()
+			call := instr.IsCall() || indirect
 			if call {
 				clobbers |= a.regInfo.CallerSavedRegisters
 			}
+			calls = calls || call || instr.ClobbersAllRegisters()
 			var fixed RegSet
-			for _, def = range instr.Defs(&a.vs) {
+			defs := instr.Defs(&a.vs)
+			rec := instrRecord{call: call, indirect: indirect, copy: isCopy}
+			if isCopy {
+				rec.def = defs[0]
+			}
+			ndefs := len(defs)
+			for _, def = range defs {
 				if def.IsRealReg() {
 					fixed = fixed.add(def.RealReg())
 				}
@@ -627,14 +767,15 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 			clobbers |= fixed
 			// A copy into a fixed register sets up the instruction after it, a call's arguments say, which
 			// is the one that counts.
-			if fixed != 0 && !call && !instr.IsCopy() {
+			if fixed != 0 && !call && !isCopy {
 				for _, st := range a.ss {
 					if st.spilled == flagLive { //nolint:gosimple
 						st.crosses |= fixed
 					}
 				}
 			}
-			for _, use = range instr.Uses(&a.vs) {
+			uses := instr.Uses(&a.vs)
+			for _, use = range uses {
 				if !use.IsRealReg() {
 					st := s.getOrAllocateVRegState(use)
 					st.firstUse, st.firstUseBlk = n, int32(blkID)
@@ -645,6 +786,12 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 					}
 				}
 			}
+			if isCopy {
+				a.recordFeed(rec.def, ndefs, uses)
+			}
+			a.instrUses = append(a.instrUses, uses...)
+			rec.usesEnd = int32(len(a.instrUses))
+			a.instrs = append(a.instrs, rec)
 
 			if defIsPhi {
 				if use.Valid() && use.IsRealReg() {
@@ -655,6 +802,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 		}
 
 		info.instrCount = n
+		info.instrsEnd = int32(len(a.instrs))
 		for int(blkID) >= len(a.blockClobbers) {
 			a.blockClobbers = append(a.blockClobbers, 0)
 		}
@@ -682,6 +830,10 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 		root := f.LoopNestingForestRoot(i)
 		a.loopTreeDFS(f, root)
 	}
+	a.allocatable = a.allRegs
+	if !calls {
+		a.allocatable = a.leafRegs
+	}
 }
 
 // loopTreeDFS implements the Algorithm 9.3 in the book in an iterative way.
@@ -694,57 +846,41 @@ func (a *Allocator[I, B, F]) loopTreeDFS(f F, entry B) {
 		loop := a.blks[tail]
 		a.blks = a.blks[:tail]
 		a.ss = a.ss[:0]
-		const (
-			flagDone    = false
-			flagPending = true
-		)
 		info := a.getOrAllocateBlockState(loop.ID())
 		for _, st := range a.liveIns(info) {
 			if st.phiBlk() != loop {
 				a.ss = append(a.ss, st)
-				// We use .spilled field to store the flag.
-				st.spilled = flagPending
 			}
 		}
 		for _, st := range a.loopLiveIns(info) {
 			if st.phiBlk() != loop {
 				a.ss = append(a.ss, st)
-				st.spilled = flagPending
 			}
 		}
 
-		var begin, end int32
 		cn := loop.LoopNestingForestChildren()
 		for i := 0; i < cn; i++ {
 			child := f.LoopNestingForestChild(loop, i)
 			childID := child.ID()
 			childInfo := a.getOrAllocateBlockState(childID)
-
-			if i == 0 {
-				begin = int32(len(a.liveInsBuf))
-				for _, st := range a.ss {
-					// We use .spilled field to store the flag.
-					if st.spilled == flagPending { //nolint:gosimple
-						st.spilled = flagDone
-						// TODO: deduplicate, though I don't think it has much impact.
-						a.liveInsBuf = append(a.liveInsBuf, st)
-						a.firstUseBuf = append(a.firstUseBuf, -1)
-					}
-				}
-				end = int32(len(a.liveInsBuf))
+			// A value among the child's own live-ins is there already, with where the child uses it, so
+			// what the loop propagates leaves it out: every pass over the child's live-ins would find it
+			// twice, to the same effect.
+			for _, st := range a.liveIns(childInfo) {
+				st.loopMark = childID
 			}
-			// Every child gets the very same set, so they all point at the one range.
-			childInfo.loopLiveInsBegin, childInfo.loopLiveInsEnd = begin, end
+			childInfo.loopLiveInsBegin = int32(len(a.liveInsBuf))
+			for _, st := range a.ss {
+				if st.loopMark != childID {
+					st.loopMark = childID
+					a.liveInsBuf = append(a.liveInsBuf, st)
+					a.firstUseBuf = append(a.firstUseBuf, -1)
+				}
+			}
+			childInfo.loopLiveInsEnd = int32(len(a.liveInsBuf))
 
 			if child.LoopHeader() {
 				a.blks = append(a.blks, child)
-			}
-		}
-
-		if cn == 0 {
-			// If there's no forest child, we haven't cleared the .spilled field at this point.
-			for _, st := range a.ss {
-				st.spilled = false
 			}
 		}
 	}
@@ -804,20 +940,18 @@ func (a *Allocator[I, B, F]) finalizeStartReg(f F, blk B) {
 	s.currentBlockID = bID
 	a.updateLiveInVRState(currentBlkState)
 
-	preds := blk.Preds()
+	_, preds := a.edgesOf(f, blk, currentBlkState)
 	var predState *blockState[I, B, F]
-	switch preds {
+	switch len(preds) {
 	case 0: // This is the entry block.
 	case 1:
-		predID := f.Pred(blk, 0).ID()
-		predState = a.getOrAllocateBlockState(predID)
+		predState = preds[0].st
 		currentBlkState.startFromPredIndex = 0
 	default:
 		// TODO: there should be some better heuristic to choose the predecessor.
-		for i := 0; i < preds; i++ {
-			predID := f.Pred(blk, i).ID()
-			if _predState := a.getOrAllocateBlockState(predID); _predState.visited {
-				predState = _predState
+		for i, p := range preds {
+			if p.st.visited {
+				predState = p.st
 				currentBlkState.startFromPredIndex = i
 				break
 			}
@@ -834,11 +968,11 @@ func (a *Allocator[I, B, F]) finalizeStartReg(f F, blk B) {
 	} else {
 		if nativeapi.RegAllocLoggingEnabled {
 			fmt.Printf("allocating blk%d starting from blk%d (on index=%d) \n",
-				bID, f.Pred(blk, currentBlkState.startFromPredIndex).ID(), currentBlkState.startFromPredIndex)
+				bID, preds[currentBlkState.startFromPredIndex].blk.ID(), currentBlkState.startFromPredIndex)
 		}
 		s.resetAt(predState)
 		if blk.LoopHeader() {
-			a.preloadLoopLiveIns(f, f.Pred(blk, currentBlkState.startFromPredIndex), blk, currentBlkState, a.loopClobbers[int32(bID)])
+			a.preloadLoopLiveIns(f, preds[currentBlkState.startFromPredIndex].blk, blk, currentBlkState, a.loopClobbers[int32(bID)])
 		}
 	}
 
@@ -876,12 +1010,19 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 	a.callPCs = a.callPCs[:0]
 	var pc programCounter
 	var nilInstr I
-	for instr := blk.InstrIteratorBegin(); instr != nilInstr; instr = blk.InstrIteratorNext() {
-		if instr.IsCall() || instr.IsIndirectCall() {
+	// Liveness recorded the block's instructions from the last; nothing has changed them since.
+	recs := a.instrs[currentBlkState.instrsBegin:currentBlkState.instrsEnd]
+	for k := len(recs) - 1; k >= 0; k-- {
+		rec := &recs[k]
+		if rec.call {
 			a.callPCs = append(a.callPCs, pc)
 		}
+		begin := currentBlkState.instrUsesBegin
+		if k > 0 {
+			begin = recs[k-1].usesEnd
+		}
 		var useState *vrState[I, B, F]
-		uses := instr.Uses(&a.vs)
+		uses := a.instrUses[begin:rec.usesEnd]
 		a.useBuf = append(a.useBuf, uses...)
 		a.useEnds = append(a.useEnds, int32(len(a.useBuf)))
 		for _, use := range uses {
@@ -891,11 +1032,11 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			}
 		}
 
-		if instr.IsCopy() {
-			def := instr.Defs(&a.vs)[0]
+		if rec.copy {
+			def := rec.def
 			a.copies = append(a.copies, _copy[I, B, F]{src: useState, dstID: def.ID()})
-			r := def.RealReg()
-			if r != RealRegInvalid {
+			// A reserved register is written behind the allocator's back, so no value may live in it.
+			if r := def.RealReg(); r != RealRegInvalid && a.allocatableSet.has(r) {
 				if !useState.isPhi { // TODO: no idea why do we need this.
 					useState.desiredLoc = newDesiredLocReg(r)
 					desiredUpdated = append(desiredUpdated, useState)
@@ -906,21 +1047,22 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 	}
 	a.blockLen = int32(pc)
 	a.stamp++
-	a.nearestAfter(f, blk)
 	a.outStamp = a.stamp
+	a.outPending, a.outBlk, a.outF = true, blk, f
 
 	// Mark all live-out values by checking live-in of the successors.
 	// While doing so, we also update the desired register values.
 	var succ B
 	var nilBlk B
-	for i, ns := 0, blk.Succs(); i < ns; i++ {
-		succ = f.Succ(blk, i)
+	succs, _ := a.edgesOf(f, blk, currentBlkState)
+	for _, e := range succs {
+		succ = e.blk
 		if succ == nilBlk {
 			continue
 		}
 
 		succID := succ.ID()
-		succState := a.getOrAllocateBlockState(succID)
+		succState := e.st
 		// A value succ starts with lives out of this block, whether it came in or was defined here. So
 		// does a phi of succ this block neither receives nor reads: the copy feeding it defines it here.
 		for _, st := range a.liveIns(succState) {
@@ -978,6 +1120,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 
 		// Gather the set of registers that will be used in the current instruction.
 		uses := a.useBuf[useBegin:a.useEnds[instrIndex]]
+		rec := &recs[len(recs)-1-instrIndex]
 		useBegin = a.useEnds[instrIndex]
 		instrIndex++
 		for _, use := range uses {
@@ -1010,7 +1153,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 							preferred = d[0].RealReg()
 						}
 					}
-					r = a.findOrSpillAllocatable(s, a.regInfo.AllocatableRegisters[use.RegType()], currentUsedSet, preferred)
+					r = a.findOrSpillAllocatable(s, a.allocatable[use.RegType()], currentUsedSet, preferred)
 					a.recordReload(f, vs, blk)
 					f.ReloadRegisterBefore(use.SetRealReg(r), instr)
 					s.useRealReg(r, vs)
@@ -1035,8 +1178,8 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			}
 		}
 
-		isIndirect := instr.IsIndirectCall()
-		if instr.IsCall() || isIndirect {
+		isIndirect := rec.indirect
+		if rec.call {
 			addr := RealRegInvalid
 			if isIndirect {
 				addr = uses[0].RealReg()
@@ -1061,11 +1204,17 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			// Note that currently I assume that such instructions define only the pre colored real registers, not the VRegs
 			// that require allocations. If we need to support such case, we need to add the logic to handle it here,
 			// though is there any such instruction?
+			var defined RegSet
+			for _, def := range defs {
+				defined = defined.add(def.RealReg())
+			}
 			for _, def := range defs {
 				if !def.IsRealReg() {
 					panic("BUG: multiple defs should be on real registers")
 				}
 				r := def.RealReg()
+				a.moveAsideOccupant(f, instr, r, pc, currentUsedSet|defined)
+				s.writtenRegSet = s.writtenRegSet.add(r)
 				if s.regsInUse.has(r) {
 					s.releaseRealReg(r)
 				}
@@ -1077,7 +1226,11 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			vState := s.getVRegState(def.ID())
 			if def.IsRealReg() {
 				r := def.RealReg()
+				s.writtenRegSet = s.writtenRegSet.add(r)
 				if a.allocatableSet.has(r) {
+					// A value still needed moves out of the way, rather than to the stack: the copy of a
+					// division's dividend into rax, say, would otherwise spill the divisor that was there.
+					a.moveAsideOccupant(f, instr, r, pc, currentUsedSet)
 					if s.regsInUse.has(r) {
 						s.releaseRealReg(r)
 					}
@@ -1137,7 +1290,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 						}
 					}
 					if r == RealRegInvalid {
-						regs := a.regInfo.AllocatableRegisters[def.RegType()]
+						regs := a.allocatable[def.RegType()]
 						if avoid != 0 {
 							r = s.findAllocatable(regs, avoid)
 						}
@@ -1199,13 +1352,12 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 	}
 	a.ss = desiredUpdated[:0]
 
-	for i := 0; i < blk.Succs(); i++ {
-		succ := f.Succ(blk, i)
-		if succ == nilBlk {
+	for _, e := range succs {
+		if e.blk == nilBlk {
 			continue
 		}
 		// If the successor is not visited yet, finalize the start state.
-		a.finalizeStartReg(f, succ)
+		a.finalizeStartReg(f, e.blk)
 	}
 }
 
@@ -1246,11 +1398,11 @@ func (a *Allocator[I, B, F]) releaseCalleeSavedRegs(addrReg RealReg) {
 		s.releaseRealReg(allocated)
 	}
 	s.allocatedRegSet |= a.regInfo.CalleeSavedRegisters
+	s.savesAllCalleeSaved = true
 }
 
 func (a *Allocator[I, B, F]) fixMergeState(f F, blk B) {
-	preds := blk.Preds()
-	if preds <= 1 {
+	if blk.Preds() <= 1 {
 		return
 	}
 
@@ -1259,6 +1411,7 @@ func (a *Allocator[I, B, F]) fixMergeState(f F, blk B) {
 	// Restores the state at the beginning of the block.
 	bID := blk.ID()
 	blkSt := a.getOrAllocateBlockState(bID)
+	_, preds := a.edgesOf(f, blk, blkSt)
 	desiredOccupants := &blkSt.startRegs
 	desiredOccupantsSet := RegSet(desiredOccupants.mask)
 
@@ -1269,25 +1422,24 @@ func (a *Allocator[I, B, F]) fixMergeState(f F, blk B) {
 	s.currentBlockID = bID
 	a.updateLiveInVRState(blkSt)
 
-	for i := 0; i < preds; i++ {
+	for i, e := range preds {
 		if i == blkSt.startFromPredIndex {
 			continue
 		}
 
-		pred := f.Pred(blk, i)
-		predSt := a.getOrAllocateBlockState(pred.ID())
+		pred, predSt := e.blk, e.st
 
 		s.resetAt(predSt)
 
 		// Finds the free registers if any.
 		intTmp, floatTmp := VRegInvalid, VRegInvalid
 		if intFree := s.findAllocatable(
-			a.regInfo.AllocatableRegisters[RegTypeInt], desiredOccupantsSet,
+			a.allocatable[RegTypeInt], desiredOccupantsSet,
 		); intFree != RealRegInvalid {
 			intTmp = FromRealReg(intFree, RegTypeInt)
 		}
 		if floatFree := s.findAllocatable(
-			a.regInfo.AllocatableRegisters[RegTypeFloat], desiredOccupantsSet,
+			a.allocatable[RegTypeFloat], desiredOccupantsSet,
 		); floatFree != RealRegInvalid {
 			floatTmp = FromRealReg(floatFree, RegTypeFloat)
 		}
@@ -1371,6 +1523,7 @@ func (a *Allocator[I, B, F]) reconcileEdge(f F,
 				pred.LastInstrForInsertion(),
 			)
 			s.allocatedRegSet = s.allocatedRegSet.add(freeReg.RealReg())
+			s.writtenRegSet = s.writtenRegSet.add(freeReg.RealReg())
 			s.releaseRealReg(r)
 			s.releaseRealReg(er)
 			s.useRealReg(r, desiredState)
@@ -1493,6 +1646,10 @@ func (a *Allocator[I, B, F]) Reset() {
 	a.blockStates.Reset()
 	a.phiDefInstListPool.Reset()
 	a.vs = a.vs[:0]
+	var nilB B
+	var nilF F
+	a.outPending, a.outBlk, a.outF = false, nilB, nilF
+	a.distPending = false
 }
 
 // computeNextUses fills nextUseAfter for the block being allocated, and leaves each value it uses
@@ -1547,6 +1704,7 @@ func (a *Allocator[I, B, F]) preloadLoopLiveIns(f F, entry, blk B, header *block
 	s := &a.state
 	// A value the loop does not use is live into its header only to be used past one of its exits: its
 	// distance from there is that far. One not live into it at all is dead.
+	a.settleOut()
 	a.stamp++
 	live := a.liveIns(header)
 	for k, st := range live {
@@ -1566,7 +1724,7 @@ func (a *Allocator[I, B, F]) preloadLoopLiveIns(f F, entry, blk B, header *block
 		if unused(vs) {
 			continue
 		}
-		regs := a.regInfo.AllocatableRegisters[vs.v.RegType()]
+		regs := a.allocatable[vs.v.RegType()]
 		r := s.findAllocatable(regs, clobbered)
 		if r == RealRegInvalid {
 			r = s.findAllocatable(regs, 0)
@@ -1591,7 +1749,8 @@ func (a *Allocator[I, B, F]) preloadLoopLiveIns(f F, entry, blk B, header *block
 	// The loop needs registers for its own temporaries. Taking one from a value it does not use, which
 	// the header starts with, has the back edge reload that value on every iteration; leaving the value
 	// on the stack instead reloads it once, after the loop. That value may be an outer loop's parameter,
-	// which is then stored where that loop defines it.
+	// which is then stored where that loop defines it. The values to leave are those used furthest away:
+	// one used past the loops around this one is reloaded less often than one the next of them uses.
 	// The header's parameters take registers too, once it starts.
 	var phis [NumRegType]int
 	for _, vs := range live {
@@ -1599,20 +1758,40 @@ func (a *Allocator[I, B, F]) preloadLoopLiveIns(f F, entry, blk B, header *block
 			phis[vs.v.RegType()]++
 		}
 	}
+	// A value the loop does not use, in a register the loop overwrites at a fixed place, a call's say, loses
+	// it there, and the back edge reloads it on every iteration.
+	s.regsInUse.range_(func(r RealReg, occ *vrState[I, B, F]) {
+		if clobbered.has(r) && movable(occ) && unused(occ) {
+			s.releaseRealReg(r)
+		}
+	})
 	for typ := RegType(0); typ < NumRegType; typ++ {
-		regs := a.regInfo.AllocatableRegisters[typ]
+		regs := a.allocatable[typ]
 		free := -phis[typ]
 		for _, r := range regs {
 			if !s.regsInUse.has(r) {
 				free++
 			}
 		}
-		for i := len(regs) - 1; i >= 0 && free < loopFreeRegs; i-- {
-			occ := s.regsInUse.get(regs[i])
-			if occ != nil && movable(occ) && unused(occ) {
-				s.releaseRealReg(regs[i])
-				free++
+		for ; free < loopFreeRegs; free++ {
+			victim, far := RealRegInvalid, int32(-1)
+			for i := len(regs) - 1; i >= 0; i-- {
+				occ := s.regsInUse.get(regs[i])
+				if occ == nil || !movable(occ) || !unused(occ) {
+					continue
+				}
+				d := int32(noNextUse)
+				if occ.distStamp == a.stamp {
+					d = occ.dist
+				}
+				if d > far {
+					victim, far = regs[i], d
+				}
 			}
+			if victim == RealRegInvalid {
+				break
+			}
+			s.releaseRealReg(victim)
 		}
 	}
 }
@@ -1632,8 +1811,20 @@ func (a *Allocator[I, B, F]) moveAsideOccupant(f F, instr I, r RealReg, pc progr
 	if occ == nil || occ.v.IsRealReg() || occ.lastUse == pc || s.nextUseOf(occ) == -1 {
 		return
 	}
+	// A call coming before its next use takes a caller-saved register from it anyway.
+	if a.evictionCost(occ, r) >= 3<<32 {
+		return
+	}
 	typ := occ.v.RegType()
-	free := s.findAllocatable(a.regInfo.AllocatableRegisters[typ], inUse.add(r))
+	// Where it is wanted next if that is free, else preferably not a register something overwrites while
+	// the value is still live, which would only move it on.
+	free := occ.desiredLoc.realReg()
+	if free == RealRegInvalid || free == r || inUse.has(free) || s.regsInUse.has(free) || !a.allocatableSet.has(free) {
+		free = s.findAllocatable(a.allocatable[typ], inUse.add(r)|occ.crosses)
+	}
+	if free == RealRegInvalid {
+		free = s.findAllocatable(a.allocatable[typ], inUse.add(r))
+	}
 	if free == RealRegInvalid {
 		return
 	}
@@ -1661,12 +1852,30 @@ func (a *Allocator[I, B, F]) evictionCost(vs *vrState[I, B, F], r RealReg) int64
 	case -1:
 		return 3 << 32
 	case programCounterLiveOut:
+		a.settleOut()
 		if vs.distStamp == a.outStamp {
 			return int64(a.blockLen) - int64(a.curPC) + int64(vs.dist) + spilledBias(vs)
 		}
 		return noNextUse
 	default:
 		return int64(next) - int64(a.curPC) + spilledBias(vs)
+	}
+}
+
+// settleOut finds the distances of the live-outs of the block being allocated, which allocBlock leaves
+// for the first eviction to need them. It runs before anything moves the stamp on, so that they come out
+// as they would have where allocBlock started.
+func (a *Allocator[I, B, F]) settleOut() {
+	if a.distPending {
+		a.distPending = false
+		a.computeNextUseDistances(a.outF)
+		// That moved the stamp on, so the live-outs' distances take a fresh one.
+		a.stamp++
+		a.outStamp = a.stamp
+	}
+	if a.outPending {
+		a.outPending = false
+		a.nearestAfter(a.outF, a.outBlk, a.getOrAllocateBlockState(a.outBlk.ID()))
 	}
 }
 
@@ -1693,8 +1902,15 @@ const loopExitDistance = 1 << 20
 func (a *Allocator[I, B, F]) computeNextUseDistances(f F) {
 	var nilBlk B
 	dist := a.distBuf[:0]
+	// The blocks are swept in post-order, successors before predecessors, for as long as distances go
+	// down, and a sweep visits only the blocks a successor's distances went down for since they last
+	// were. One sweep settles all but what crosses a back edge, so it takes one more than the loops are
+	// deep: a queue takes the blocks out of order, and visits each many times over.
+	order := a.nextUseWork[:0]
 	for blk := f.PostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.PostOrderBlockIteratorNext() {
 		info := a.getOrAllocateBlockState(blk.ID())
+		order = append(order, edge[I, B, F]{blk: blk, st: info})
+		info.queued, info.depth = true, a.depthOf(blk.ID())
 		info.distBegin = int32(len(dist))
 		for i := info.liveInsBegin; i < info.liveInsEnd; i++ {
 			d := a.firstUseBuf[i]
@@ -1708,72 +1924,74 @@ func (a *Allocator[I, B, F]) computeNextUseDistances(f F) {
 		}
 	}
 	a.distBuf = dist
-	// A block is visited again only where a successor's distances went down since it last was.
-	work := a.nextUseWork[:0]
-	for blk := f.PostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.PostOrderBlockIteratorNext() {
-		work = append(work, blk)
-		a.getOrAllocateBlockState(blk.ID()).queued = true
-	}
-	for head := 0; head < len(work); head++ {
-		blk := work[head]
-		{
-			info := a.getOrAllocateBlockState(blk.ID())
+	for again := true; again; {
+		again = false
+		for _, o := range order {
+			blk, info := o.blk, o.st
+			if !info.queued {
+				continue
+			}
 			info.queued = false
 			changed := false
 			a.stamp++
-			a.nearestAfter(f, blk)
+			a.nearestAfter(f, blk, info)
 			// A loop live-in the block also has among its own live-ins is used where that one says.
 			for k, st := range a.liveIns(info) {
 				if d := a.firstUseBuf[info.liveInsBegin+int32(k)]; d >= 0 {
 					st.own, st.ownStamp = d, a.stamp
 				}
 			}
-			live, loop := a.liveIns(info), a.loopLiveIns(info)
-			for k := range len(live) + len(loop) {
-				var st *vrState[I, B, F]
-				if k < len(live) {
-					st = live[k]
-				} else {
-					st = loop[k-len(live)]
+			ds := a.distBuf[info.distBegin:]
+			for k, st := range a.liveIns(info) {
+				if d := a.nextUseOver(st, info.instrCount); d < ds[k] {
+					ds[k] = d
+					changed = true
 				}
-				d := int32(noNextUse)
-				switch {
-				case st.ownStamp == a.stamp:
-					d = st.own
-				case st.distStamp == a.stamp:
-					d = min(info.instrCount+st.dist, noNextUse)
-				}
-				if i := info.distBegin + int32(k); d < a.distBuf[i] {
-					a.distBuf[i] = d
+			}
+			ds = ds[info.liveInsEnd-info.liveInsBegin:]
+			for k, st := range a.loopLiveIns(info) {
+				if d := a.nextUseOver(st, info.instrCount); d < ds[k] {
+					ds[k] = d
 					changed = true
 				}
 			}
 			if changed {
-				for i, n := 0, blk.Preds(); i < n; i++ {
-					if p := a.getOrAllocateBlockState(f.Pred(blk, i).ID()); !p.queued {
-						p.queued = true
-						work = append(work, f.Pred(blk, i))
-					}
+				_, preds := a.edgesOf(f, blk, info)
+				for _, p := range preds {
+					p.st.queued = true
 				}
+				again = true
 			}
 		}
 	}
-	a.nextUseWork = work[:0]
+	a.nextUseWork = order[:0]
+}
+
+// nextUseOver returns the distance from the start of a block of n instructions to the next use of st,
+// a value live into it, as the pass of computeNextUseDistances under way has found it.
+func (a *Allocator[I, B, F]) nextUseOver(st *vrState[I, B, F], n int32) int32 {
+	switch {
+	case st.ownStamp == a.stamp:
+		return st.own
+	case st.distStamp == a.stamp:
+		return min(n+st.dist, noNextUse)
+	}
+	return noNextUse
 }
 
 // nearestAfter leaves, in each value live into a successor of blk, dist with its distance from blk's
 // end to its next use, valid while distStamp is a.stamp.
-func (a *Allocator[I, B, F]) nearestAfter(f F, blk B) {
+func (a *Allocator[I, B, F]) nearestAfter(f F, blk B, blkInfo *blockState[I, B, F]) {
 	var nilBlk B
-	depth := a.depthOf(blk.ID())
-	for i, ns := 0, blk.Succs(); i < ns; i++ {
-		succ := f.Succ(blk, i)
+	depth := blkInfo.depth
+	succs, _ := a.edgesOf(f, blk, blkInfo)
+	for _, e := range succs {
+		succ, info := e.blk, e.st
 		if succ == nilBlk {
 			continue
 		}
-		info := a.getOrAllocateBlockState(succ.ID())
 		var extra int32
-		if d := a.depthOf(succ.ID()); d < depth {
+		if d := info.depth; d < depth {
 			extra = int32(depth-d) * loopExitDistance
 		}
 		n := len(a.liveIns(info))
@@ -1844,6 +2062,7 @@ func (a *Allocator[I, B, F]) computeLoopDepths(f F) {
 		return false
 	}
 	var loop int32
+	stack := a.edgeStack[:0]
 	for blk := f.ReversePostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.ReversePostOrderBlockIteratorNext() {
 		if !blk.LoopHeader() {
 			continue
@@ -1854,27 +2073,28 @@ func (a *Allocator[I, B, F]) computeLoopDepths(f F) {
 		depths[h] = min(depths[h]+1, 255)
 		begin := int32(len(a.loopBlocks))
 		a.loopBlocks = append(a.loopBlocks, h)
-		for i := 0; i < blk.Preds(); i++ {
-			if p := f.Pred(blk, i); p.ID() != h && dominates(h, p.ID()) {
-				blks = append(blks, p)
+		_, preds := a.edgesOf(f, blk, a.getOrAllocateBlockState(h))
+		for _, p := range preds {
+			if id := p.blk.ID(); id != h && dominates(h, id) {
+				stack = append(stack, p)
 			}
 		}
-		for len(blks) > 0 {
-			b := blks[len(blks)-1]
-			blks = blks[:len(blks)-1]
-			if inLoop[b.ID()] == loop {
+		for len(stack) > 0 {
+			e := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			id := e.blk.ID()
+			if inLoop[id] == loop {
 				continue
 			}
-			inLoop[b.ID()] = loop
-			depths[b.ID()] = min(depths[b.ID()]+1, 255)
-			a.loopBlocks = append(a.loopBlocks, b.ID())
-			for i := 0; i < b.Preds(); i++ {
-				blks = append(blks, f.Pred(b, i))
-			}
+			inLoop[id] = loop
+			depths[id] = min(depths[id]+1, 255)
+			a.loopBlocks = append(a.loopBlocks, id)
+			_, preds := a.edgesOf(f, e.blk, e.st)
+			stack = append(stack, preds...)
 		}
 		a.loopBlocksOf[h] = [2]int32{begin, int32(len(a.loopBlocks))}
 	}
-	a.loopDepth, a.forestParent, a.inLoop, a.blks = depths, parent, inLoop, blks
+	a.loopDepth, a.forestParent, a.inLoop, a.blks, a.edgeStack = depths, parent, inLoop, blks, stack
 }
 
 // computeLoopClobbers gathers, for each loop, the registers the blocks in it overwrite at fixed places.
@@ -1899,17 +2119,27 @@ func (a *Allocator[I, B, F]) depthOf(id int32) uint8 {
 	return 0
 }
 
+// recordArgCopy notes the vreg a copy of a register of RegisterInfo.CalleeSavedArgRegisters defines: the
+// argument it holds. See writtenRegSet.
+func (a *Allocator[I, B, F]) recordArgCopy(instr I) {
+	uses := instr.Uses(&a.vs)
+	if len(uses) != 1 || !a.state.argRegs.has(uses[0].RealReg()) {
+		return
+	}
+	r := uses[0].RealReg()
+	if defs := instr.Defs(&a.vs); len(defs) == 1 && !defs[0].IsRealReg() {
+		a.state.argVRegs[r] = defs[0].ID()
+	}
+}
+
 // recordFeed notes, for a copy, which value it copies into: a block parameter, or a temporary on the way
 // to one (see lowerBlockArguments). Liveness walks blocks in post-order, which reaches a loop's back edge
 // before its header has marked its parameters, so the chain is only followed once allocation needs it:
 // see homeOf.
-func (a *Allocator[I, B, F]) recordFeed(instr I) {
-	defs := instr.Defs(&a.vs)
-	if len(defs) != 1 {
+func (a *Allocator[I, B, F]) recordFeed(def VReg, ndefs int, uses []VReg) {
+	if ndefs != 1 {
 		return
 	}
-	def := defs[0] // Uses reuses the slice Defs returned.
-	uses := instr.Uses(&a.vs)
 	if len(uses) != 1 || uses[0].IsRealReg() {
 		return
 	}

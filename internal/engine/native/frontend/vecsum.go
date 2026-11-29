@@ -453,9 +453,10 @@ func (s *vsSim) lanesOK(l [4]int32, lane map[int32]bool) bool {
 type vecSum struct {
 	scanned int
 	cands   []vsCand
-	sim     *vsSim
-	join    ssa.BasicBlock
-	end     int
+	// sim scans for candidates, and run simulates the one lowered: both keep their memory.
+	sim, run *vsSim
+	join     ssa.BasicBlock
+	end      int
 }
 
 type vsCand struct{ start, end int }
@@ -464,6 +465,10 @@ type vsCand struct{ start, end int }
 func (c *Compiler) scanVecSums(pc int) {
 	vs := &c.vecSum
 	body := c.wasmFunctionBody
+	if end, loads := vsRunLoads(body, pc); loads < 4 {
+		vs.scanned, vs.cands = max(end, pc+1), vs.cands[:0]
+		return
+	}
 	if vs.sim == nil {
 		vs.sim = newVsSim()
 	}
@@ -498,6 +503,45 @@ func (c *Compiler) scanVecSums(pc int) {
 	}
 }
 
+// vsRunLoads returns where the run of instructions vsSim.step takes from pc ends, and how many i32.load
+// it holds. A scan from anywhere in the run stops there at the latest, so with fewer than four loads none
+// of them finds a vector sum.
+func vsRunLoads(body []byte, pc int) (end, loads int) {
+	for pc < len(body) {
+		switch body[pc] {
+		case wasm.OpcodeLocalGet, wasm.OpcodeLocalSet, wasm.OpcodeLocalTee:
+			_, n, err := leb128.LoadUint32(body[pc+1:])
+			if err != nil {
+				return pc, loads
+			}
+			pc += 1 + int(n)
+		case wasm.OpcodeI32Const:
+			_, n, err := leb128.LoadInt32(body[pc+1:])
+			if err != nil {
+				return pc, loads
+			}
+			pc += 1 + int(n)
+		case wasm.OpcodeI32Load:
+			align, n, err := leb128.LoadUint32(body[pc+1:])
+			if err != nil || align&memArgMultiMemoryFlag != 0 {
+				return pc, loads
+			}
+			_, m, err := leb128.LoadUint64(body[pc+1+int(n):])
+			if err != nil {
+				return pc, loads
+			}
+			pc += 1 + int(n) + int(m)
+			loads++
+		case wasm.OpcodeI32Add, wasm.OpcodeI32Sub, wasm.OpcodeI32Mul, wasm.OpcodeI32And, wasm.OpcodeI32Or,
+			wasm.OpcodeI32Xor, wasm.OpcodeI32Shl, wasm.OpcodeI32ShrS, wasm.OpcodeI32ShrU, wasm.OpcodeDrop, wasm.OpcodeNop:
+			pc++
+		default:
+			return pc, loads
+		}
+	}
+	return pc, loads
+}
+
 // lowerVecSums is called before each instruction of the function body: it starts a vector sum where one
 // begins, and joins its two lowerings where it ends.
 func (c *Compiler) lowerVecSums() {
@@ -528,7 +572,10 @@ func (c *Compiler) lowerVecSums() {
 	}
 	cd := vs.cands[0]
 	vs.cands = vs.cands[1:]
-	s := newVsSim()
+	if vs.run == nil {
+		vs.run = newVsSim()
+	}
+	s := vs.run.reset()
 	for at := pc; at < cd.end; {
 		next, ok := s.step(c.wasmFunctionBody, at)
 		if !ok {

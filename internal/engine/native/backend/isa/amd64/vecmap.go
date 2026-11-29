@@ -294,6 +294,9 @@ func (i *instruction) encodeVecMap(c backend.Compiler) {
 	c.EmitByte(0xe1)
 	c.EmitByte(shift)
 	for k := 0; k < p.Ptrs; k++ {
+		if p.Strided(uint8(k)) {
+			continue // It addresses its lanes itself, and moves on by its own add.
+		}
 		// add ptr, rcx: REX.W 01 /r, rcx in ModRM.reg
 		enc := regEncodings[vecMapPtrRegs[k]]
 		rex := byte(0x48)
@@ -311,7 +314,8 @@ func (i *instruction) encodeVecMap(c backend.Compiler) {
 
 	last := len(p.Ops) - 1
 	// A reduction of a load alone reads it straight into the accumulating instruction.
-	foldRoot := fold && len(p.Reduces) == 1 && int(p.Reduces[0].Root) == last && p.Ops[last].Kind == ssa.VecOpLoad
+	foldRoot := fold && len(p.Reduces) == 1 && int(p.Reduces[0].Root) == last && p.Ops[last].Kind == ssa.VecOpLoad &&
+		!p.Strided(p.Ops[last].Arg)
 	loopStart := len(*c.BufPtr())
 	// Two vectors' worth per iteration, the second width bytes further on.
 	for copyN := 0; copyN < 2; copyN++ {
@@ -321,6 +325,10 @@ func (i *instruction) encodeVecMap(c backend.Compiler) {
 			switch op.Kind {
 			case ssa.VecOpInv, ssa.VecOpIota:
 			case ssa.VecOpLoad:
+				if p.Strided(op.Arg) {
+					vecGather(c, avx, isInt, r, scratch, vecMapPtrRegs[op.Arg], int32(copyN*lanes)*int32(p.Strides[op.Arg]), int32(p.Strides[op.Arg]), e, lanes)
+					continue
+				}
 				if fold && p.Folded(idx) || foldRoot && idx == last {
 					continue
 				}
@@ -365,6 +373,16 @@ func (i *instruction) encodeVecMap(c backend.Compiler) {
 			if op.Kind == ssa.VecOpIota {
 				vecBinary(c, avx, vecEncPaddd, op.Arg, op.Arg, op.B)
 			}
+		}
+	}
+	for k := 0; k < p.Ptrs; k++ {
+		if p.Strided(uint8(k)) {
+			// add ptr, imm32: REX.W 81 /0 id
+			enc := regEncodings[vecMapPtrRegs[k]]
+			c.EmitByte(0x48 | enc.rexBit())
+			c.EmitByte(0x81)
+			c.EmitByte(0xc0 | enc.encoding())
+			c.Emit4Bytes(uint32(2 * lanes * int(p.Strides[k])))
 		}
 	}
 	// add rcx, 2*width: REX.W 83 /0 ib
@@ -524,6 +542,79 @@ func vecMem(c backend.Compiler, avx bool, reg, src1 byte, base regalloc.RealReg,
 	if disp != 0 {
 		c.EmitByte(disp)
 	}
+}
+
+// vecGather loads lanes elements e bytes wide, stride bytes apart from [base + disp], into dst: in each 128
+// bits the first with a load that zeroes the rest, so that it does not wait on what the register held, and
+// the others inserted; the upper 128 bits of a 256-bit vector go through scratch.
+func vecGather(c backend.Compiler, avx, isInt bool, dst, scratch byte, base regalloc.RealReg, disp, stride int32, e byte, lanes int) {
+	per := 16 / int(e)
+	for half := 0; half*per < lanes; half++ {
+		r := dst
+		if half > 0 {
+			r = scratch
+		}
+		for j := 0; j < per; j++ {
+			at := disp + int32(half*per+j)*stride
+			switch {
+			case j == 0 && e == 8: // movsd r, m64: F2 0F 10 /r
+				vecMemAt(c, avx, r, 0, base, at, 1, 3, 0x10)
+			case j == 0: // movss r, m32: F3 0F 10 /r
+				vecMemAt(c, avx, r, 0, base, at, 1, 2, 0x10)
+			case e == 8: // movhpd r, r, m64: 66 0F 16 /r
+				vecMemAt(c, avx, r, r, base, at, 1, 1, 0x16)
+			default: // insertps r, r, m32, j<<4: 66 0F 3A 21 /r ib
+				vecMemAt(c, avx, r, r, base, at, 3, 1, 0x21)
+				c.EmitByte(byte(j) << 4)
+			}
+		}
+	}
+	if lanes > per {
+		// vinsertf128 (vinserti128 for integers) dst, dst, scratch, 1: VEX.256.66.0F3A 18 (38) /r ib
+		opcode := byte(0x18)
+		if isInt {
+			opcode = 0x38
+		}
+		vex(c, dst, scratch, dst, 3, true, 1, opcode)
+		c.EmitByte(1)
+	}
+}
+
+// vecMemAt emits a 128-bit instruction with register reg and memory at [base + disp]: VEX.128 on AVX,
+// with src1 in VEX.vvvv, and legacy SSE otherwise, where it has no src1. m and pp are as for vex.
+func vecMemAt(c backend.Compiler, avx bool, reg, src1 byte, base regalloc.RealReg, disp int32, m, pp, opcode byte) {
+	enc := regEncodings[base]
+	if avx {
+		b1 := byte(0xe0) | m // R̄, X̄, B̄ set
+		if reg&8 != 0 {
+			b1 &^= 0x80
+		}
+		if enc.rexBit() > 0 {
+			b1 &^= 0x20
+		}
+		c.EmitByte(0xc4)
+		c.EmitByte(b1)
+		c.EmitByte((^src1&0xf)<<3 | pp)
+	} else {
+		if pfx := ppPrefix(pp); pfx != 0 {
+			c.EmitByte(pfx)
+		}
+		if enc.rexBit() > 0 || reg&8 != 0 {
+			rex := byte(0x40)
+			if reg&8 != 0 {
+				rex |= 4
+			}
+			if enc.rexBit() > 0 {
+				rex |= 1
+			}
+			c.EmitByte(rex)
+		}
+		emitEscape(c, m)
+	}
+	c.EmitByte(opcode)
+	// ModRM: mod = 10 (disp32), rm = base; no pointer register is rsp or r12, which would need a SIB.
+	c.EmitByte(2<<6 | (reg&7)<<3 | enc.encoding())
+	c.Emit4Bytes(uint32(disp))
 }
 
 func ppPrefix(pp byte) byte {

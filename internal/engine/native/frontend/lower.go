@@ -90,6 +90,16 @@ type (
 		// entered. See settleExits.
 		exitsFrom      int
 		checkedOnEntry bool
+		// copy2 is, while the first of a loop frame's two copies of its body is lowered, the block the
+		// second starts at, where a branch back goes; bodyStart is where the body starts in the code, and
+		// vecSums and ehEntries how many sum candidates were left and try_tables had been lowered when it
+		// did. copy1Exit is, while the second is, the block the first falls off its end in. See
+		// unrollCandidate.
+		copy2, copy1Exit   ssa.BasicBlock
+		bodyStart          int
+		vecSums, ehEntries int
+		// unrolled is set once the second copy is being lowered, so that an iteration runs the body twice.
+		unrolled bool
 		// landingBlk and catches are a controlFrameKindTryTableWithCatch
 		// frame's landing pad and catch clauses; see lowerCatchLanding.
 		landingBlk ssa.BasicBlock
@@ -245,19 +255,12 @@ func (c *Compiler) lowerBody(entryBlk ssa.BasicBlock) {
 		followingBlock: c.ssaBuilder.ReturnBlock(),
 	})
 
-	c.vecSum = vecSum{cands: c.vecSum.cands[:0], sim: c.vecSum.sim}
+	c.vecSum = vecSum{cands: c.vecSum.cands[:0], sim: c.vecSum.sim, run: c.vecSum.run}
+	c.boundsBlk = c.ssaBuilder.CurrentBlock()
 	for c.loweringState.pc < len(c.wasmFunctionBody) {
 		c.lowerVecSums()
-		blkBeforeLowering := c.ssaBuilder.CurrentBlock()
 		c.lowerCurrentOpcode()
-		blkAfterLowering := c.ssaBuilder.CurrentBlock()
-		if blkBeforeLowering != blkAfterLowering {
-			// In Wasm, once a block exits, that means we've done compiling the block.
-			// Therefore, we finalize the known bounds at the end of the block for the exiting block.
-			c.finalizeKnownSafeBoundsAtTheEndOfBlock(blkBeforeLowering.ID())
-			// After that, we initialize the known bounds for the new compilation target block.
-			c.initializeCurrentBlockKnownBounds()
-		}
+		c.syncKnownSafeBounds()
 	}
 }
 
@@ -1355,6 +1358,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 		value := state.pop()
 		baseAddr := state.pop()
 		addr := c.memOpSetup(memIndex, baseAddr, offset, opSize)
+		addr, disp = c.displacedAddress(memIndex, addr, disp, opSize)
 		builder.AllocateInstruction().
 			AsStore(opcode, value, addr, disp).
 			Insert(builder)
@@ -1407,6 +1411,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 			break
 		}
 		addr := c.memOpSetup(memIndex, baseAddr, offset, opSize)
+		addr, disp = c.displacedAddress(memIndex, addr, disp, opSize)
 		load := builder.AllocateInstruction()
 		switch op {
 		case wasm.OpcodeI32Load:
@@ -1463,7 +1468,13 @@ func (c *Compiler) lowerCurrentOpcode() {
 			blockType:                    bt,
 		})
 	case wasm.OpcodeLoop:
-		if !state.unreachable && c.inlinedCallee == 0 && c.lowerPopcountLoop() {
+		loopIndex := -1
+		if c.inlinedCallee == 0 {
+			loopIndex = c.loopsSeen
+			c.loopsSeen++
+		}
+		// The popcount loop gives way to an instruction, so an OSR entry cannot start in it.
+		if !state.unreachable && c.inlinedCallee == 0 && (c.osrLoop < 0 || loopIndex != c.osrLoop) && c.lowerPopcountLoop() {
 			break
 		}
 		loopStart := state.pc
@@ -1473,8 +1484,10 @@ func (c *Compiler) lowerCurrentOpcode() {
 			state.unreachableDepth++
 			break
 		}
+		vecMapped := false
 		if (c.vecMap || VecPlanHook != nil) && len(bt.Params) == 0 && len(bt.Results) == 0 && c.vecMapMemory() {
-			plan, why, ok := planVecMap(c.wasmFunctionBody, state.pc+1, c.localTypes())
+			plan, ok := c.vecPlanner.plan(c.wasmFunctionBody, state.pc+1, c.localTypes())
+			why := ""
 			// A top exit leaves the construct around the loop, which must then end right after it, as the
 			// planner checks, and not be a loop: branching to that would go round it instead.
 			if ok && plan.top && state.ctrlPeekAt(0).kind == controlFrameKindLoop {
@@ -1482,8 +1495,12 @@ func (c *Compiler) lowerCurrentOpcode() {
 			}
 			if ok && c.vecMap {
 				ok = c.lowerVecMap(plan)
+				vecMapped = ok
 			}
 			if VecPlanHook != nil {
+				if plan == nil {
+					why = c.vecPlanner.reason()
+				}
 				VecPlanHook(c.wasmLocalFunctionIndex, loopStart, ok, why)
 			}
 		}
@@ -1504,6 +1521,17 @@ func (c *Compiler) lowerCurrentOpcode() {
 		})
 
 		args := c.allocateVarLengthValues(len(bt.Params), state.values[originalLen:]...)
+		if loopIndex == c.osrLoop {
+			// An OSR entry's loop is also entered from the entry, which has the locals: the way here from the
+			// function's start, which a loop around this one can take, and the entry meet in a block of their
+			// own, which the loop takes as its one way in.
+			landing := builder.AllocateBasicBlock()
+			builder.AllocateInstruction().AsJump(ssa.ValuesNil, landing).Insert(builder)
+			builder.SetCurrentBlock(c.osrEntry)
+			builder.AllocateInstruction().AsJump(ssa.ValuesNil, landing).Insert(builder)
+			builder.SetCurrentBlock(landing)
+			builder.Seal(landing)
+		}
 		preheader := builder.CurrentBlock()
 
 		// Insert the jump to the header of loop.
@@ -1521,6 +1549,10 @@ func (c *Compiler) lowerCurrentOpcode() {
 			frame.preheader, frame.loopStart = preheader, loopStart
 			if state.dispatch.frame < 0 {
 				c.detectDispatch()
+			}
+			if !vecMapped && len(bt.Params) == 0 && len(bt.Results) == 0 && c.unrollCandidate(frame) {
+				frame.copy2, frame.bodyStart = builder.AllocateBasicBlock(), state.pc
+				frame.vecSums, frame.ehEntries = len(c.vecSum.cands), len(c.pendingEhEntries)
 			}
 		}
 	case wasm.OpcodeIf:
@@ -1615,6 +1647,12 @@ func (c *Compiler) lowerCurrentOpcode() {
 		}
 
 		ctrl := state.ctrlPop()
+		if ctrl.copy2 != nil && c.lowerSecondCopy(&ctrl) {
+			break
+		}
+		if ctrl.copy1Exit != nil {
+			c.leaveFirstCopy(&ctrl)
+		}
 		followingBlk := ctrl.followingBlock
 		if d := &state.dispatch; d.frame >= 0 {
 			switch i := len(state.controlFrames); {
@@ -4303,8 +4341,11 @@ func (c *Compiler) lowerCall(fnIndex uint32) {
 	} else {
 		call.AsCall(ssa.FuncRef(funcRefOrPtrValue), sig, args)
 	}
-	if c.inlineBase > 0 {
-		call.MarkInlinedCall()
+	if c.selfDepth > 0 {
+		call.MarkInlinedCall(uint8(c.selfDepth))
+	}
+	if !isIndirect && c.tailCallsOut(fnIndex) {
+		call.MarkTailCallsOut()
 	}
 	builder.InsertInstruction(call)
 	// A callee that provably cannot throw (wasm.Module.FunctionMayThrow) is not a point a throw resumes at.
@@ -4329,6 +4370,13 @@ func (c *Compiler) lowerCall(fnIndex uint32) {
 			_ = c.getWasmGlobalValue(index, true)
 		}
 	}
+}
+
+// tailCallsOut reports whether a direct call to fnIndex may come back from another module's function:
+// see wasm.Module.FunctionTailCallsOut.
+func (c *Compiler) tailCallsOut(fnIndex uint32) bool {
+	out := c.m.FunctionTailCallsOut
+	return out == nil || int(fnIndex) < len(out) && out[fnIndex]
 }
 
 // callEffects is what a direct call to fnIndex may change of what its caller caches: everything for
@@ -4453,6 +4501,9 @@ func (c *Compiler) lowerTailCallReturnCall(fnIndex uint32) {
 		call.AsTailCallReturnCallIndirect(ssa.Value(funcRefOrPtrValue), sig, args)
 	} else {
 		call.AsTailCallReturnCall(ssa.FuncRef(funcRefOrPtrValue), sig, args)
+		if c.tailCallsOut(fnIndex) {
+			call.MarkTailCallsOut()
+		}
 	}
 	builder.InsertInstruction(call)
 
@@ -4619,7 +4670,8 @@ func (c *Compiler) emitPreemptCheck() (slow ssa.BasicBlock, check *ssa.Instructi
 }
 
 // stripMineMaxBody is the largest loop body, in bytes of wasm, that is strip-mined
-// rather than given a masked check. The masked test is one fused uop an iteration,
+// rather than given a masked check, or counted down to its check rather than given a
+// full one (see countdown). The masked test is one fused uop an iteration,
 // a share of the loop that shrinks as the body grows, while the limit a
 // strip-mined loop carries takes a register for the whole loop, which a large
 // body is likelier to be short of. arm64 has registers to spare, and its masked
@@ -4774,7 +4826,9 @@ func (c *Compiler) callYields(fnIndex uint32) bool {
 // the time the loop pays nothing. Otherwise the check first tests w bits of the
 // counter, which an odd step leaves all zero once in every 2^w iterations, so the
 // full check runs that rarely and the rest of the time the loop pays one register
-// test; w is as large as keeps 2^w iterations within the budget. The body counts
+// test; w is as large as keeps 2^w iterations within the budget. A loop with no
+// counter, or none with such bits, counts down to its check instead (see
+// countdown). The body counts
 // the most code each call and bulk operation in it runs (see addLoopWork); inner
 // loops, and calls and bulk operations whose work is unbounded, are excluded,
 // since they leave an iteration's length unbounded. Each of these but the
@@ -4783,11 +4837,15 @@ func (c *Compiler) callYields(fnIndex uint32) bool {
 // check.
 func (c *Compiler) tunePreemptCheck(ctrl *controlFrame) {
 	builder := c.ssaBuilder
+	body := uint64(max(c.loweringState.pc-ctrl.loopStart, 1)) + ctrl.work
+	if ctrl.unrolled {
+		body *= 2
+	}
 	lc, ok := builder.FindLoopCounter(ctrl.blk, ctrl.preheader)
 	if !ok {
+		c.countdown(ctrl, body)
 		return
 	}
-	body := uint64(max(c.loweringState.pc-ctrl.loopStart, 1)) + ctrl.work
 	if trips, bounded := builder.TripBound(lc); bounded && trips <= preemptBudget/body && (trips <= uncheckedTripsMax || c.checkOnEntry(ctrl, trips*body)) {
 		ctrl.preempt.ElidePreemptCheck()
 		return
@@ -4802,6 +4860,7 @@ func (c *Compiler) tunePreemptCheck(ctrl *controlFrame) {
 	mask := ssa.MaskedCheckBits(lc, bits.Len64(preemptBudget/body)-1)
 	switch {
 	case mask == 0:
+		c.countdown(ctrl, body)
 		return
 	case builder.MaskedCheckOnEntry(lc, mask):
 		ctrl.checkedOnEntry = true
@@ -4810,6 +4869,26 @@ func (c *Compiler) tunePreemptCheck(ctrl *controlFrame) {
 	}
 	ctrl.preempt.MaskPreemptCheck(lc.Param, mask)
 	builder.ReturnToHeader(ctrl.checkSlow, ctrl.blk)
+}
+
+// countdown makes the check of a loop that tunePreemptCheck finds no counter to test run only once
+// every so many iterations, as many as keep body, the most code an iteration runs, within
+// preemptBudget between two checks (see ssa.Builder.Countdown). Its first check comes as many in, so
+// it checks on entry too (see checkOnEntry). The count takes a register for the whole loop, which a
+// body larger than stripMineMaxBody is likelier to be short of, while its check is a smaller share of
+// it. A loop in another is left its full check: entered anew each time round that one, it would pay
+// on each entry for a count it seldom runs down, short as such inner loops often are (the failure
+// links of a string search, say).
+func (c *Compiler) countdown(ctrl *controlFrame, body uint64) {
+	period := preemptBudget / body
+	if body > stripMineMaxBody || c.loweringState.loops > 0 ||
+		!c.ssaBuilder.Countdown(ctrl.blk, ctrl.preheader, ctrl.checkSlow, period, c.emitCheckModuleExitCodeCallTo) {
+		return
+	}
+	ctrl.preempt.ElidePreemptCheck()
+	if !c.checkOnEntry(ctrl, period*body) {
+		panic("BUG: Countdown left no preheader to check in")
+	}
 }
 
 // uncheckedTripsMax is the most iterations a loop runs with no check at all, not
@@ -5105,6 +5184,64 @@ func (c *Compiler) recordRangeSafeBound(memIndex wasm.Index, baseAddr ssa.Value,
 	return address
 }
 
+// displacedBase is a value displacedAddress made in blk: a + b, or for b invalid, a + hi.
+type displacedBase struct {
+	blk  ssa.BasicBlock
+	a, b ssa.Value
+	hi   uint32
+	v    ssa.Value
+}
+
+// displacedAddress returns the address and displacement an access of size bytes disp bytes past addr
+// goes through. Where arm64's displacement cannot reach that far, it is memory's base plus disp's
+// multiples of 4096 plus the index addr adds to the base, the rest of disp being the displacement: the
+// first sum is the same for all of a block's accesses in that range, and before a loop for all of the
+// loop's (see ssa.Instruction.MarkDisplacedBase), and the second for the accesses through one index.
+// Static data a C program reads through tables at 64 KiB and up takes one add per index so, where it
+// took one per access.
+func (c *Compiler) displacedAddress(memIndex wasm.Index, addr ssa.Value, disp uint32, size uint64) (ssa.Value, uint32) {
+	if !c.sharesDisplacedAddress || disp < 4096 || uint64(disp)%size == 0 && uint64(disp)/size < 4096 {
+		return addr, disp
+	}
+	builder := c.ssaBuilder
+	def := builder.InstructionOfValue(addr)
+	if def == nil || def.Opcode() != ssa.OpcodeIadd {
+		return addr, disp
+	}
+	memBase, index := def.Arg2()
+	if memBase != builder.FindValueInLinearPath(c.memoryBaseVariables[memIndex]) {
+		return addr, disp
+	}
+	blk := builder.CurrentBlock()
+	if len(c.displacedBases) > 0 && c.displacedBases[0].blk != blk {
+		c.displacedBases = c.displacedBases[:0]
+	}
+	sum := func(a, b ssa.Value, hi uint32) ssa.Value {
+		for _, d := range c.displacedBases {
+			if d.a == a && d.b == b && d.hi == hi {
+				return d.v
+			}
+		}
+		var v ssa.Value
+		if b.Valid() {
+			v = builder.AllocateInstruction().AsIadd(a, b).Insert(builder).Return()
+		} else {
+			k := builder.AllocateInstruction().AsIconst64(uint64(hi)).Insert(builder).Return()
+			v = builder.AllocateInstruction().AsIadd(a, k).MarkDisplacedBase().Insert(builder).Return()
+		}
+		c.displacedBases = append(c.displacedBases, displacedBase{blk: blk, a: a, b: b, hi: hi, v: v})
+		return v
+	}
+	hi := disp &^ 0xfff
+	return sum(sum(memBase, ssa.ValueInvalid, hi), index, 0), disp - hi
+}
+
+// sharesAddress reports whether an access disp bytes past a base address goes through the absolute
+// address an earlier access through that base computed (see sharesDisplacedAddress).
+func (c *Compiler) sharesAddress(disp uint64) bool {
+	return c.sharesDisplacedAddress && disp != 0
+}
+
 func (c *Compiler) memOpSetup(memIndex wasm.Index, baseAddr ssa.Value, constOffset, operationSizeInBytes uint64) (address ssa.Value) {
 	if c.memoryIsIndex64(memIndex) {
 		return c.memOpSetup64(memIndex, baseAddr, constOffset, operationSizeInBytes)
@@ -5123,7 +5260,9 @@ func (c *Compiler) memOpSetup(memIndex wasm.Index, baseAddr ssa.Value, constOffs
 	if !c.multiMemory {
 		if known := c.getKnownSafeBound(baseAddrID); known.valid() {
 			// We reuse the calculated absolute address even if the bound is not known to be safe.
-			address = known.absoluteAddr
+			if c.sharesAddress(constOffset) {
+				address = known.absoluteAddr
+			}
 			if ceil <= known.bound {
 				if !address.Valid() {
 					// This means that, the bound is known to be safe, but the memory base might have changed.
@@ -5135,7 +5274,9 @@ func (c *Compiler) memOpSetup(memIndex wasm.Index, baseAddr ssa.Value, constOffs
 						Return()
 					address = builder.AllocateInstruction().
 						AsIadd(memBase, extBaseAddr).Insert(builder).Return()
-					known.absoluteAddr = address // Update the absolute address for the subsequent memory access.
+					if !known.absoluteAddr.Valid() {
+						known.absoluteAddr = address // Update the absolute address for the subsequent memory access.
+					}
 				}
 				return
 			}
@@ -5195,10 +5336,10 @@ func (c *Compiler) memOpSetup(memIndex wasm.Index, baseAddr ssa.Value, constOffs
 	memLen := c.getMemoryLenValue(memIndex, false)
 
 	cmp := builder.AllocateInstruction()
-	if constOffset == 0 && ceil <= memoryMinSizeInBytes {
-		// The address is the base itself: it is in bounds while `baseAddr <= memLen - ceil`, which the
-		// memory's minimum size keeps from wrapping. The limit is the same for every access of this size, and
-		// stays in a register across a loop that does not change the memory's length (see passLoopInvariantCodeMotionOpt).
+	if (constOffset == 0 || c.limitsDisplacedAccess) && ceil <= memoryMinSizeInBytes {
+		// The access is in bounds while `baseAddr <= memLen - ceil`, which the memory's minimum size keeps from
+		// wrapping. The limit is the same for every access that ends where this one does, and stays in a
+		// register across a loop that does not change the memory's length (see passLoopInvariantCodeMotionOpt).
 		limit := builder.AllocateInstruction().AsIsub(memLen, ceilConst.Return()).Insert(builder).Return()
 		cmp.AsIcmp(extBaseAddr, limit, ssa.IntegerCmpCondUnsignedGreaterThan)
 	} else {
@@ -5268,12 +5409,17 @@ func (c *Compiler) derivedSafeAddress(memIndex wasm.Index, baseAddr ssa.Value, c
 		return ssa.ValueInvalid, false
 	}
 	builder := c.ssaBuilder
-	base := known.absoluteAddr
+	base := ssa.ValueInvalid
+	if c.sharesAddress(k) {
+		base = known.absoluteAddr
+	}
 	if !base.Valid() {
 		memBase := c.getMemoryBaseValue(memIndex, false)
 		ext := builder.AllocateInstruction().AsUExtend(x, 32, 64).Insert(builder).Return()
 		base = builder.AllocateInstruction().AsIadd(memBase, ext).Insert(builder).Return()
-		known.absoluteAddr = base
+		if !known.absoluteAddr.Valid() {
+			known.absoluteAddr = base
+		}
 	}
 	kv := builder.AllocateInstruction().AsIconst64(k).Insert(builder).Return()
 	address := builder.AllocateInstruction().AsIadd(base, kv).Insert(builder).Return()
@@ -6706,6 +6852,9 @@ func (l *loweringState) brTargetArgNumFor(labelIndex uint32) (targetBlk ssa.Basi
 	if targetFrame.isLoop() {
 		targetFrame.uncovered = targetFrame.uncovered || !yielded
 		targetBlk, argNum = targetFrame.blk, len(targetFrame.blockType.Params)
+		if targetFrame.copy2 != nil {
+			targetBlk = targetFrame.copy2
+		}
 	} else {
 		targetFrame.exitMissed = targetFrame.exitMissed || !yielded
 		targetBlk, argNum = targetFrame.followingBlock, len(targetFrame.blockType.Results)

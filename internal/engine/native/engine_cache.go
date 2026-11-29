@@ -51,12 +51,15 @@ func fileCacheKey(m *wasm.Module) (ret filecache.Key) {
 	return
 }
 
-func (e *engine) addCompiledModule(module *wasm.Module, cm *compiledModule) (c *compiledModule, err error) {
-	c = e.addCompiledModuleToMemory(module, cm)
+// addCompiledModule caches cm before the engine has it, so that it is serialized before anything can
+// instantiate it and map its code.
+func (e *engine) addCompiledModule(module *wasm.Module, cm *compiledModule) (*compiledModule, error) {
 	if !module.IsHostModule && e.fileCache != nil {
-		err = e.addCompiledModuleToCache(module, c)
+		if err := e.addCompiledModuleToCache(module, cm); err != nil {
+			return nil, err
+		}
 	}
-	return
+	return e.addCompiledModuleToMemory(module, cm), nil
 }
 
 func (e *engine) getCompiledModule(module *wasm.Module, listeners []api.FunctionListener) (cm *compiledModule, ok bool, err error) {
@@ -219,18 +222,33 @@ func serializeCompiledModule(wazyVersion string, cm *compiledModule) io.Reader {
 		head.Write(u64.LeBytes(uint64(offset)))
 	}
 	// The length of code segment (8 bytes).
-	head.Write(u64.LeBytes(uint64(len(cm.executable))))
+	// Unmapped, the code is on the heap and the addresses below are still executable-relative.
+	executable, executableAddr := cm.executable, uintptr(0)
+	preambles, preambleOffsets := cm.entryPreambles, []int(nil)
+	if u := cm.unmapped; u != nil {
+		executable, preambles, preambleOffsets = u.executable, u.preambles, u.preambleOffsets
+	} else {
+		if len(executable) > 0 {
+			executableAddr = uintptr(unsafe.Pointer(&executable[0]))
+		}
+		if len(preambles) > 0 {
+			base := uintptr(unsafe.Pointer(&preambles[0]))
+			for _, p := range cm.entryPreamblesPtrs {
+				preambleOffsets = append(preambleOffsets, int(uintptr(unsafe.Pointer(p))-base))
+			}
+		}
+	}
+	head.Write(u64.LeBytes(uint64(len(executable))))
 
 	tail := bytes.NewBuffer(nil)
-	// Append checksum. Computed directly from cm.executable -- it doesn't
+	// Append checksum. Computed directly from the executable -- it doesn't
 	// need to live in a buffer first.
-	checksum := crc32.Checksum(cm.executable, crc)
+	checksum := crc32.Checksum(executable, crc)
 	tail.Write(u32.LeBytes(checksum))
 	if sm := cm.sourceMap; len(sm.executableOffsets) > 0 {
 		tail.WriteByte(1) // indicates that source map is present.
 		l := len(sm.wasmBinaryOffsets)
 		tail.Write(u64.LeBytes(uint64(l)))
-		executableAddr := uintptr(unsafe.Pointer(&cm.executable[0]))
 		for i := 0; i < l; i++ {
 			tail.Write(u64.LeBytes(sm.wasmBinaryOffsets[i]))
 			// executableOffsets is absolute address, so we need to subtract executableAddr.
@@ -276,10 +294,6 @@ func serializeCompiledModule(wazyVersion string, cm *compiledModule) io.Reader {
 	// executable-relative).
 	tail.WriteByte(ehTableFormatVersion)
 	tail.Write(u32.LeBytes(uint32(len(cm.ehTables))))
-	var executableAddr uintptr
-	if len(cm.executable) > 0 {
-		executableAddr = uintptr(unsafe.Pointer(&cm.executable[0]))
-	}
 	for _, entries := range cm.ehTables {
 		tail.Write(u32.LeBytes(uint32(len(entries))))
 		for _, e := range entries {
@@ -318,35 +332,31 @@ func serializeCompiledModule(wazyVersion string, cm *compiledModule) io.Reader {
 	// is checksummed exactly like cm.executable to reject corrupted/tampered
 	// cache entries before they are mmapped.
 	tail.WriteByte(entryPreambleFormatVersion)
-	n := len(cm.entryPreamblesPtrs)
+	n := len(preambleOffsets)
 	tail.Write(u32.LeBytes(uint32(n)))
 	if n > 0 {
-		base := uintptr(unsafe.Pointer(&cm.entryPreambles[0]))
-		for i := 0; i < n; i++ {
-			start := uintptr(unsafe.Pointer(cm.entryPreamblesPtrs[i])) - base
-			var end uintptr
+		for i, start := range preambleOffsets {
+			end := len(preambles)
 			if i+1 < n {
-				end = uintptr(unsafe.Pointer(cm.entryPreamblesPtrs[i+1])) - base
-			} else {
-				end = uintptr(len(cm.entryPreambles))
+				end = preambleOffsets[i+1]
 			}
 			tail.Write(u32.LeBytes(uint32(end - start)))
 		}
-		tail.Write(u64.LeBytes(uint64(len(cm.entryPreambles))))
-		tail.Write(cm.entryPreambles)
+		tail.Write(u64.LeBytes(uint64(len(preambles))))
+		tail.Write(preambles)
 		// Checksum over the preamble blob, mirroring the executable checksum.
-		tail.Write(u32.LeBytes(crc32.Checksum(cm.entryPreambles, crc)))
+		tail.Write(u32.LeBytes(crc32.Checksum(preambles, crc)))
 	}
 
 	// *bytes.Buffer already implements io.Reader; MultiReader drains each once,
 	// which is exactly the single-pass consumption fileCache.Add performs. Only
 	// the executable needs a wrapping reader (it's a raw []byte). This avoids
 	// the extra bytes.NewReader wrappers around the head/tail buffers.
-	if len(cm.executable) == 0 {
+	if len(executable) == 0 {
 		return io.MultiReader(head, tail)
 	}
 	pad := bytes.NewReader(zeroPadding[:executablePadding(headSize)])
-	return io.MultiReader(head, pad, bytes.NewReader(cm.executable), tail)
+	return io.MultiReader(head, pad, bytes.NewReader(executable), tail)
 }
 
 // readExecutable reads executableLen bytes of native code, at offset in the

@@ -26,7 +26,10 @@ func TestMachineCompileEntryPreamble(t *testing.T) {
 	movq %r13, %rsp
 	movq 736(%rdx), %r13
 	xor %rbp, %rbp
-	callq *%r14
+	movq %r14, %rax
+	movq %rbx, %r14
+	movq %rdx, %r15
+	callq *%rax
 	movq 16(%rdx), %rbp
 	movq 24(%rdx), %rsp
 	ret
@@ -51,7 +54,10 @@ func TestMachineCompileEntryPreamble(t *testing.T) {
 	movdqu 32(%r12), %xmm2
 	movq 48(%r12), %rsi
 	xor %rbp, %rbp
-	callq *%r14
+	movq %r14, %rax
+	movq %rbx, %r14
+	movq %rdx, %r15
+	callq *%rax
 	movq 16(%rdx), %rbp
 	movq 24(%rdx), %rsp
 	ret
@@ -71,7 +77,10 @@ func TestMachineCompileEntryPreamble(t *testing.T) {
 	movq %r13, %rsp
 	movq 736(%rdx), %r13
 	xor %rbp, %rbp
-	callq *%r14
+	movq %r14, %rax
+	movq %rbx, %r14
+	movq %rdx, %r15
+	callq *%rax
 	movzx.lq %rax, %r15
 	mov.q %r15, (%r12)
 	movdqu %xmm0, 8(%r12)
@@ -104,7 +113,10 @@ func TestMachineCompileEntryPreamble(t *testing.T) {
 	movdqu 32(%r12), %xmm2
 	movq 48(%r12), %rsi
 	xor %rbp, %rbp
-	callq *%r14
+	movq %r14, %rax
+	movq %rbx, %r14
+	movq %rdx, %r15
+	callq *%rax
 	movzx.lq %rax, %r15
 	mov.q %r15, (%r12)
 	movdqu %xmm0, 8(%r12)
@@ -164,7 +176,10 @@ func TestMachineCompileEntryPreamble(t *testing.T) {
 	movq 192(%r12), %r15
 	mov.q %r15, 56(%rsp)
 	xor %rbp, %rbp
-	callq *%r14
+	movq %r14, %rax
+	movq %rbx, %r14
+	movq %rdx, %r15
+	callq *%rax
 	movq 16(%rdx), %rbp
 	movq 24(%rdx), %rsp
 	ret
@@ -189,7 +204,10 @@ func TestMachineCompileEntryPreamble(t *testing.T) {
 	movq 736(%rdx), %r13
 	sub $64, %rsp
 	xor %rbp, %rbp
-	callq *%r14
+	movq %r14, %rax
+	movq %rbx, %r14
+	movq %rdx, %r15
+	callq *%rax
 	mov.q %rax, (%r12)
 	mov.q %rbx, 8(%r12)
 	movzx.lq %rcx, %r15
@@ -283,7 +301,10 @@ func TestMachineCompileEntryPreamble(t *testing.T) {
 	movq 192(%r12), %r15
 	mov.q %r15, 56(%rsp)
 	xor %rbp, %rbp
-	callq *%r14
+	movq %r14, %rax
+	movq %rbx, %r14
+	movq %rdx, %r15
+	callq *%rax
 	mov.q %rax, (%r12)
 	mov.q %rbx, 8(%r12)
 	movzx.lq %rcx, %r15

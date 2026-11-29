@@ -64,9 +64,8 @@ type (
 		// condBrRelocs holds the conditional branches which need offset relocation.
 		condBrRelocs []condBrReloc
 
-		// threadTargets and threadBegins are threadJumps' scratch.
+		// threadTargets is threadJumps' scratch.
 		threadTargets []label
-		threadBegins  map[*instruction]label
 		// threadJumpsBuf is threadJumps' scratch.
 		threadJumpsBuf, threadCondJumpsBuf []*instruction
 		threadReferenced                   []bool
@@ -142,8 +141,15 @@ type (
 		// backend.Machine.EhCtxSlotOffsets. P3.0 groundwork; nothing reads
 		// the slots yet.
 		hasEHContext bool
+		// ctxPinned is set by PinContext: see execCtxArgVReg.
+		ctxPinned bool
 
 		regAllocStarted bool
+
+		// onePass is Compile's state, kept to reuse its slices.
+		onePass onePass
+		// hasVecMaps is set once the function being compiled has a vecMap for expandVecMaps to expand.
+		hasVecMaps bool
 	}
 
 	addend32 struct {
@@ -163,6 +169,9 @@ type (
 	trapIsland struct {
 		code nativeapi.ExitCode
 		l    label
+		// src is where in the wasm binary the one trap the island serves is, for an island of its own:
+		// see newTrapIsland.
+		src ssa.SourceOffset
 	}
 	// fpConst is one deduplicated entry in the per-function FP/SIMD literal pool.
 	fpConst struct {
@@ -218,7 +227,6 @@ func NewBackend() backend.Machine {
 	m := &machine{
 		spillSlots:        make(map[regalloc.VRegID]int64),
 		remat:             map[regalloc.VRegID]uint64{},
-		threadBegins:      map[*instruction]label{},
 		regAlloc:          regalloc.NewAllocator[*instruction, *labelPosition, *regAllocFn](regInfo),
 		amodePool:         nativeapi.NewPool[addressMode](resetAddressMode),
 		instrPool:         nativeapi.NewPool[instruction](resetInstruction),
@@ -322,11 +330,26 @@ func (m *machine) EhCtxSlotOffsets() (execCtxOffset, moduleCtxOffset int64) {
 }
 
 // needsCtxSlot reports whether this function reserves the fixed exec-context slot at the bottom of the
-// spill region: for the EH path, and for the shared conditional-trap islands, which reload the execution
-// context from it rather than have every trap site copy it to a register (see lowerExitIfTrueWithCodeShared
-// and emitTrapIslands). Trap islands are created during lowering, so len(trapIslands) is final by RegAlloc.
+// spill region: for the EH path, and for the shared conditional-trap islands of a function that does not
+// pin the execution context, which reload it from there rather than have every trap site copy it to a
+// register (see lowerExitIfTrueWithCodeShared and emitTrapIslands). Trap islands are created during
+// lowering, so len(trapIslands) is final by RegAlloc.
 func (m *machine) needsCtxSlot() bool {
-	return m.hasEHContext || len(m.trapIslands) > 0
+	return m.hasEHContext || len(m.trapIslands) > 0 && !m.ctxPinned
+}
+
+// execCtxKept reports whether execCtxArgVReg holds the execution context throughout the function, which
+// is known once registers are allocated: it does if the function pins it, or never writes it.
+func (m *machine) execCtxKept() bool {
+	if m.ctxPinned {
+		return true
+	}
+	for _, r := range m.clobberedRegs {
+		if r == execCtxArgVReg {
+			return false
+		}
+	}
+	return true
 }
 
 // RegAlloc implements backend.Machine Function.
@@ -339,6 +362,11 @@ func (m *machine) RegAlloc() {
 		m.spillSlotSize = ehCtxReservedSlotSize
 	}
 	m.regAllocStarted = true
+	if m.ctxPinned {
+		m.regAlloc.Reserve(ctxRegs)
+	} else {
+		m.regAlloc.Reserve(0)
+	}
 	m.regAlloc.DoAllocation(&m.regAllocFn)
 	// Now that we know the final spill slot size, we must align spillSlotSize to 16 bytes.
 	m.spillSlotSize = (m.spillSlotSize + 15) &^ 15
@@ -357,6 +385,8 @@ func (m *machine) Reset() {
 	m.clobberedRegs = m.clobberedRegs[:0]
 	m.regAllocStarted = false
 	m.hasEHContext = false
+	m.hasVecMaps = false
+	m.ctxPinned = false
 	m.regAlloc.Reset()
 	m.spillSlotSize = 0
 	m.unresolvedAddressModes = m.unresolvedAddressModes[:0]
@@ -403,13 +433,19 @@ type preemptIsland struct {
 // itself is materialized by emitTrapIslands after register allocation.
 func (m *machine) getOrCreateTrapIsland(code nativeapi.ExitCode) label {
 	for _, ti := range m.trapIslands {
-		if ti.code == code {
+		if ti.code == code && !ti.src.Valid() {
 			return ti.l
 		}
 	}
+	return m.newTrapIsland(code, ssa.SourceOffsetUnknown)
+}
+
+// newTrapIsland returns the label of a trap island for the given exit code of the one trap at src in the
+// wasm binary, which a trap's source position then maps to, or of a shared one if src is not valid.
+func (m *machine) newTrapIsland(code nativeapi.ExitCode, src ssa.SourceOffset) label {
 	l := m.nextLabel
 	m.nextLabel++
-	m.trapIslands = append(m.trapIslands, trapIsland{code: code, l: l})
+	m.trapIslands = append(m.trapIslands, trapIsland{code: code, l: l, src: src})
 	return l
 }
 
@@ -636,7 +672,7 @@ func (m *machine) resolveRelativeAddresses(ctx context.Context) {
 	for cur := m.rootInstr; cur != nil; cur = cur.next {
 		switch cur.kind {
 		case br:
-			target := cur.brLabel()
+			target := m.threadJump(cur.brLabel())
 			offsetOfTarget := m.labelPositionPool.Get(int(target)).binaryOffset
 			diff := offsetOfTarget - currentOffset
 			divided := diff >> 2
@@ -667,7 +703,7 @@ func (m *machine) resolveRelativeAddresses(ctx context.Context) {
 			tableIndex := cur.u1
 			targets := m.jmpTableTargets[tableIndex]
 			for i := range targets {
-				l := label(targets[i])
+				l := m.threadJump(label(targets[i]))
 				offsetOfTarget := m.labelPositionPool.Get(int(l)).binaryOffset
 				diff := offsetOfTarget - (currentOffset + cur.brTableBegin())
 				targets[i] = uint32(diff)
@@ -678,6 +714,30 @@ func (m *machine) resolveRelativeAddresses(ctx context.Context) {
 		}
 		currentOffset += cur.size()
 	}
+}
+
+// threadJump returns where a jump to l can go instead: where l's block is only an unconditional branch,
+// such as the block a br_table's edge has to itself when it moves nothing, that branch's target. A
+// conditional branch keeps its target, which its range was checked against.
+func (m *machine) threadJump(l label) label {
+	for range 4 {
+		if l == labelReturn || l == labelInvalid {
+			return l
+		}
+		pos := m.labelPositionPool.Get(int(l))
+		if pos == nil || pos.sb == nil || pos.begin == nil {
+			return l
+		}
+		cur := pos.begin
+		for cur != pos.end && (cur.kind == nop0 || cur.kind == emitSourceOffsetInfo) {
+			cur = cur.next
+		}
+		if cur.kind != br || cur.brLabel() == l {
+			return l
+		}
+		l = cur.brLabel()
+	}
+	return l
 }
 
 const (

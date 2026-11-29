@@ -45,6 +45,10 @@ func (c *Compiler) sinkSelect(cond, v1, v2 ssa.Value) (ssa.Value, bool) {
 		return ssa.ValueInvalid, false
 	}
 
+	if sinkCost(builder, work, 0) < selectSinkMinCost {
+		return ssa.ValueInvalid, false
+	}
+
 	// What a later instruction could still take a value from: the stack, the locals, and the block's
 	// instructions. The work takes an instruction along only when nothing else does.
 	blk := builder.CurrentBlock()
@@ -133,4 +137,29 @@ func (c *Compiler) sinkSelect(cond, v1, v2 ssa.Value) (ssa.Value, bool) {
 	builder.Seal(join)
 	c.initializeCurrentBlockKnownBounds()
 	return result, true
+}
+
+// sinkCost adds to cost what the arithmetic v is computed by could come to, counting it as sinkSelect
+// does but without asking where each instruction is or what else uses it, up to selectSinkMinCost: when
+// not even that comes to enough, sinkSelect need not find out.
+func sinkCost(builder ssa.Builder, v ssa.Value, cost int) int {
+	instr := builder.InstructionOfValue(v)
+	if instr == nil || cost >= selectSinkMinCost {
+		return cost
+	}
+	switch instr.Opcode() {
+	case ssa.OpcodeImul:
+		cost += 4
+	case ssa.OpcodeIadd, ssa.OpcodeIsub, ssa.OpcodeBand, ssa.OpcodeBor, ssa.OpcodeBxor,
+		ssa.OpcodeIshl, ssa.OpcodeUshr, ssa.OpcodeSshr, ssa.OpcodeRotl, ssa.OpcodeRotr:
+		cost++
+	default:
+		return cost
+	}
+	x, y := instr.Arg2()
+	cost = sinkCost(builder, x, cost)
+	if x != y {
+		cost = sinkCost(builder, y, cost)
+	}
+	return cost
 }

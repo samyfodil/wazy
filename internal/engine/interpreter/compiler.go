@@ -468,7 +468,7 @@ func (c *compiler) compile(sig *wasm.FunctionType, body []byte, localTypes []was
 	// wasm.Module.FunctionNeedsEntryCheck. One that opens with a loop has that
 	// loop's check run first on every call already.
 	if needs := c.module.FunctionNeedsEntryCheck; c.next < len(needs) && needs[c.next] && !c.opensWithLoop() {
-		c.emitCheck()
+		c.emitWeightedCheck(entryCheckUnits(c.module.FunctionEntryCheckWork[c.next]))
 	}
 
 	// Now, enter the function body.
@@ -478,6 +478,13 @@ func (c *compiler) compile(sig *wasm.FunctionType, body []byte, localTypes []was
 		}
 	}
 	return nil
+}
+
+// entryCheckUnits is how many units of checkEvery a function's entry check stands for, from the wasm code
+// a call runs before it reaches another check: a loop's check stands for one, and one standing for a whole
+// wasm.PreemptBudget acts every time.
+func entryCheckUnits(work uint32) uint64 {
+	return min(max(uint64(work)/(wasm.PreemptBudget/checkEvery), 1), checkEvery)
 }
 
 // checkForeignCall checks before a call, if foreign, that may run another module's
@@ -492,7 +499,12 @@ func (c *compiler) checkForeignCall(foreign bool) {
 // Where a guest can run unboundedly between two preemption checks it can between two parking points, so
 // the two go together: a cycle of return_calls passes no loop header.
 func (c *compiler) emitCheck() {
-	c.emit(newOperationBuiltinFunctionCheckExitCode())
+	c.emitWeightedCheck(1)
+}
+
+// emitWeightedCheck is emitCheck for a check that stands for units of checkEvery.
+func (c *compiler) emitWeightedCheck(units uint64) {
+	c.emit(newOperationBuiltinFunctionCheckExitCode(units))
 	if wasm.CollectorEnabled(c.enabledFeatures) {
 		c.emit(newOperationGCSafepoint())
 	}

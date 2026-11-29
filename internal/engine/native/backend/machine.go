@@ -128,6 +128,12 @@ type (
 		// ArgsResultsRegs returns the registers used for arguments and return values.
 		ArgsResultsRegs() (argResultInts, argResultFloats []regalloc.RealReg)
 
+		// PinContext is called before a wasm function that calls wasm functions is lowered. It returns
+		// the registers that then hold the execution and module context pointers throughout the
+		// function, or invalid ones where the backend passes them as ordinary arguments.
+		// ssa.Signature.WasmFunction says which calls are to wasm functions.
+		PinContext() (execCtx, moduleCtx regalloc.VReg)
+
 		// CallTrampolineIslandInfo returns the interval of the offset where the trampoline island is placed, and
 		// the size of the trampoline island. If islandSize is zero, the trampoline island is not used on this machine.
 		CallTrampolineIslandInfo(numFunctions int) (interval, islandSize int, err error)

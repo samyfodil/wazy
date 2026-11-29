@@ -22,7 +22,7 @@ func TestCompiler(t *testing.T) {
 		t.Skip()
 	}
 	upstream.Require(t, testcases, "testdata/*.json", "build.spectest.typed_function_references")
-	spectest.Run(t, testcases, context.Background(), wazy.NewRuntimeConfigCompiler().WithCoreFeatures(enabledFeatures))
+	spectest.RunCompiler(t, testcases, context.Background(), wazy.NewRuntimeConfigCompiler().WithCoreFeatures(enabledFeatures))
 }
 
 func TestInterpreter(t *testing.T) {

@@ -5,7 +5,8 @@ import "github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
 // foldReloads turns a reload from a spill slot into a register that the next instruction reads once and
 // nothing reads after, into that instruction reading the slot itself: `imul $k, 32(%rsp), %r15d` in place
 // of `movl 32(%rsp), %r15d; imul $k, %r15d, %r15d`. Register allocation places a reload right before the
-// use it is for.
+// use it is for. A reload the next instruction only copies elsewhere loads there instead: `movq 104(%rsp),
+// %r15` in place of `movq 104(%rsp), %r12; movq %r12, %r15`, ahead of a two-operand multiplication say.
 func (m *machine) foldReloads() {
 	for cur := m.rootInstr; cur != nil; cur = cur.next {
 		width, ok := reloadWidth(cur)
@@ -17,6 +18,17 @@ func (m *machine) foldReloads() {
 			continue
 		}
 		r := cur.op2.reg().RealReg()
+		if m.foldReloadCopy(cur, use, r) {
+			cur.next = use.next
+			if use.next != nil {
+				use.next.prev = cur
+			}
+			if use = cur.next; use == nil {
+				continue
+			}
+			r = cur.op2.reg().RealReg()
+			width, _ = reloadWidth(cur)
+		}
 		mem := cur.op1
 		if !m.foldReloadInto(use, r, mem, width) {
 			continue
@@ -50,6 +62,41 @@ func reloadWidth(instr *instruction) (byte, bool) {
 		}
 	}
 	return 0, false
+}
+
+// foldReloadCopy makes reload, of r, load into the register that cp, the instruction after it, copies r
+// to, if r is dead after the copy. A copy of the low 32 bits of a 64-bit slot loads those, zero-extended,
+// and a scalar float's whole register is the value with zero above it, as its load left it.
+func (m *machine) foldReloadCopy(reload, cp *instruction, r regalloc.RealReg) bool {
+	if cp.op1.kind != operandKindReg || cp.op1.reg().RealReg() != r || cp.op2.reg().RealReg() == r {
+		return false
+	}
+	switch cp.kind {
+	case movRR:
+		if reload.kind == xmmUnaryRmR {
+			return false
+		}
+	case xmmUnaryRmR:
+		switch sseOpcode(cp.u1) {
+		case sseOpcodeMovaps, sseOpcodeMovapd, sseOpcodeMovdqa, sseOpcodeMovdqu, sseOpcodeMovups:
+		default:
+			return false
+		}
+		if reload.kind != xmmUnaryRmR {
+			return false
+		}
+	default:
+		return false
+	}
+	if !m.deadAfter(cp, r) {
+		return false
+	}
+	if cp.kind == movRR && !cp.b1 && reload.kind == mov64MR {
+		reload.asMovzxRmR(extModeLQ, reload.op1, cp.op2.reg())
+	} else {
+		reload.op2 = cp.op2
+	}
+	return true
 }
 
 // foldReloadInto makes use read mem, width bytes, where it reads r, if it can and r is dead after it.

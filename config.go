@@ -227,6 +227,18 @@ type RuntimeConfig interface {
 	//	c, err := r.CompileModule(ctx, wasm)
 	//	customSections := c.CustomSections()
 	WithCustomSections(bool) RuntimeConfig
+
+	// WithTiering has the compiler start each function with code it makes fast, and recompile the
+	// functions that turn out to be hot with its optimizer, in the background, defaults to true. A module
+	// is then ready to run in a fraction of the time its optimized code takes to make, and its hot code
+	// catches up while it runs. With a compilation cache, the next runtime to compile the module starts
+	// with the functions found hot already optimized.
+	//
+	// Turning it off has every function optimized before the module is ready. Where the compiler cannot
+	// tier, it does that either way.
+	//
+	//	rConfig = wazy.NewRuntimeConfig().WithTiering(false)
+	WithTiering(bool) RuntimeConfig
 }
 
 // NewRuntimeConfig returns a RuntimeConfig using the compiler if it is supported in this environment,
@@ -254,6 +266,7 @@ type runtimeConfig struct {
 	newEngine                  newEngine
 	cache                      CompilationCache
 	storeCustomSections        bool
+	tiering                    bool
 }
 
 // engineLessConfig helps avoid copy/pasting the wrong defaults.
@@ -264,6 +277,7 @@ var engineLessConfig = &runtimeConfig{
 	memoryCapacityFromMax: false,
 	tableLimitElements:    wasm.TableLimitElements,
 	dwarfDisabled:         false,
+	tiering:               true,
 }
 
 type engineKind int
@@ -397,6 +411,13 @@ func (c *runtimeConfig) WithDebugInfoEnabled(dwarfEnabled bool) RuntimeConfig {
 func (c *runtimeConfig) WithCustomSections(storeCustomSections bool) RuntimeConfig {
 	ret := c.clone()
 	ret.storeCustomSections = storeCustomSections
+	return ret
+}
+
+// WithTiering implements RuntimeConfig.WithTiering
+func (c *runtimeConfig) WithTiering(tiering bool) RuntimeConfig {
+	ret := c.clone()
+	ret.tiering = tiering
 	return ret
 }
 

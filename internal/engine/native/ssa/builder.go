@@ -178,9 +178,16 @@ type Builder interface {
 	// the body. See builder.ReturnToHeader.
 	ReturnToHeader(slow, header BasicBlock)
 
+	// Redirect makes the branches to from, which is not sealed, go to to, which is not either.
+	Redirect(from, to BasicBlock)
+
 	// CheckOnEntry makes a loop check for preemption once each time it is entered, if it can. See
 	// builder.CheckOnEntry.
 	CheckOnEntry(header, preheader BasicBlock, yield func(target BasicBlock, args Values)) bool
+
+	// Countdown makes a loop check for preemption once every period iterations, if it can. See
+	// builder.Countdown.
+	Countdown(header, preheader, slow BasicBlock, period uint64, yield func(target BasicBlock, args Values)) bool
 }
 
 // NewBuilder returns a new Builder implementation.
@@ -408,7 +415,7 @@ func (b *builder) Init(s *Signature) {
 	b.nextValueID = 0
 	b.reversePostOrderedBasicBlocks = b.reversePostOrderedBasicBlocks[:0]
 	b.doneBlockLayout = false
-	b.currentSourceOffset = sourceOffsetUnknown
+	b.currentSourceOffset = SourceOffsetUnknown
 }
 
 // Signature implements Builder.Signature.

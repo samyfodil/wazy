@@ -13,23 +13,21 @@ func (m *machine) threadJumps() {
 		return labelInvalid
 	}
 	// A label starts at its position's first instruction, which is a nop0 that may or may not carry it.
-	// Clearing a map costs as much as the most it ever held: after a large function, a small one makes a
-	// new one.
-	begins := m.threadBegins
-	if len(begins) > 4*int(m.nextLabel)+64 {
-		begins = make(map[*instruction]label, m.nextLabel)
-		m.threadBegins = begins
-	} else {
-		clear(begins)
-	}
+	// The last label starting at one is marked on it, for the time threadJumps runs.
 	for l := label(0); l < m.nextLabel; l++ {
 		if pos := m.labelPositionPool.Get(int(l)); pos != nil && pos.begin != nil {
-			begins[pos.begin] = l
+			pos.begin.threadLabel = uint32(l) + 1
 		}
 	}
+	defer func() {
+		for l := label(0); l < m.nextLabel; l++ {
+			if pos := m.labelPositionPool.Get(int(l)); pos != nil && pos.begin != nil {
+				pos.begin.threadLabel = 0
+			}
+		}
+	}()
 	isLabel := func(cur *instruction) (label, bool) {
-		l, ok := begins[cur]
-		return l, ok
+		return label(cur.threadLabel - 1), cur.threadLabel != 0
 	}
 	// A label whose next instruction, past other labels, is a jump, goes where that jump does.
 	for cur := m.rootInstr; cur != nil; cur = cur.next {

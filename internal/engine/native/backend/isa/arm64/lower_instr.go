@@ -153,8 +153,8 @@ func (m *machine) LowerConditionalBranch(b *ssa.Instruction) {
 		cbr.asCondBr(registerAsSignBitCond(tmp, !brz), target, true)
 		m.insert(cbr)
 		cvalDef.Instr.MarkLowered()
-	case m.compiler.MatchInstr(cvalDef, ssa.OpcodeBor) && m.lowerTwoIcmpsToFlag(cvalDef.Instr, false, b.Opcode() == ssa.OpcodeBrz, target),
-		m.compiler.MatchInstr(cvalDef, ssa.OpcodeBand) && m.lowerTwoIcmpsToFlag(cvalDef.Instr, true, b.Opcode() == ssa.OpcodeBrz, target):
+	case m.compiler.MatchInstr(cvalDef, ssa.OpcodeBor) && m.lowerTwoIcmpsToFlag(cvalDef.Instr, b.Opcode() == ssa.OpcodeBrz, target),
+		m.compiler.MatchInstr(cvalDef, ssa.OpcodeBand) && m.lowerTwoIcmpsToFlag(cvalDef.Instr, b.Opcode() == ssa.OpcodeBrz, target):
 		cvalDef.Instr.MarkLowered()
 	case m.compiler.MatchInstr(cvalDef, ssa.OpcodeBand):
 		// A branch on x & y itself tests it with tst, an ands to the zero register, rather than taking a
@@ -176,13 +176,16 @@ func (m *machine) LowerConditionalBranch(b *ssa.Instruction) {
 			cc = cc.invert()
 		}
 
+		cvalDef.Instr.MarkLowered()
 		if !m.tryLowerBandToFlag(x, y, c) {
+			if m.lowerBranchOnZero(x, y, c, cc == eq, target) {
+				break
+			}
 			m.lowerIcmpToFlag(x, y, signed)
 		}
 		cbr := m.allocateInstr()
 		cbr.asCondBr(cc.asCond(), target, false /* ignored */)
 		m.insert(cbr)
-		cvalDef.Instr.MarkLowered()
 	case m.compiler.MatchInstr(cvalDef, ssa.OpcodeFcmp): // This case we can use the Fpu flag directly.
 		cvalInstr := cvalDef.Instr
 		x, y, c := cvalInstr.FcmpData()
@@ -209,10 +212,33 @@ func (m *machine) LowerConditionalBranch(b *ssa.Instruction) {
 	}
 }
 
+// lowerBranchOnZero branches to target where x is zero, or, with zero false, where it is not, if the
+// comparison of x with y, c, tests x against zero: a cbz or a cbnz needs no compare. It reports false,
+// emitting nothing, for any other comparison.
+func (m *machine) lowerBranchOnZero(x, y ssa.Value, c ssa.IntegerCmpCond, zero bool, target label) bool {
+	yDef := m.compiler.ValueDefinition(y)
+	if c != ssa.IntegerCmpCondEqual && c != ssa.IntegerCmpCondNotEqual ||
+		!yDef.IsFromInstr() || !yDef.Instr.Constant() || yDef.Instr.ConstantVal() != 0 {
+		return false
+	}
+	if m.compiler.MatchInstr(yDef, ssa.OpcodeIconst) {
+		yDef.Instr.MarkLowered()
+	}
+	rn := m.getOperand_NR(m.compiler.ValueDefinition(x), extModeNone).nr()
+	cond := registerAsRegNotZeroCond(rn)
+	if zero {
+		cond = registerAsRegZeroCond(rn)
+	}
+	cbr := m.allocateInstr()
+	cbr.asCondBr(cond, target, x.Type().Bits() == 64)
+	m.insert(cbr)
+	return true
+}
+
 // lowerTwoIcmpsToFlag branches to target where twoIcmpsToFlag's condition holds, or, for a brz, where it
 // does not. It reports false, emitting nothing, where twoIcmpsToFlag does.
-func (m *machine) lowerTwoIcmpsToFlag(op *ssa.Instruction, and, brz bool, target label) bool {
-	cc, ok := m.twoIcmpsToFlag(op, and)
+func (m *machine) lowerTwoIcmpsToFlag(op *ssa.Instruction, brz bool, target label) bool {
+	cc, ok := m.twoIcmpsToFlag(op)
 	if !ok {
 		return false
 	}
@@ -225,22 +251,114 @@ func (m *machine) lowerTwoIcmpsToFlag(op *ssa.Instruction, and, brz bool, target
 	return true
 }
 
-// twoIcmpsToFlag sets the flags so that the condition it returns holds where either of the comparisons
-// op or-s does, or, where and, both of those it and-s: the first sets them, and a conditional compare
-// sets them by the second where the first does not hold (holds, for and), and otherwise to flags that
-// satisfy the second's condition (fail it). It reports false, emitting nothing, where op is not of two
-// comparisons of same-width registers, or of a register with a constant up to 31, that are its only
-// uses. The first may be a test of an and with zero.
-func (m *machine) twoIcmpsToFlag(op *ssa.Instruction, and bool) (condFlag, bool) {
-	a, b := op.Arg2()
-	ad, bd := m.compiler.ValueDefinition(a), m.compiler.ValueDefinition(b)
-	if !m.compiler.MatchInstr(ad, ssa.OpcodeIcmp) || !m.compiler.MatchInstr(bd, ssa.OpcodeIcmp) {
+// twoIcmpsToFlag sets the flags so that the condition it returns holds where op, an and or an or, does:
+// op of a chain, and every and and or under it of a chain and a comparison, a chain being such an and
+// or or, or a comparison. The deepest comparison sets the flags, and each and or or above it a
+// conditional compare: by its comparison where the chain under it does not hold (holds, for an and),
+// and otherwise to flags that satisfy its comparison (fail it). It reports false, emitting nothing,
+// unless op is of at least two comparisons of same-width registers, or of a register with a constant,
+// that are, with the ands and ors between them, their only uses. The deepest may be a test of an and
+// with zero.
+func (m *machine) twoIcmpsToFlag(op *ssa.Instruction) (condFlag, bool) {
+	rest, _, ok := m.icmpChainSplit(op, op)
+	if !ok || !m.icmpChain(rest, op) {
 		return 0, false
 	}
-	ax, ay, ac := ad.Instr.IcmpData()
-	bx, by, bc := bd.Instr.IcmpData()
-	if bx.Type() != by.Type() || ax.Type() != ay.Type() {
-		return 0, false
+	return m.lowerIcmpChain(op, op), true
+}
+
+// icmpChainSplit returns the operands of op, an and or an or of the chain whose last is root, as the chain
+// under it and the comparison it adds, which is its second operand unless only its first is one.
+func (m *machine) icmpChainSplit(op, root *ssa.Instruction) (rest, leaf backend.SSAValueDefinition, ok bool) {
+	if op.Opcode() != ssa.OpcodeBand && op.Opcode() != ssa.OpcodeBor {
+		return rest, leaf, false
+	}
+	a, b := op.Arg2()
+	ad, bd := m.compiler.ValueDefinition(a), m.compiler.ValueDefinition(b)
+	switch {
+	case m.icmpLeaf(bd, root):
+		return ad, bd, true
+	case m.icmpLeaf(ad, root):
+		return bd, ad, true
+	}
+	return rest, leaf, false
+}
+
+// icmpChainMaxReach bounds how far before a chain's last instruction the walk looking for its others in the
+// block goes.
+const icmpChainMaxReach = 1024
+
+// icmpChainNode reports whether def is an instruction of op the chain whose last is root may take in: one
+// only it uses, of its group, or pure and of its block, which the chain then computes where root is. An
+// earlier group's comparison must not make an operand live longer for it: each is a constant, or has a
+// use besides.
+func (m *machine) icmpChainNode(def backend.SSAValueDefinition, op ssa.Opcode, root *ssa.Instruction) bool {
+	if m.compiler.MatchInstr(def, op) {
+		return true
+	}
+	if !def.IsFromInstr() || def.Instr.Opcode() != op || def.RefCount >= 2 || def.Instr.Lowered() {
+		return false
+	}
+	if op == ssa.OpcodeIcmp {
+		x, y, _ := def.Instr.IcmpData()
+		for _, v := range [2]ssa.Value{x, y} {
+			if d := m.compiler.ValueDefinition(v); d.RefCount < 2 && !(d.IsFromInstr() && d.Instr.Opcode() == ssa.OpcodeIconst) {
+				return false
+			}
+		}
+	}
+	cur := root.Prev()
+	for n := 0; cur != nil && n < icmpChainMaxReach; n++ {
+		if cur == def.Instr {
+			return true
+		}
+		cur = cur.Prev()
+	}
+	return false
+}
+
+// icmpLeaf reports whether def is a comparison of same-width values the chain whose last is root takes in.
+func (m *machine) icmpLeaf(def backend.SSAValueDefinition, root *ssa.Instruction) bool {
+	if !m.icmpChainNode(def, ssa.OpcodeIcmp, root) {
+		return false
+	}
+	x, y, _ := def.Instr.IcmpData()
+	return x.Type() == y.Type()
+}
+
+// icmpChain reports whether def is a chain, as twoIcmpsToFlag takes them, that the chain whose last is
+// root takes in.
+func (m *machine) icmpChain(def backend.SSAValueDefinition, root *ssa.Instruction) bool {
+	if m.icmpLeaf(def, root) {
+		return true
+	}
+	if !m.icmpChainNode(def, ssa.OpcodeBand, root) && !m.icmpChainNode(def, ssa.OpcodeBor, root) {
+		return false
+	}
+	rest, _, ok := m.icmpChainSplit(def.Instr, root)
+	return ok && m.icmpChain(rest, root)
+}
+
+// lowerIcmpChain sets the flags for the chain op, an and or an or that icmpChain accepts as part of the
+// chain whose last is root, and returns the condition that holds where it does.
+func (m *machine) lowerIcmpChain(op, root *ssa.Instruction) condFlag {
+	rest, leaf, _ := m.icmpChainSplit(op, root)
+	var cc1 condFlag
+	if m.icmpLeaf(rest, root) {
+		x, y, c := rest.Instr.IcmpData()
+		if !m.tryLowerBandToFlag(x, y, c) {
+			m.lowerIcmpToFlag(x, y, c.Signed())
+		}
+		cc1 = condFlagFromSSAIntegerCmpCond(c)
+	} else {
+		cc1 = m.lowerIcmpChain(rest.Instr, root)
+	}
+	rest.Instr.MarkLowered()
+	bx, by, bc := leaf.Instr.IcmpData()
+	cc2 := condFlagFromSSAIntegerCmpCond(bc)
+	when, otherwise := cc1.invert(), satisfyingFlags(cc2)
+	if op.Opcode() == ssa.OpcodeBand {
+		when, otherwise = cc1, satisfyingFlags(cc2.invert())
 	}
 	byDef := m.compiler.ValueDefinition(by)
 	imm, isImm := uint64(0), false
@@ -251,14 +369,6 @@ func (m *machine) twoIcmpsToFlag(op *ssa.Instruction, and bool) (condFlag, bool)
 		}
 		imm, isImm = k, k <= 31
 	}
-	cc1, cc2 := condFlagFromSSAIntegerCmpCond(ac), condFlagFromSSAIntegerCmpCond(bc)
-	if !m.tryLowerBandToFlag(ax, ay, ac) {
-		m.lowerIcmpToFlag(ax, ay, ac.Signed())
-	}
-	when, otherwise := cc1.invert(), satisfyingFlags(cc2)
-	if and {
-		when, otherwise = cc1, satisfyingFlags(cc2.invert())
-	}
 	rn := m.getOperand_NR(m.compiler.ValueDefinition(bx), extModeNone)
 	ccmp := m.allocateInstr()
 	if isImm {
@@ -268,9 +378,8 @@ func (m *machine) twoIcmpsToFlag(op *ssa.Instruction, and bool) (condFlag, bool)
 		ccmp.asCCmpReg(rn, m.getOperand_NR(byDef, extModeNone), when, otherwise, bx.Type().Bits() == 64)
 	}
 	m.insert(ccmp)
-	ad.Instr.MarkLowered()
-	bd.Instr.MarkLowered()
-	return cc2, true
+	leaf.Instr.MarkLowered()
+	return cc2
 }
 
 // satisfyingFlags returns NZCV flags under which c holds.
@@ -374,15 +483,8 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 		execCtx, code := instr.ExitWithCodeData()
 		m.lowerExitWithCode(m.compiler.VRegOf(execCtx), code)
 	case ssa.OpcodeExitIfTrueWithCode:
-		execCtx, c, code := instr.ExitIfTrueWithCodeData()
-		if instr.SourceOffset().Valid() {
-			// When source offset info is tracked (debug info), keep the exit
-			// sequence inline so the recorded trap address maps back to this
-			// specific site.
-			m.lowerExitIfTrueWithCode(m.compiler.VRegOf(execCtx), c, code)
-		} else {
-			m.lowerExitIfTrueWithCodeShared(c, code)
-		}
+		_, c, code := instr.ExitIfTrueWithCodeData()
+		m.lowerExitIfTrueWithCodeShared(c, code, instr.SourceOffset())
 	case ssa.OpcodeStore, ssa.OpcodeIstore8, ssa.OpcodeIstore16, ssa.OpcodeIstore32:
 		m.lowerStore(instr)
 	case ssa.OpcodeLoad:
@@ -404,10 +506,10 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 	case ssa.OpcodeYield:
 		// Below this frame the trampoline takes what a call passing nothing on the
 		// stack does, which the margin every call site keeps covers (see
-		// backend.StackBoundsCheckMarginBytes).
-		if m.maxRequiredStackSizeForCalls < 16 {
-			m.maxRequiredStackSizeForCalls = 16 // return address frame.
-		}
+		// backend.StackBoundsCheckMarginBytes), and so does the headroom a leaf
+		// keeps for a trampoline that exits to Go when it skips its own check (see
+		// backend.LeafStackCheckHeadroomBytes): it is no call for the stack check,
+		// as on amd64.
 		y := m.allocateInstr()
 		y.asYield(m.compiler.VRegOf(instr.Arg()))
 		m.insert(y)
@@ -429,10 +531,19 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 		m.lowerVMinMaxPseudo(instr, true)
 	case ssa.OpcodeVMinPseudo:
 		m.lowerVMinMaxPseudo(instr, false)
-	case ssa.OpcodeBand:
-		m.lowerBitwiseAluOp(instr, aluOpAnd, false)
-	case ssa.OpcodeBor:
-		m.lowerBitwiseAluOp(instr, aluOpOrr, false)
+	case ssa.OpcodeBand, ssa.OpcodeBor:
+		// Of comparisons, it is the condition of a chain of conditional compares.
+		if cc, ok := m.twoIcmpsToFlag(instr); ok {
+			cset := m.allocateInstr()
+			cset.asCSet(m.compiler.VRegOf(instr.Return()), false, cc)
+			m.insert(cset)
+			break
+		}
+		op := aluOpAnd
+		if instr.Opcode() == ssa.OpcodeBor {
+			op = aluOpOrr
+		}
+		m.lowerBitwiseAluOp(instr, op, false)
 	case ssa.OpcodeBxor:
 		m.lowerBitwiseAluOp(instr, aluOpEor, false)
 	case ssa.OpcodeBnot:
@@ -1708,9 +1819,7 @@ func (m *machine) lowerBitcast(instr *ssa.Instruction) {
 		}
 		m.insert(mov)
 	default: // Float to Float, or vector to vector:
-		// Both ends live in a vector register, so this is a copy as well: MOV Vd.16B,
-		// Vn.16B (ORR (vector, register) with Q=1) for the full 128 bits, or MOV Vd.8B,
-		// Vn.8B (Q=0, which zeroes the upper half) for anything that fits in 64 bits.
+		// Both ends live in a vector register, so this is a copy as well: MOV Vd.16B, Vn.16B.
 		mov := m.allocateInstr()
 		if dstType.Bits() == 128 {
 			mov.asFpuMov128(rd, rn.nr())
@@ -2798,7 +2907,7 @@ func (m *machine) promoteToF64(rn operand) regalloc.VReg {
 // conditional compare.
 func (m *machine) lowerTrapCond(condDef backend.SSAValueDefinition) cond {
 	if m.compiler.MatchInstr(condDef, ssa.OpcodeBor) {
-		if cc, ok := m.twoIcmpsToFlag(condDef.Instr, false); ok {
+		if cc, ok := m.twoIcmpsToFlag(condDef.Instr); ok {
 			condDef.Instr.MarkLowered()
 			return cc.asCond()
 		}
@@ -2831,35 +2940,25 @@ func invertTrapCond(c cond) cond {
 	}
 }
 
-func (m *machine) lowerExitIfTrueWithCode(execCtxVReg regalloc.VReg, cond ssa.Value, code nativeapi.ExitCode) {
-	condDef := m.compiler.ValueDefinition(cond)
-	trapCond := m.lowerTrapCond(condDef)
-
-	// We need to copy the execution context to a temp register, because if it's spilled,
-	// it might end up being reloaded inside the exiting branch.
-	execCtxTmp := m.copyToTmp(execCtxVReg)
-
-	// We have to skip the entire exit sequence if the condition is false.
-	cbr := m.allocateInstr()
-	m.insert(cbr)
-	m.lowerExitWithCode(execCtxTmp, code)
-	// conditional branch target is after exit.
-	l := m.insertBrTargetLabel()
-	cbr.asCondBr(invertTrapCond(trapCond), l, false /* ignored */)
-}
-
 // lowerExitIfTrueWithCodeShared lowers a conditional trap by branching to a
 // per-function trap island shared by all sites trapping with the same exit
 // code, instead of inlining the whole exit sequence at each site. The hot
 // path falls through (the branch is taken only when trapping), and the
 // island is materialized once, after register allocation, by emitTrapIslands.
-func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.ExitCode) {
+// A site whose source offset is tracked (debug info) gets an island of its own,
+// so that the recorded trap address still maps back to it.
+func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code nativeapi.ExitCode, src ssa.SourceOffset) {
 	condDef := m.compiler.ValueDefinition(cond)
 	trapCond := m.lowerTrapCond(condDef)
 
-	// The island reloads the execution context from the slot the prologue fills: see needsCtxSlot.
+	var island label
+	if src.Valid() {
+		island = m.newTrapIsland(code, src)
+	} else {
+		island = m.getOrCreateTrapIsland(code)
+	}
 	cbr := m.allocateInstr()
-	cbr.asCondBr(trapCond, m.getOrCreateTrapIsland(code), false /* ignored */)
+	cbr.asCondBr(trapCond, island, false /* ignored */)
 	m.insert(cbr)
 }
 
@@ -2868,7 +2967,14 @@ func (m *machine) lowerSelect(c, x, y, result ssa.Value) {
 	shared, sharedReg := ssa.ValueInvalid, regalloc.VRegInvalid
 
 	var cc condFlag
+	// Either of two comparisons, or both, is a compare and a conditional compare, as for a branch.
+	twoIcmps := false
+	if op := cvalDef.Instr; m.compiler.MatchInstr(cvalDef, ssa.OpcodeBor) || m.compiler.MatchInstr(cvalDef, ssa.OpcodeBand) {
+		cc, twoIcmps = m.twoIcmpsToFlag(op)
+	}
 	switch {
+	case twoIcmps:
+		cvalDef.Instr.MarkLowered()
 	case m.compiler.MatchInstr(cvalDef, ssa.OpcodeIcmp): // This case, we can use the ALU flag set by SUBS instruction.
 		cvalInstr := cvalDef.Instr
 		cx, cy, c := cvalInstr.IcmpData()
@@ -3162,6 +3268,9 @@ func (m *machine) lowerAtomicStoreImpl(rn, rt operand, size uint64) {
 // copyToTmp copies the given regalloc.VReg to a temporary register. This is called before cbr to avoid the regalloc issue
 // e.g. reload happening in the middle of the exit sequence which is not the path the normal path executes
 func (m *machine) copyToTmp(v regalloc.VReg) regalloc.VReg {
+	if v == execCtxArgVReg {
+		return v // Reserved, so never reloaded.
+	}
 	typ := m.compiler.TypeOf(v)
 	mov := m.allocateInstr()
 	tmp := m.compiler.AllocateVReg(typ)

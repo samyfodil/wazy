@@ -1232,8 +1232,9 @@ const (
 //
 // OperationBuiltinFunctionCheckExitCode corresponds to the instruction to check the api.Module is already closed due to
 // context.DeadlineExceeded, context.Canceled, or the explicit call of CloseWithExitCode on api.Module.
-func newOperationBuiltinFunctionCheckExitCode() unionOperation {
-	return unionOperation{Kind: operationKindBuiltinFunctionCheckExitCode}
+// newOperationBuiltinFunctionCheckExitCode is a check standing for units of checkEvery: see callEngine.check.
+func newOperationBuiltinFunctionCheckExitCode(units uint64) unionOperation {
+	return unionOperation{Kind: operationKindBuiltinFunctionCheckExitCode, U1: units}
 }
 
 // label is the unique identifier for each block in a single function in interpreterir

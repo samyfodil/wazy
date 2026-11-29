@@ -32,8 +32,10 @@ type (
 		// mayThrow is set on a call a caught exception resumes after; see
 		// ClobbersAllRegisters.
 		mayThrow bool
-		// inlinedCall is set on a call from a copy of a function's body; see InlinedCallMarker.
-		inlinedCall bool
+		// inlinedFrames is set on a call from copies of a function's body; see InlinedCallMarker.
+		inlinedFrames uint8
+		// threadLabel is threadJumps' scratch: one more than the label the instruction begins.
+		threadLabel uint32
 	}
 
 	// instructionKind represents the kind of instruction.
@@ -113,6 +115,7 @@ var defKinds = [numInstructionKinds]defKind{
 	fpuLoad64:            defKindRD,
 	fpuLoad128:           defKindRD,
 	vecLoad1R:            defKindRD,
+	vecLoad1Lane:         defKindRD,
 	loadFpuConst32:       defKindRD,
 	loadFpuConst64:       defKindRD,
 	loadFpuConst128:      defKindRD,
@@ -271,6 +274,7 @@ var useKinds = [numInstructionKinds]useKind{
 	loadFpuConstPooled:   useKindNone,
 	fpuConstPoolData:     useKindNone,
 	vecLoad1R:            useKindRN,
+	vecLoad1Lane:         useKindRN,
 	cSel:                 useKindRNRM,
 	fpuCSel:              useKindRNRM,
 	movToVec:             useKindRN,
@@ -683,6 +687,17 @@ func (i *instruction) asVecLoad1R(rd regalloc.VReg, rn operand, arr vecArrangeme
 	i.rd = rd
 	i.rn = rn
 	i.u1 = uint64(arr)
+}
+
+// asVecLoad1Lane is ld1 {rd.arr}[index], [rn], loading one lane and keeping the others, and with post, a
+// valid register, adding post to rn after.
+func (i *instruction) asVecLoad1Lane(rd, rn, post regalloc.VReg, arr vecArrangement, index vecIndex) {
+	i.kind = vecLoad1Lane
+	i.rd = rd
+	i.rn = operandNR(rn)
+	i.rm = operandNR(post)
+	i.u1 = uint64(arr)
+	i.u2 = uint64(index)
 }
 
 func (i *instruction) asCSet(rd regalloc.VReg, mask bool, c condFlag) {
@@ -1349,11 +1364,7 @@ func (i *instruction) String() (str string) {
 			formatVRegSized(i.rn.nr(), size), i.rm.data,
 			i.u2&0b1111,
 			condFlag(i.u1))
-	case fpuMov64:
-		str = fmt.Sprintf("mov %s, %s",
-			formatVRegVec(i.rd, vecArrangement8B, vecIndexNone),
-			formatVRegVec(i.rn.nr(), vecArrangement8B, vecIndexNone))
-	case fpuMov128:
+	case fpuMov64, fpuMov128:
 		str = fmt.Sprintf("mov %s, %s",
 			formatVRegVec(i.rd, vecArrangement16B, vecIndexNone),
 			formatVRegVec(i.rn.nr(), vecArrangement16B, vecIndexNone))
@@ -1652,8 +1663,8 @@ func (i *instruction) String() (str string) {
 		str = fmt.Sprintf("mrs %s fpsr", formatVRegSized(i.rd, 64))
 	case call:
 		str = fmt.Sprintf("bl %s", ssa.FuncRef(i.u1))
-		if i.inlinedCall {
-			str += "; orr xzr, x19, x23, lsl #42"
+		if i.inlinedFrames != 0 {
+			str += fmt.Sprintf("; orr xzr, x19, x23, lsl #%d", 41+i.inlinedFrames)
 		}
 	case callInd:
 		str = fmt.Sprintf("bl %s", formatVRegSized(i.rn.nr(), 64))
@@ -1778,6 +1789,11 @@ func (i *instruction) String() (str string) {
 		str = fmt.Sprintf("source_offset_info %d", ssa.SourceOffset(i.u1))
 	case vecLoad1R:
 		str = fmt.Sprintf("ld1r {%s}, [%s]", formatVRegVec(i.rd, vecArrangement(i.u1), vecIndexNone), formatVRegSized(i.rn.nr(), 64))
+	case vecLoad1Lane:
+		str = fmt.Sprintf("ld1 {%s}, [%s]", formatVRegVec(i.rd, vecArrangement(i.u1), vecIndex(i.u2)), formatVRegSized(i.rn.nr(), 64))
+		if i.rm.nr().Valid() {
+			str += ", " + formatVRegSized(i.rm.nr(), 64)
+		}
 	case loadConstBlockArg:
 		str = fmt.Sprintf("load_const_block_arg %s, %#x", formatVRegSized(i.rd, 64), i.u1)
 	default:
@@ -1907,7 +1923,9 @@ const (
 	cCmpImm
 	// cCmpReg represents a conditional comparison of two registers.
 	cCmpReg
-	// fpuMov64 represents a FPU move. Distinct from a vector-register move; moving just 64 bits appears to be significantly faster.
+	// fpuMov64 represents a move of a scalar float. It copies the whole register as fpuMov128 does: Apple
+	// cores rename a 128-bit MOV away, while MOV Vd.8B and FMOV Dd cost three cycles of latency, and the
+	// bits above a scalar are don't-care (INS of lane 0 leaves them too).
 	fpuMov64
 	// fpuMov128 represents a vector register move.
 	fpuMov128
@@ -1958,6 +1976,8 @@ const (
 	fpuConstPoolData
 	// vecLoad1R represents a load of a one single-element structure that replicates to all lanes of a vector.
 	vecLoad1R
+	// vecLoad1Lane represents a load of one element into one lane of a vector, the others kept.
+	vecLoad1Lane
 	// fpuToInt represents a conversion from FP to integer.
 	fpuToInt
 	// intToFpu represents a conversion from integer to FP.
@@ -2820,7 +2840,7 @@ const exitSequenceSize = 6 * 4 // 6 instructions as in encodeExitSequence.
 func (i *instruction) size() int64 {
 	switch i.kind {
 	case call:
-		if i.inlinedCall {
+		if i.inlinedFrames != 0 {
 			return 8
 		}
 		return 4

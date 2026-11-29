@@ -2,9 +2,11 @@ package native
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -18,6 +20,7 @@ import (
 	"github.com/samyfodil/wazy/internal/engine/native/frontend"
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/engine/native/ssa"
+	"github.com/samyfodil/wazy/internal/expctxkeys"
 	"github.com/samyfodil/wazy/internal/filecache"
 	"github.com/samyfodil/wazy/internal/platform"
 	"github.com/samyfodil/wazy/internal/version"
@@ -53,6 +56,17 @@ type (
 		// enabledFeatures is the runtime's feature set, kept so calls know whether to register with the
 		// collector. See collectorEnabled.
 		enabledFeatures api.CoreFeatures
+
+		// tierMu guards the optimizer's queue of hot functions, tierPending, and whether its worker is
+		// running. See tierWorker.
+		tierMu      sync.Mutex
+		tierPending []tierJob
+		tierRunning bool
+		// tierClosed is set by Close, after which nothing is queued; tierWG waits for the worker.
+		tierClosed bool
+		tierWG     sync.WaitGroup
+		// tierFuncs is the optimized code of every compiled module, by address, guarded by mux.
+		tierFuncs []*tierFunc
 	}
 
 	sharedFunctions struct {
@@ -132,12 +146,35 @@ type (
 		// compile time. Used on amd64 to recover a throw-time ancestor
 		// frame's SP from its FP (see nativeapi.ThrowFrame).
 		functionFrameSizes []int64
+
+		// tier is the module's tiering, made by tierSlots.
+		tier     *tierState
+		tierOnce sync.Once
 	}
 
 	executables struct {
 		executable         []byte
 		entryPreambles     []byte
 		entryPreamblesPtrs []*byte
+		// segment is the one mapping mapCode put executable and entryPreambles in, or nil where each
+		// has its own, as from the file cache.
+		segment []byte
+		// unmapped is the code compileModule left on the heap for mapCode, nil once mapped.
+		unmapped *unmappedCode
+		// mapped is set once mapCode succeeds; a failure leaves it unset so the next instantiation
+		// retries.
+		mapped atomic.Bool
+		mapMu  sync.Mutex
+		// tierSegments are the segments the optimizer put hot functions' code in. See tierUpFunctions.
+		tierSegments [][]byte
+	}
+
+	// unmappedCode is a compiled module's machine code, relocated, and its entry preambles, each at
+	// its offset in preambles.
+	unmappedCode struct {
+		executable      []byte
+		preambles       []byte
+		preambleOffsets []int
 	}
 )
 
@@ -192,7 +229,7 @@ func (e *engine) HasCompiledModule(module *wasm.Module, listeners []api.Function
 // for as long as the CompiledModule is. A module whose compiled code is
 // deleted can't be instantiated again, so it never needs them back.
 func releaseFunctionBodies(module *wasm.Module) {
-	if module.IsHostModule {
+	if module.IsHostModule || tiers(module) {
 		return
 	}
 	for i := range module.CodeSection {
@@ -267,40 +304,104 @@ func (e *engine) CompileModule(ctx context.Context, module *wasm.Module, listene
 	return nil
 }
 
-func (exec *executables) compileEntryPreambles(m *wasm.Module, machine backend.Machine, be backend.Compiler) {
+// compileEntryPreambles returns the entry preamble of each of m's types, one after another, and where
+// each starts.
+func compileEntryPreambles(m *wasm.Module, machine backend.Machine, be backend.Compiler) (preambles []byte, offsets []int) {
 	if len(m.TypeSection) == 0 {
-		return
+		return nil, nil
 	}
-
-	var preambles []byte
-	sizes := make([]int, len(m.TypeSection))
-
-	for i := range sizes {
+	offsets = make([]int, len(m.TypeSection))
+	for i := range offsets {
 		typ := &m.TypeSection[i]
 		sig := frontend.SignatureForWasmFunctionType(typ)
 		be.Init()
-		buf := machine.CompileEntryPreamble(&sig)
-		preambles = append(preambles, buf...)
+		offsets[i] = len(preambles)
+		preambles = append(preambles, machine.CompileEntryPreamble(&sig)...)
 		align := 15 & -len(preambles) // Align 16-bytes boundary.
 		preambles = append(preambles, make([]byte, align)...)
-		sizes[i] = len(buf) + align
 	}
+	return preambles, offsets
+}
 
-	exec.entryPreambles = mmapExecutable(preambles)
-	exec.entryPreamblesPtrs = make([]*byte, len(sizes))
+// preambleAlignment aligns where the entry preambles start in the segment they share with the
+// executable, as much as any code is compiled to expect.
+const preambleAlignment = 64
 
-	offset := 0
-	for i, size := range sizes {
-		ptr := &exec.entryPreambles[offset]
-		exec.entryPreamblesPtrs[i] = ptr
-		offset += size
-
-		if nativeapi.PerfMapEnabled {
-			typ := &m.TypeSection[i]
-			nativeapi.PerfMap.AddEntry(uintptr(unsafe.Pointer(ptr)),
-				uint64(size), fmt.Sprintf("entry_preamble::type=%s", typ.String()))
+// mapCode maps the machine code compileModule left on the heap, the first time the module is
+// instantiated, so that a module compiled only to be validated or cached costs no mappings. The code
+// and the entry preambles share one.
+func (cm *compiledModule) mapCode() error {
+	if cm.mapped.Load() {
+		return nil
+	}
+	cm.mapMu.Lock()
+	defer cm.mapMu.Unlock()
+	if u := cm.unmapped; u != nil {
+		if err := cm.mapUnmapped(u); err != nil {
+			return err
 		}
 	}
+	cm.mapped.Store(true)
+	return nil
+}
+
+// mmapCodeSegment is platform.MmapCodeSegment, a variable so a test can make mapCode fail.
+var mmapCodeSegment = platform.MmapCodeSegment
+
+func (cm *compiledModule) mapUnmapped(u *unmappedCode) error {
+	n := len(u.executable)
+	at := n
+	if len(u.preambles) > 0 {
+		at = (n + preambleAlignment - 1) &^ (preambleAlignment - 1)
+	}
+	segment, err := mmapCodeSegment(at + len(u.preambles))
+	if err != nil {
+		return err
+	}
+	copy(segment, u.executable)
+	copy(segment[at:], u.preambles)
+	if err = platform.MprotectCodeSegment(segment); err != nil {
+		if uerr := platform.MunmapCodeSegment(segment); uerr != nil {
+			panic(uerr)
+		}
+		return err
+	}
+	executable := segment[:n:n]
+	base := uintptr(unsafe.Pointer(&executable[0]))
+	for i := range cm.sourceMap.executableOffsets {
+		cm.sourceMap.executableOffsets[i] += base
+	}
+	var preambles []byte
+	var ptrs []*byte
+	if len(u.preambles) > 0 {
+		preambles = segment[at:]
+		ptrs = make([]*byte, len(u.preambleOffsets))
+		for i, off := range u.preambleOffsets {
+			ptrs[i] = &preambles[off]
+		}
+	}
+	if nativeapi.PerfMapEnabled { // compileModule maps the code at once, under the lock CompileModule holds.
+		nativeapi.PerfMap.Flush(base, cm.functionOffsets)
+		for i, off := range u.preambleOffsets {
+			end := len(u.preambles)
+			if i+1 < len(u.preambleOffsets) {
+				end = u.preambleOffsets[i+1]
+			}
+			nativeapi.PerfMap.AddEntry(uintptr(unsafe.Pointer(ptrs[i])),
+				uint64(end-off), fmt.Sprintf("entry_preamble::type=%s", cm.module.TypeSection[i].String()))
+		}
+	}
+
+	e := cm.parent
+	e.mux.Lock()
+	defer e.mux.Unlock()
+	cm.segment, cm.executable, cm.entryPreambles, cm.entryPreamblesPtrs, cm.unmapped = segment, executable, preambles, ptrs, nil
+	rebaseEhTables(cm)
+	// A module deleted since it was looked up is no longer the engine's to find by address.
+	if c, ok := e.compiledModules[cm.module.ID]; ok && c.compiledModule == cm {
+		e.addCompiledModuleToSortedList(cm)
+	}
+	return nil
 }
 
 // compileUnit is the state one goroutine needs to compile functions: a Machine, its ssa.Builder,
@@ -309,6 +410,17 @@ type compileUnit struct {
 	machine backend.Machine
 	builder ssa.Builder
 	be      backend.Compiler
+	fe      *frontend.Compiler
+}
+
+// frontend returns the unit's frontend compiler, ready to lower m's functions.
+func (u *compileUnit) frontend(m *wasm.Module, offsets *nativeapi.ModuleContextOffsetData, withListener, needSourceInfo bool) *frontend.Compiler {
+	if u.fe == nil {
+		u.fe = frontend.NewFrontendCompiler(m, u.builder, offsets, withListener, needSourceInfo)
+	} else {
+		u.fe.Reuse(m, u.builder, offsets, withListener, needSourceInfo)
+	}
+	return u.fe
 }
 
 // compileUnits recycles compileUnits across modules. All three components hold nativeapi.Pool
@@ -332,6 +444,14 @@ func acquireCompileUnit() *compileUnit {
 	return &compileUnit{machine: machine, builder: builder, be: backend.NewCompiler(context.Background(), machine, builder)}
 }
 
+// releaseCompileUnit returns u to compileUnits, keeping nothing of the module it compiled alive.
+func releaseCompileUnit(u *compileUnit) {
+	if u.fe != nil {
+		u.fe.Release()
+	}
+	compileUnits.Put(u)
+}
+
 func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listeners []api.FunctionListener) (*compiledModule, error) {
 	if module.IsHostModule {
 		return e.compileHostModule(ctx, module, listeners)
@@ -349,8 +469,8 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 	}
 
 	unit := acquireCompileUnit()
-	defer compileUnits.Put(unit)
-	machine, ssaBuilder, be := unit.machine, unit.builder, unit.be
+	defer releaseCompileUnit(unit)
+	machine, be := unit.machine, unit.be
 
 	relocator, err := newEngineRelocator(machine, importedFns, localFns)
 	if err != nil {
@@ -359,7 +479,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 
 	needSourceInfo := module.DWARFLines != nil
 
-	cm.executables.compileEntryPreambles(module, machine, be)
+	preambles, preambleOffsets := compileEntryPreambles(module, machine, be)
 	cm.functionOffsets = make([]int, localFns)
 	cm.ehTables = make([][]nativeapi.EhEntry, localFns)
 	cm.functionFrameSizes = make([]int64, localFns)
@@ -370,149 +490,141 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 		indexes = nativeapi.DeterministicCompilationVerifierRandomizeIndexes(ctx)
 	}
 
-	if workers := api.GetCompilationWorkers(ctx); workers <= 1 {
-		// Compile with a single goroutine.
-		fe := frontend.NewFrontendCompiler(module, ssaBuilder, &cm.offsets, withListener, needSourceInfo)
+	// Functions are compiled by workers, the calling goroutine with its unit among them, each taking the
+	// next function in order, largest first: the largest is what a module waits for longest, so it starts
+	// at once and the rest fill in around it. Their results are added to the relocator in index order once
+	// all are done, which keeps the executable's layout independent of who compiled what when.
+	workers := compileWorkers(ctx, module)
+	order := compileOrder(module, indexes, workers)
+	type compiledFunc struct {
+		fctx        context.Context
+		body        []byte
+		relsPerFunc []backend.RelocationInfo
+		offsPerFunc []backend.SourceOffsetInfo
+		ehEntries   []nativeapi.EhEntry
+		frameSize   int64
+	}
+	compiledFuncs := make([]compiledFunc, len(module.CodeSection))
+	// The first function that fails stops the rest; how the caller's context ends is not this one's business.
+	var failed atomic.Bool
+	var failure error
+	var failureOnce sync.Once
 
-		for i := range module.CodeSection {
-			if nativeapi.DeterministicCompilationVerifierEnabled {
-				i = indexes[i]
+	// Try-table IDs are baked into compiled machine code, so all workers must share one table to keep them
+	// unique across the module.
+	var sharedTTM *frontend.SharedTryTableMetadata
+	if workers > 1 {
+		sharedTTM = frontend.NewSharedTryTableMetadata()
+	}
+	var next atomic.Uint32
+	work := func(unit *compileUnit) {
+		ssaBuilder, be := unit.builder, unit.be
+		fe := unit.frontend(module, &cm.offsets, withListener, needSourceInfo)
+		if sharedTTM != nil {
+			fe = fe.WithTryTableMetadata(sharedTTM)
+		}
+		for !failed.Load() {
+			k := int(next.Add(1)) - 1
+			if k >= len(order) {
+				break
 			}
-
+			i := order[k]
 			fidx := wasm.Index(i + importedFns)
 			fctx := functionContext(ctx, module, i, fidx)
-
 			needListener := len(listeners) > i && listeners[i] != nil
-			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener)
+			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets, true, -1)
 			if err != nil {
-				return nil, fmt.Errorf("compile function %d/%d: %v", i, len(module.CodeSection)-1, err)
+				failureOnce.Do(func() { failure = fmt.Errorf("compile function %d/%d: %v", i, len(module.CodeSection)-1, err) })
+				failed.Store(true)
+				return
 			}
-
-			relocator.appendFunction(fctx, module, cm, i, fidx, body, relsPerFunc, be.SourceOffsetInfo(), ehEntries, frameSize)
+			// The relocations and the source offsets belong to the backend, which reuses them for the next
+			// function; the body and the exception entries are the function's own already.
+			compiledFuncs[i] = compiledFunc{
+				fctx, body, slices.Clone(relsPerFunc), slices.Clone(be.SourceOffsetInfo()), ehEntries, frameSize,
+			}
 		}
-		cm.tryTableInfo = fe.TryTableMetadata()
-	} else {
-		// Compile with N worker goroutines.
-		// Collect compiled functions across workers in a slice,
-		// to be added to the relocator in-order and resolved serially at the end.
-		// This uses more memory and CPU (across cores), but can be significantly faster.
-		type compiledFunc struct {
-			fctx        context.Context
-			fnum        int
-			fidx        wasm.Index
-			body        []byte
-			relsPerFunc []backend.RelocationInfo
-			offsPerFunc []backend.SourceOffsetInfo
-			ehEntries   []nativeapi.EhEntry
-			frameSize   int64
+		if sharedTTM == nil {
+			cm.tryTableInfo = fe.TryTableMetadata()
 		}
-
-		compiledFuncs := make([]compiledFunc, len(module.CodeSection))
-		ctx, cancel := context.WithCancelCause(ctx)
-		defer cancel(nil)
-
-		// Try-table IDs are baked into compiled machine code, so all
-		// workers must share a single table to ensure globally unique IDs.
-		sharedTTM := frontend.NewSharedTryTableMetadata()
-
-		var count atomic.Uint32
-		var wg sync.WaitGroup
-		wg.Add(workers)
-
-		for range workers {
-			go func() {
-				defer wg.Done()
-
-				// Takes compiler instances which are reused for each function.
-				unit := acquireCompileUnit()
-				defer compileUnits.Put(unit)
-				ssaBuilder, be := unit.builder, unit.be
-				fe := frontend.NewFrontendCompiler(
-					module, ssaBuilder, &cm.offsets, withListener, needSourceInfo).
-					WithTryTableMetadata(sharedTTM)
-
-				for {
-					if err := ctx.Err(); err != nil {
-						// Compilation canceled!
-						return
-					}
-
-					i := int(count.Add(1)) - 1
-					if i >= len(module.CodeSection) {
-						return
-					}
-
-					if nativeapi.DeterministicCompilationVerifierEnabled {
-						i = indexes[i]
-					}
-
-					fidx := wasm.Index(i + importedFns)
-					fctx := functionContext(ctx, module, i, fidx)
-
-					needListener := len(listeners) > i && listeners[i] != nil
-					body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener)
-					if err != nil {
-						cancel(fmt.Errorf("compile function %d/%d: %v", i, len(module.CodeSection)-1, err))
-						return
-					}
-
-					compiledFuncs[i] = compiledFunc{
-						fctx, i, fidx, body,
-						// These slices are internal to the backend compiler and since we are going to buffer them instead
-						// of process them immediately we need to copy the memory.
-						slices.Clone(relsPerFunc),
-						slices.Clone(be.SourceOffsetInfo()),
-						ehEntries, // already a fresh slice: buildEhEntries allocates its own.
-						frameSize,
-					}
-				}
-			}()
-		}
-
-		wg.Wait()
-		if err := context.Cause(ctx); err != nil {
-			return nil, err
-		}
-
-		for i := range compiledFuncs {
-			fn := &compiledFuncs[i]
-			relocator.appendFunction(fn.fctx, module, cm, fn.fnum, fn.fidx, fn.body, fn.relsPerFunc, fn.offsPerFunc, fn.ehEntries, fn.frameSize)
-		}
+	}
+	var wg sync.WaitGroup
+	for range workers - 1 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			u := acquireCompileUnit()
+			defer releaseCompileUnit(u)
+			work(u)
+		}()
+	}
+	work(unit)
+	wg.Wait()
+	if failure != nil {
+		return nil, failure
+	}
+	if sharedTTM != nil {
 		cm.tryTableInfo = sharedTTM.Table()
 	}
-
-	// Allocate executable memory and then copy the generated machine code.
-	executable, err := platform.MmapCodeSegment(relocator.totalSize)
-	if err != nil {
-		panic(err)
+	for i := range compiledFuncs {
+		fn := &compiledFuncs[i]
+		relocator.appendFunction(fn.fctx, module, cm, i, wasm.Index(i+importedFns), fn.body, fn.relsPerFunc, fn.offsPerFunc, fn.ehEntries, fn.frameSize)
 	}
-	cm.executable = executable
 
+	executable := make([]byte, relocator.totalSize)
 	for i, b := range relocator.bodies {
-		offset := cm.functionOffsets[i]
-		copy(executable[offset:], b)
+		copy(executable[cm.functionOffsets[i]:], b)
 	}
-
+	relocator.resolveRelocations(machine, executable, importedFns)
+	cm.unmapped = &unmappedCode{executable: executable, preambles: preambles, preambleOffsets: preambleOffsets}
+	cm.sharedFunctions = e.sharedFunctions
 	if nativeapi.PerfMapEnabled {
-		nativeapi.PerfMap.Flush(uintptr(unsafe.Pointer(&executable[0])), cm.functionOffsets)
-	}
-
-	if needSourceInfo {
-		for i := range cm.sourceMap.executableOffsets {
-			cm.sourceMap.executableOffsets[i] += uintptr(unsafe.Pointer(&cm.executable[0]))
+		if err := cm.mapCode(); err != nil {
+			return nil, err
 		}
 	}
-
-	rebaseEhTables(cm)
-
-	relocator.resolveRelocations(machine, executable, importedFns)
-
-	if err = platform.MprotectCodeSegment(executable); err != nil {
-		return nil, err
-	}
-	cm.sharedFunctions = e.sharedFunctions
 	e.setFinalizer(cm.executables, executablesFinalizer)
 	return cm, nil
+}
+
+// parallelCompileBytesPerWorker is how much wasm code past a module's largest function, in bytes, takes one
+// more worker to compile without compileWorkers being asked: about what the worker's start costs to make up.
+const parallelCompileBytesPerWorker = 2 << 10
+
+// compileWorkers returns how many goroutines compile module's functions: as many as ctx asks for, if it
+// does, and otherwise one for each parallelCompileBytesPerWorker the module has past its largest function,
+// up to GOMAXPROCS. A module is ready once its largest function is, which one worker compiles while the
+// others take the rest.
+func compileWorkers(ctx context.Context, module *wasm.Module) int {
+	n := len(module.CodeSection)
+	if w, ok := ctx.Value(expctxkeys.CompilationWorkers{}).(int); ok {
+		return max(1, min(w, n))
+	}
+	total, largest := 0, 0
+	for i := range module.CodeSection {
+		size := len(module.CodeSection[i].Body)
+		total += size
+		largest = max(largest, size)
+	}
+	return max(1, min(n, runtime.GOMAXPROCS(0), 1+(total-largest)/parallelCompileBytesPerWorker))
+}
+
+// compileOrder returns the order module's functions are compiled in: indexes if given, the deterministic
+// compilation verifier's; the largest first when workers share them; and their own otherwise.
+func compileOrder(module *wasm.Module, indexes []int, workers int) []int {
+	if indexes != nil {
+		return indexes
+	}
+	order := make([]int, len(module.CodeSection))
+	for i := range order {
+		order[i] = i
+	}
+	if workers > 1 {
+		slices.SortStableFunc(order, func(a, b int) int {
+			return len(module.CodeSection[b].Body) - len(module.CodeSection[a].Body)
+		})
+	}
+	return order
 }
 
 func functionContext(ctx context.Context, module *wasm.Module, fnum int, fidx wasm.Index) context.Context {
@@ -596,7 +708,7 @@ func (r *engineRelocator) appendFunction(
 	// function-relative to executable-relative (module-relative) offsets,
 	// same pattern as the source map above; a further absolute-address
 	// rebase happens once cm.executable's base address is known (see
-	// compileModule, mirroring sourceMap.executableOffsets there).
+	// mapCode, mirroring sourceMap.executableOffsets there).
 	if len(ehEntries) > 0 {
 		rebased := make([]nativeapi.EhEntry, len(ehEntries))
 		for i, e := range ehEntries {
@@ -656,6 +768,18 @@ func functionAlignmentMask() int {
 	return 15
 }
 
+// onePassTaken and onePassDeclined count the functions the fast compiler took and left.
+var onePassTaken, onePassDeclined atomic.Int64
+
+// OnePassStats returns how many functions the one-pass compiler took and left so far.
+func OnePassStats() (taken, declined int64) { return onePassTaken.Load(), onePassDeclined.Load() }
+
+// fastCompiler is a backend.Compiler whose machine is a backend.FastCompiler.
+type fastCompiler interface {
+	CompileFast(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) ([]byte, []backend.RelocationInfo, bool)
+	FastDeclined() string
+}
+
 func (e *engine) compileLocalWasmFunction(
 	ctx context.Context,
 	module *wasm.Module,
@@ -664,13 +788,34 @@ func (e *engine) compileLocalWasmFunction(
 	ssaBuilder ssa.Builder,
 	be backend.Compiler,
 	needListener bool,
+	offsets *nativeapi.ModuleContextOffsetData,
+	onePass bool,
+	osrLoop int,
 ) (body []byte, rels []backend.RelocationInfo, ehEntries []nativeapi.EhEntry, frameSize int64, err error) {
+	if onePass && tiers(module) && !needListener && localFunctionIndex >= nativeapi.FastCompileFirst && localFunctionIndex < nativeapi.FastCompileEnd {
+		if op, ok := be.(fastCompiler); ok {
+			if _, rels, ok := op.CompileFast(ctx, module, localFunctionIndex, offsets); ok {
+				onePassTaken.Add(1)
+				if nativeapi.PrintTiering {
+					fmt.Fprintf(os.Stderr, "onepass take %d %d\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body))
+				}
+				return be.TakeBuf(), rels, nil, be.FrameSize(), nil
+			}
+			onePassDeclined.Add(1)
+			if nativeapi.PrintTiering {
+				fmt.Fprintf(os.Stderr, "onepass leave %d %d %s\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body), op.FastDeclined())
+			}
+		}
+	}
 	typIndex := module.FunctionSection[localFunctionIndex]
 	typ := &module.TypeSection[typIndex]
 	codeSeg := &module.CodeSection[localFunctionIndex]
 
 	// Initializes both frontend and backend compilers.
 	fe.Init(localFunctionIndex, typIndex, typ, codeSeg.LocalTypes, codeSeg.Body, needListener, codeSeg.BodyOffsetInCodeSection)
+	if osrLoop >= 0 {
+		fe.SetOSRLoop(osrLoop)
+	}
 	be.Init()
 
 	// Lower Wasm to SSA.
@@ -713,7 +858,9 @@ func (e *engine) compileLocalWasmFunction(
 	// of try_table body ranges and catch-clause landing pads) now, while
 	// the backend's post-compile block-offset bookkeeping for this specific
 	// function is still valid (i.e. before the next be.Init()/Reset()).
-	ehEntries = buildEhEntries(fe.PendingEhEntries(), be.CompiledBlockOffsets(), int64(len(original)))
+	if pending := fe.PendingEhEntries(); len(pending) > 0 {
+		ehEntries = buildEhEntries(pending, be.CompiledBlockOffsets(), int64(len(original)))
+	}
 	frameSize = be.FrameSize()
 
 	// Take ownership of the backend's buffer (== original) instead of cloning it:
@@ -813,7 +960,7 @@ func buildEhEntries(pending []frontend.EhPendingEntry, blockOffsets []backend.Co
 
 func (e *engine) compileHostModule(ctx context.Context, module *wasm.Module, listeners []api.FunctionListener) (*compiledModule, error) {
 	unit := acquireCompileUnit()
-	defer compileUnits.Put(unit)
+	defer releaseCompileUnit(unit)
 	machine, be := unit.machine, unit.be
 
 	num := len(module.CodeSection)
@@ -870,7 +1017,7 @@ func (e *engine) compileHostModule(ctx context.Context, module *wasm.Module, lis
 		if err := be.Finalize(ctx); err != nil {
 			return nil, err
 		}
-		body := be.TakeBuf() // take ownership instead of cloning; be allocates fresh next iteration.
+		body := be.TakeBuf()
 
 		if nativeapi.PerfMapEnabled {
 			name := module.FunctionDefinition(wasm.Index(i)).DebugName()
@@ -914,6 +1061,7 @@ func (e *engine) compileHostModule(ctx context.Context, module *wasm.Module, lis
 
 // Close implements wasm.Engine.
 func (e *engine) Close() (err error) {
+	e.stopTiering()
 	e.mux.Lock()
 	defer e.mux.Unlock()
 	e.sortedCompiledModules = nil
@@ -944,6 +1092,7 @@ func (e *engine) DeleteCompiledModule(m *wasm.Module) {
 	if len(cm.executable) > 0 {
 		e.deleteCompiledModuleFromSortedList(cm.compiledModule)
 	}
+	e.closeTier(cm.compiledModule)
 	delete(e.compiledModules, m.ID)
 }
 
@@ -980,12 +1129,18 @@ func (e *engine) compiledModuleOfAddr(addr uintptr) *compiledModule {
 	})
 	index -= 1
 	if index < 0 {
+		if f := findTierFunc(e.tierFuncs, addr); f != nil {
+			return f.cm
+		}
 		return nil
 	}
 	candidate := e.sortedCompiledModules[index]
 	if checkAddrInBytes(addr, candidate.executable) {
 		// If a module is already deleted, the found module may have been wrong.
 		return candidate
+	}
+	if f := findTierFunc(e.tierFuncs, addr); f != nil {
+		return f.cm
 	}
 	return nil
 }
@@ -1005,6 +1160,9 @@ func (e *engine) NewModuleEngine(m *wasm.Module, mi *wasm.ModuleInstance) (wasm.
 	if !ok {
 		return nil, errors.New("source module must be compiled before instantiation")
 	}
+	if err := compiled.mapCode(); err != nil {
+		return nil, err
+	}
 	me.parent = compiled
 	me.module = mi
 	me.listeners = compiled.listeners
@@ -1017,6 +1175,9 @@ func (e *engine) NewModuleEngine(m *wasm.Module, mi *wasm.ModuleInstance) (wasm.
 			opaque := newAlignedOpaque(size)
 			me.opaque = opaque
 			me.opaquePtr = &opaque[0]
+			// Written now rather than with the rest of the context, in DoneInstantiation: a module that
+			// fails to instantiate can still leave its functions in an imported table, and they read it.
+			binary.LittleEndian.PutUint64(opaque[compiled.offsets.TierTable:], uint64(uintptr(unsafe.Pointer(&compiled.tierSlots()[0]))))
 		}
 	}
 	return me, nil
@@ -1024,7 +1185,7 @@ func (e *engine) NewModuleEngine(m *wasm.Module, mi *wasm.ModuleInstance) (wasm.
 
 func (e *engine) compileSharedFunctions() {
 	unit := acquireCompileUnit()
-	defer compileUnits.Put(unit)
+	defer releaseCompileUnit(unit)
 	machine, be := unit.machine, unit.be
 
 	var sizes [14]int
@@ -1186,6 +1347,19 @@ func sharedFunctionsFinalizer(sf *sharedFunctions) {
 }
 
 func executablesFinalizer(exec *executables) {
+	for _, s := range exec.tierSegments {
+		if err := platform.MunmapCodeSegment(s); err != nil {
+			panic(err)
+		}
+	}
+	exec.tierSegments = nil
+	if exec.segment != nil {
+		if err := platform.MunmapCodeSegment(exec.segment); err != nil {
+			panic(err)
+		}
+		exec.segment, exec.executable, exec.entryPreambles, exec.entryPreamblesPtrs = nil, nil, nil, nil
+		return
+	}
 	if len(exec.executable) > 0 {
 		if err := platform.MunmapCodeSegment(exec.executable); err != nil {
 			panic(err)
@@ -1261,6 +1435,9 @@ func (cm *compiledModule) funcrefSlotsOf() map[wasm.Index]uint32 {
 }
 
 func (cm *compiledModule) functionIndexOf(addr uintptr) wasm.Index {
+	if f := cm.tierFuncOf(addr); f != nil {
+		return f.index
+	}
 	addr -= uintptr(unsafe.Pointer(&cm.executable[0]))
 	offset := cm.functionOffsets
 	index := sort.Search(len(offset), func(i int) bool {
@@ -1280,7 +1457,7 @@ func (e *engine) getListenerTrampolineForType(functionType *wasm.FunctionType) (
 	trampoline, ok := e.sharedFunctions.listenerTrampolines[functionType]
 	if !ok {
 		unit := acquireCompileUnit()
-		defer compileUnits.Put(unit)
+		defer releaseCompileUnit(unit)
 		machine, be := unit.machine, unit.be
 
 		var executable []byte
@@ -1308,7 +1485,10 @@ func (e *engine) getListenerTrampolineForType(functionType *wasm.FunctionType) (
 }
 
 func (cm *compiledModule) getSourceOffset(pc uintptr) uint64 {
-	offsets := cm.sourceMap.executableOffsets
+	offsets, wasmOffsets := cm.sourceMap.executableOffsets, cm.sourceMap.wasmBinaryOffsets
+	if f := cm.tierFuncOf(pc); f != nil {
+		offsets, wasmOffsets = f.sourceOffsets, f.wasmOffsets
+	}
 	if len(offsets) == 0 {
 		return 0
 	}
@@ -1321,7 +1501,7 @@ func (cm *compiledModule) getSourceOffset(pc uintptr) uint64 {
 	if index < 0 {
 		return 0
 	}
-	return cm.sourceMap.wasmBinaryOffsets[index]
+	return wasmOffsets[index]
 }
 
 // compilePanicError turns a panic raised while compiling into an error naming

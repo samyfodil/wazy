@@ -104,10 +104,10 @@ func (m *machine) foldZeroExit(pi preemptIsland) (*instruction, label) {
 // lowerExitIfTrueWithCodeShared at the end of the function body. Islands are
 // only ever branched to (never fallen into) and never return, so they can be
 // emitted after register allocation using real registers only: the execution
-// context is reloaded from the reserved ctx slot (written once in the
-// prologue, see needsCtxSlot) into RAX, and RBP serves as scratch — both are
-// dead on a path that exits the function (the original RBP is stored for
-// unwinding before it is clobbered).
+// context is in execCtxArgVReg, or reloaded from the reserved ctx slot (written
+// once in the prologue, see needsCtxSlot) into RAX, and RBP serves as scratch —
+// both are dead on a path that exits the function (the original RBP is stored
+// for unwinding before it is clobbered).
 func (m *machine) emitTrapIslands() {
 	if len(m.trapIslands) == 0 {
 		return
@@ -126,18 +126,26 @@ func (m *machine) emitTrapIslands() {
 		pos := m.labelPositionPool.GetOrAllocate(int(ti.l))
 		pos.begin, pos.end = nop, nop
 		cur = linkInstr(cur, nop)
+		if ti.src.Valid() {
+			cur = linkInstr(cur, m.allocateInstr().asEmitSourceOffsetInfo(ti.src))
+		}
 
-		// Reload the execution context from the reserved ctx slot.
-		execOff, _ := m.EhCtxSlotOffsets()
-		reload := m.allocateInstr().asMov64MR(
-			newOperandMem(m.newAmodeImmReg(uint32(execOff), rspVReg)),
-			raxVReg,
-		)
-		cur = linkInstr(cur, reload)
+		// A function that writes the register the execution context came in reloads it from the
+		// reserved ctx slot.
+		ctx := execCtxArgVReg
+		if !m.execCtxKept() {
+			execOff, _ := m.EhCtxSlotOffsets()
+			reload := m.allocateInstr().asMov64MR(
+				newOperandMem(m.newAmodeImmReg(uint32(execOff), rspVReg)),
+				raxVReg,
+			)
+			cur = linkInstr(cur, reload)
+			ctx = raxVReg
+		}
 
 		// Save RSP and the original RBP (before RBP is used as scratch), and
 		// store the exit code.
-		saveRsp, saveRbp, setExitCode := m.allocateExitInstructions(raxVReg, rbpVReg)
+		saveRsp, saveRbp, setExitCode := m.allocateExitInstructions(ctx, rbpVReg)
 		cur = linkInstr(cur, saveRsp)
 		cur = linkInstr(cur, saveRbp)
 		cur = linkInstr(cur, m.allocateInstr().asImm(rbpVReg, uint64(ti.code), false))
@@ -149,12 +157,12 @@ func (m *machine) emitTrapIslands() {
 		cur = linkInstr(cur, m.allocateInstr().asLEA(newOperandLabel(addrLabel), rbpVReg, true))
 		saveRip := m.allocateInstr().asMovRM(
 			rbpVReg,
-			newOperandMem(m.newAmodeImmReg(nativeapi.ExecutionContextOffsetGoCallReturnAddress.U32(), raxVReg)),
+			newOperandMem(m.newAmodeImmReg(nativeapi.ExecutionContextOffsetGoCallReturnAddress.U32(), ctx)),
 			8,
 		)
 		cur = linkInstr(cur, saveRip)
 
-		cur = linkInstr(cur, m.allocateExitSeq(raxVReg))
+		cur = linkInstr(cur, m.allocateExitSeq(ctx))
 	}
 
 	// Extend the last block to cover the islands so that encoding and label
@@ -201,7 +209,7 @@ func (m *machine) setupPrologue() {
 	cur = m.setupRBPRSP(cur)
 
 	if !m.stackBoundsCheckDisabled && !m.canSkipStackBoundsCheck() {
-		cur = m.insertStackBoundsCheck(m.requiredStackSize(), cur)
+		cur = m.insertStackBoundsCheck(m.requiredStackSize(), execCtxArgVReg, cur)
 	}
 
 	//
@@ -279,21 +287,17 @@ func (m *machine) setupPrologue() {
 		//             (low address)
 	}
 
-	// Store the entry-ABI context registers (execCtx in rax, moduleCtx in rbx)
-	// into the reserved fixed slots at the bottom of the spill region. RegAlloc
-	// reserved ehCtxReservedSlotSize bytes there, so RSP now points at them.
-	// execCtx is reloaded by the shared trap islands (so it is stored for any
-	// function with trap sites); moduleCtx is only needed by the P3.0 EH path.
-	// These registers still hold execCtx/moduleCtx here: the entry ABI delivers
-	// them in rax/rbx, and the only intervening code (the stack-bounds check,
-	// incl. its Go stack-grow re-entry) preserves both -- the same invariant
-	// that lets the function body read execCtx/moduleCtx from rax/rbx after the
-	// prologue.
+	// Store the context registers into the reserved fixed slots at the bottom
+	// of the spill region. RegAlloc reserved ehCtxReservedSlotSize bytes there,
+	// so RSP now points at them. execCtx is reloaded by the shared trap islands
+	// and the yields of a function that does not pin it; moduleCtx is only
+	// needed by the P3.0 EH path. The context registers still hold the context
+	// pointers here: nothing before the function's body writes them.
 	if m.needsCtxSlot() {
 		execOff, modOff := m.EhCtxSlotOffsets()
-		cur = linkInstr(cur, m.allocateInstr().asMovRM(raxVReg, newOperandMem(m.newAmodeImmReg(uint32(execOff), rspVReg)), 8))
+		cur = linkInstr(cur, m.allocateInstr().asMovRM(execCtxArgVReg, newOperandMem(m.newAmodeImmReg(uint32(execOff), rspVReg)), 8))
 		if m.hasEHContext {
-			cur = linkInstr(cur, m.allocateInstr().asMovRM(rbxVReg, newOperandMem(m.newAmodeImmReg(uint32(modOff), rspVReg)), 8))
+			cur = linkInstr(cur, m.allocateInstr().asMovRM(moduleCtxArgVReg, newOperandMem(m.newAmodeImmReg(uint32(modOff), rspVReg)), 8))
 		}
 	}
 

@@ -38,4 +38,25 @@
       (call $pair (i32.sub (local.get $a) (i32.const 1)) (i32.add (local.get $b) (local.get $t)))
       (br 1))
     )
+
+  (func $triple (param i32) (result i32)
+    (local.set 0 (i32.mul (local.get 0) (i32.const 3)))
+    (local.get 0))
+
+  ;; A leaf inlined into a copy, which writes its own parameter: the copy's own reads after it must
+  ;; still see the copy's.
+  (func $mixed (export "mixed") (param $n i32) (result i32)
+    (if (result i32) (i32.lt_s (local.get $n) (i32.const 1))
+      (then (local.get $n))
+      (else (i32.add (call $triple (local.get $n))
+                     (i32.add (local.get $n) (call $mixed (i32.sub (local.get $n) (i32.const 1))))))))
+
+  (func $peek (param i32) (result i32) (i32.load (local.get 0)))
+
+  ;; A leaf that traps, inlined into copies at each depth: the backtrace has the leaf and every copy.
+  (func $walk (export "walk") (param $p i32) (param $n i32) (result i32)
+    (if (result i32) (i32.eqz (local.get $n))
+      (then (i32.const 0))
+      (else (i32.add (call $peek (local.get $p))
+                     (call $walk (i32.add (local.get $p) (i32.const 4)) (i32.sub (local.get $n) (i32.const 1)))))))
 )

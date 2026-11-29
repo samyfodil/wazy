@@ -183,7 +183,7 @@ type callEngine struct {
 	// wasm.ModuleInstance.CallSlotFor.
 	ownSlot wasm.CallSlot
 
-	// checks counts the loop and entry checks this engine ran. See check.
+	// checks counts the units of loop and entry checks run since the last call to check. See checkEvery.
 	checks uint32
 
 	// stack contains the operands.
@@ -1346,11 +1346,17 @@ func (ce *callEngine) reentrant(ctx context.Context, params, results []uint64) (
 	return nested.call(ctx, params, results)
 }
 
-// check is what every 1024th loop or entry check does: end the call if the
-// module closed or the call's context is done. The interpreter is Go code, so
-// the scheduler preempts it without help, and nothing between the checks
-// needs to look at the context; see wasm.FailCanceled for how it ends the call.
+// checkEvery is how many units of checks run between two that call check. A loop's check is one unit, and
+// so is a function's entry check unless the code it bounds is longer than a loop body: see entryCheckUnits.
+const checkEvery = 1024
+
+// check is what a loop or entry check does once checkEvery units of them ran:
+// end the call if the module closed or the call's context is done. The
+// interpreter is Go code, so the scheduler preempts it without help, and
+// nothing between the checks needs to look at the context; see
+// wasm.FailCanceled for how it ends the call.
 func (ce *callEngine) check(ctx context.Context, m *wasm.ModuleInstance) {
+	ce.checks = 0
 	if err := m.FailIfClosed(); err != nil {
 		panic(err)
 	}
@@ -1364,7 +1370,7 @@ func (ce *callEngine) check(ctx context.Context, m *wasm.ModuleInstance) {
 }
 
 // bulkCheckMin is the size, in bytes or table entries, from which a bulk
-// operation checks every time rather than every 1024th, as a back edge does: one
+// operation checks every time rather than once in checkEvery, as a back edge does: one
 // that large can take as long as the iterations between two of a loop's checks,
 // and a loop around it, which counts it as one, would otherwise run that much
 // longer before it stopped. A smaller one still counts toward the next check, since
@@ -1372,7 +1378,7 @@ func (ce *callEngine) check(ctx context.Context, m *wasm.ModuleInstance) {
 const bulkCheckMin = 1 << 16
 
 func (ce *callEngine) checkBulk(ctx context.Context, m *wasm.ModuleInstance, size uint64) {
-	if ce.checks++; size >= bulkCheckMin || ce.checks&1023 == 0 {
+	if ce.checks++; size >= bulkCheckMin || ce.checks >= checkEvery {
 		ce.check(ctx, m)
 	}
 }
@@ -1606,7 +1612,7 @@ func (ce *callEngine) callNativeFunc(ctx context.Context, m *wasm.ModuleInstance
 	// A function's entry check is its first operation. Running it here spares
 	// each call a dispatch; a tail call back to the start still dispatches it.
 	if len(body) != 0 && body[0].Kind == operationKindBuiltinFunctionCheckExitCode {
-		if ce.checks++; ce.checks&1023 == 0 {
+		if ce.checks += uint32(body[0].U1); ce.checks >= checkEvery {
 			ce.check(ctx, m) // frame.pc is already 0
 		}
 		pc = 1
@@ -1644,7 +1650,7 @@ func (ce *callEngine) callNativeFunc(ctx context.Context, m *wasm.ModuleInstance
 			// call that then matches no case and returns (I5).
 			pc++
 		case operationKindBuiltinFunctionCheckExitCode:
-			if ce.checks++; ce.checks&1023 == 0 {
+			if ce.checks += uint32(op.U1); ce.checks >= checkEvery {
 				frame.pc = pc // sync: check may panic
 				ce.check(ctx, m)
 			}
@@ -1668,7 +1674,7 @@ func (ce *callEngine) callNativeFunc(ctx context.Context, m *wasm.ModuleInstance
 				pc = op.U2
 			}
 		case operationKindBrCheck:
-			if ce.checks++; ce.checks&1023 == 0 {
+			if ce.checks++; ce.checks >= checkEvery {
 				frame.pc = op.U1 - 1 // sync: check may panic, as the loop's own would
 				ce.check(ctx, m)
 			}
@@ -1678,7 +1684,7 @@ func (ce *callEngine) callNativeFunc(ctx context.Context, m *wasm.ModuleInstance
 				if op.U3 != 0 {
 					ce.drop(op.U3)
 				}
-				if ce.checks++; ce.checks&1023 == 0 {
+				if ce.checks++; ce.checks >= checkEvery {
 					frame.pc = op.U1 - 1 // sync: check may panic, as the loop's own would
 					ce.check(ctx, m)
 				}

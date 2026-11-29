@@ -734,6 +734,27 @@ func (i *instruction) encode(c backend.Compiler) (needsLabelResolution bool) {
 		encodeEncMem(c, legacyPrefixesNone, 0xf6, 1, 0, i.op1.addressMode(), rexInfo(0).clearW())
 		c.EmitByte(0x80)
 
+	case cmpMemImm:
+		rex := rexInfo(0).clearW()
+		if i.u2 == 8 {
+			rex = rex.setW()
+		}
+		imm := uint32(i.u1)
+		switch {
+		case i.u2 == 1:
+			// 80 /7 ib: cmp r/m8, imm8.
+			encodeEncMem(c, legacyPrefixesNone, 0x80, 1, 7, i.op1.addressMode(), rex)
+			c.EmitByte(byte(imm))
+		case lower8willSignExtendTo32(imm):
+			// 83 /7 ib.
+			encodeEncMem(c, legacyPrefixesNone, 0x83, 1, 7, i.op1.addressMode(), rex)
+			c.EmitByte(byte(imm))
+		default:
+			// 81 /7 id.
+			encodeEncMem(c, legacyPrefixesNone, 0x81, 1, 7, i.op1.addressMode(), rex)
+			c.Emit4Bytes(imm)
+		}
+
 	case cmpRmiR:
 		var opcode uint32
 		isCmp := i.u1 != 0
@@ -1406,13 +1427,13 @@ func (i *instruction) encode(c backend.Compiler) (needsLabelResolution bool) {
 		c.AddRelocationInfo(ssa.FuncRef(i.u1), false)
 		// Note that this is zero as a placeholder for the call target if it's a function value.
 		c.Emit4Bytes(uint32(i.u2))
-		if i.b1 {
+		if i.inlinedFrames != 0 {
 			// A call from a copy of a function's body is followed, where it returns to, by a nop the
 			// unwinder recognizes: nopl InlinedCallMarker(%rax), 0F 1F 80 disp32.
 			c.EmitByte(0x0f)
 			c.EmitByte(0x1f)
 			c.EmitByte(0x80)
-			c.Emit4Bytes(InlinedCallMarker)
+			c.Emit4Bytes(inlinedCallMarker(i.inlinedFrames))
 		}
 
 	case callIndirect:

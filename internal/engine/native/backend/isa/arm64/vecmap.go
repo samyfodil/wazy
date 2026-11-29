@@ -14,10 +14,16 @@ import (
 // of v0-v15 hold its accumulators and temporaries. The instruction uses every register it overwrites, so
 // the register allocator keeps nothing it needs afterwards in them, and nothing else: those are all
 // caller-saved. The loop advances the pointers, counts the count register down to zero, and leaves its
-// first total in it and the others in the pointer registers past its pointers.
-var vecMapPtrRegs = [...]regalloc.RealReg{x0, x1, x2, x3, x4, x5, x6}
+// first total in it and the others in the pointer registers past its pointers. The g-th pointer that
+// gathers has its stride in vecMapStrideRegs[g] and a vector's worth of strides in vecMapStepRegs[g], and
+// the expansion steps through lanes in vecMapLaneReg.
+var (
+	vecMapPtrRegs    = [...]regalloc.RealReg{x0, x1, x2, x3, x4, x5, x6}
+	vecMapStrideRegs = [ssa.VecMaxGathers]regalloc.RealReg{x8, x9, x10, x11}
+	vecMapStepRegs   = [ssa.VecMaxGathers]regalloc.RealReg{x12, x13, x14, x16}
+)
 
-const vecMapCountReg = x7
+const vecMapCountReg, vecMapLaneReg = x7, x15
 
 // vecMapResultReg returns the register total k of a program with ptrs pointers is left in.
 func vecMapResultReg(ptrs, k int) regalloc.RealReg {
@@ -41,6 +47,15 @@ func (m *machine) lowerVecMap(instr *ssa.Instruction) {
 	}
 	m.InsertMove(regInfo.RealRegToVReg[vecMapCountReg], m.vecMapOperand(args[prog.Ptrs]), ssa.TypeI64)
 	mask |= 1 << vecMapCountReg
+	lanes := int64(16 / prog.Elem.Size())
+	for k := 0; k < prog.Ptrs; k++ {
+		if g := prog.Gather(uint8(k)); g >= 0 {
+			stride, step := vecMapStrideRegs[g], vecMapStepRegs[g]
+			m.lowerConstantI64(regInfo.RealRegToVReg[stride], int64(prog.Strides[k]))
+			m.lowerConstantI64(regInfo.RealRegToVReg[step], lanes*int64(prog.Strides[k]))
+			mask |= 1<<stride | 1<<step | 1<<vecMapLaneReg
+		}
+	}
 	typ := ssa.TypeF32
 	if prog.Elem.Size() == 8 {
 		typ = ssa.TypeF64
@@ -65,6 +80,7 @@ func (m *machine) lowerVecMap(instr *ssa.Instruction) {
 	}
 	vm := m.allocateInstr()
 	vm.kind = vecMap
+	m.hasVecMaps = true
 	vm.u1 = uint64(n) | uint64(len(prog.Reduces))<<32 | uint64(prog.Ptrs)<<40
 	vm.u2 = mask
 	m.insert(vm)
@@ -115,6 +131,9 @@ func vecArrangementOf(w uint8) vecArrangement {
 
 // expandVecMaps replaces each vecMap with its loop.
 func (m *machine) expandVecMaps() {
+	if !m.hasVecMaps {
+		return
+	}
 	for cur := m.rootInstr; cur != nil; cur = cur.next {
 		if cur.kind == vecMap {
 			cur = m.expandVecMap(cur)
@@ -227,6 +246,36 @@ func (m *machine) expandVecMap(vm *instruction) *instruction {
 		}
 		return mode
 	}
+	// gather loads a strided pointer's vector a lane at a time: the first with a load that leaves the
+	// others zero, so that it does not wait on what the register held, and the rest through the lane
+	// register, stepped from the pointer. The pointer itself moves on in one add on its last access, which
+	// is all the next vector's loads wait for.
+	gather := func(r regalloc.VReg, ptr uint8, advance bool) {
+		g := p.Gather(ptr)
+		at, stride, lane := xreg(vecMapPtrRegs[ptr]), xreg(vecMapStrideRegs[g]), xreg(vecMapLaneReg)
+		mode := m.amodePool.Allocate()
+		*mode = addressMode{kind: addressModeKindRegUnsignedImm12, rn: at}
+		ld := m.allocateInstr()
+		ld.asFpuLoad(r, mode, byte(8*e))
+		add(ld)
+		next := m.allocateInstr()
+		next.asALU(aluOpAdd, lane, operandNR(at), operandNR(stride), true)
+		add(next)
+		for j := uint32(1); j < lanes; j++ {
+			post := stride
+			if j == lanes-1 {
+				post = regalloc.VRegInvalid
+			}
+			i := m.allocateInstr()
+			i.asVecLoad1Lane(r, lane, post, laneArr, vecIndex(j))
+			add(i)
+		}
+		if advance {
+			step := m.allocateInstr()
+			step.asALU(aluOpAdd, at, operandNR(at), operandNR(xreg(vecMapStepRegs[g])), true)
+			add(step)
+		}
+	}
 	for copyN := 0; copyN < 2; copyN++ {
 		for idx, op := range p.Ops {
 			r := vreg(regs[idx])
@@ -237,6 +286,10 @@ func (m *machine) expandVecMap(vm *instruction) *instruction {
 			switch op.Kind {
 			case ssa.VecOpInv, ssa.VecOpIota:
 			case ssa.VecOpLoad:
+				if p.Strided(op.Arg) {
+					gather(r, op.Arg, lastAccess[op.Arg] == idx)
+					break
+				}
 				i := m.allocateInstr()
 				i.asFpuLoad(r, access(op.Arg, idx), 128)
 				add(i)

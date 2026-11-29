@@ -48,7 +48,7 @@ func TestCompiler(t *testing.T) {
 	if !platform.CompilerSupported() {
 		t.Skip()
 	}
-	spectest.Run(t, testcases(t).FS(), context.Background(),
+	spectest.RunCompiler(t, testcases(t).FS(), context.Background(),
 		wazy.NewRuntimeConfigCompiler().WithCoreFeatures(api.CoreFeaturesV3), spectest.WithMemory64HostModule())
 }
 

@@ -67,8 +67,7 @@ func TestMachine_LowerInstr_Ireduce(t *testing.T) {
 //
 // Expected instructions from the Arm ARM: MOV (register) is ORR Xd, XZR, Xm /
 // ORR Wd, WZR, Wm for the general registers, and MOV (vector) is ORR
-// Vd.<T>, Vn.<T>, Vn.<T> with T = 16B (Q=1, all 128 bits) or 8B (Q=0, which
-// zeroes the upper half), so anything at most 64 bits wide uses the .8b form.
+// Vd.16B, Vn.16B, Vn.16B for every float or vector width: see fpuMov64.
 func TestMachine_lowerBitcast_sameRegisterClass(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -81,8 +80,8 @@ func TestMachine_lowerBitcast_sameRegisterClass(t *testing.T) {
 		{name: "i32 to i32", src: ssa.TypeI32, dst: ssa.TypeI32, exp: "mov w2?, w1?"},
 		{name: "i64 to i32", src: ssa.TypeI64, dst: ssa.TypeI32, exp: "mov w2?, w1?"},
 		// Float to Float / vector to vector.
-		{name: "f64 to f64", src: ssa.TypeF64, dst: ssa.TypeF64, float: true, exp: "mov v2?.8b, v1?.8b"},
-		{name: "f32 to f32", src: ssa.TypeF32, dst: ssa.TypeF32, float: true, exp: "mov v2?.8b, v1?.8b"},
+		{name: "f64 to f64", src: ssa.TypeF64, dst: ssa.TypeF64, float: true, exp: "mov v2?.16b, v1?.16b"},
+		{name: "f32 to f32", src: ssa.TypeF32, dst: ssa.TypeF32, float: true, exp: "mov v2?.16b, v1?.16b"},
 		{name: "v128 to v128", src: ssa.TypeV128, dst: ssa.TypeV128, float: true, exp: "mov v2?.16b, v1?.16b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -334,35 +333,31 @@ func TestMachine_lowerExitIfTrueWithCode_nonIcmpCondition(t *testing.T) {
 	t.Run("shared island", func(t *testing.T) {
 		ctx, b, m := newSetupWithMockContext()
 		c := setup(ctx, b, m)
-		m.lowerExitIfTrueWithCodeShared(c, nativeapi.ExitCodeUnreachable)
+		m.lowerExitIfTrueWithCodeShared(c, nativeapi.ExitCodeUnreachable, ssa.SourceOffsetUnknown)
 		require.Equal(t, `
 cbnz w2?, L1
 `, "\n"+formatEmittedInstructionsInCurrentBlock(m)+"\n")
 	})
 
-	t.Run("inline", func(t *testing.T) {
+	t.Run("own islands", func(t *testing.T) {
 		ctx, b, m := newSetupWithMockContext()
 		c := setup(ctx, b, m)
-		m.lowerExitIfTrueWithCode(intToVReg(1), c, nativeapi.ExitCodeUnreachable)
-		// ExitCodeUnreachable == 3, hence the movz of #0x3.
+		m.lowerExitIfTrueWithCodeShared(c, nativeapi.ExitCodeUnreachable, 10)
+		m.lowerExitIfTrueWithCodeShared(c, nativeapi.ExitCodeUnreachable, 20)
 		require.Equal(t, `
-mov x11?, x1?
-cbz w2?, (L1)
-movz x12?, #0x3, lsl 0
-str w12?, [x11?]
-mov x13?, sp
-str x13?, [x11?, #0x38]
-adr x14?, #0x0
-str x14?, [x11?, #0x30]
-exit_sequence x11?
-L1:
+cbnz w2?, L1
+cbnz w2?, L2
 `, "\n"+formatEmittedInstructionsInCurrentBlock(m)+"\n")
+		require.Equal(t, []trapIsland{
+			{code: nativeapi.ExitCodeUnreachable, l: 1, src: 10},
+			{code: nativeapi.ExitCodeUnreachable, l: 2, src: 20},
+		}, m.trapIslands)
 	})
 }
 
 // TestMachine_lowerExitIfTrueWithCode_icmpCondition pins the foldable shape,
 // which the fallback above must not have changed: the comparison sets the flags
-// and the branch is a B.cond, inverted for the inline form.
+// and the branch is a B.cond.
 func TestMachine_lowerExitIfTrueWithCode_icmpCondition(t *testing.T) {
 	setup := func(ctx *mockCompiler, b ssa.Builder, m *machine) (ssa.Value, *ssa.Instruction) {
 		m.maxSSABlockID, m.nextLabel = 1, 1
@@ -387,7 +382,7 @@ func TestMachine_lowerExitIfTrueWithCode_icmpCondition(t *testing.T) {
 	t.Run("shared island", func(t *testing.T) {
 		ctx, b, m := newSetupWithMockContext()
 		c, icmp := setup(ctx, b, m)
-		m.lowerExitIfTrueWithCodeShared(c, nativeapi.ExitCodeUnreachable)
+		m.lowerExitIfTrueWithCodeShared(c, nativeapi.ExitCodeUnreachable, ssa.SourceOffsetUnknown)
 		require.True(t, icmp.Lowered())
 		require.Equal(t, `
 subs wzr, w1?, w2?
@@ -395,24 +390,16 @@ b.eq L1
 `, "\n"+formatEmittedInstructionsInCurrentBlock(m)+"\n")
 	})
 
-	t.Run("inline", func(t *testing.T) {
+	t.Run("own island", func(t *testing.T) {
 		ctx, b, m := newSetupWithMockContext()
 		c, icmp := setup(ctx, b, m)
-		m.lowerExitIfTrueWithCode(intToVReg(3), c, nativeapi.ExitCodeUnreachable)
+		m.lowerExitIfTrueWithCodeShared(c, nativeapi.ExitCodeUnreachable, 10)
 		require.True(t, icmp.Lowered())
 		require.Equal(t, `
 subs wzr, w1?, w2?
-mov x11?, x3?
-b.ne L1
-movz x12?, #0x3, lsl 0
-str w12?, [x11?]
-mov x13?, sp
-str x13?, [x11?, #0x38]
-adr x14?, #0x0
-str x14?, [x11?, #0x30]
-exit_sequence x11?
-L1:
+b.eq L1
 `, "\n"+formatEmittedInstructionsInCurrentBlock(m)+"\n")
+		require.Equal(t, ssa.SourceOffset(10), m.trapIslands[0].src)
 	})
 }
 
@@ -899,10 +886,11 @@ func TestMachine_LowerInstr_exitIfTrueWithCode_sourceOffset(t *testing.T) {
 		require.False(t, strings.Contains(formatEmittedInstructionsInCurrentBlock(m), "exit_sequence"))
 	})
 
-	t.Run("source offset keeps the sequence inline", func(t *testing.T) {
+	t.Run("source offset gets an island of its own", func(t *testing.T) {
 		m := lower(t, ssa.SourceOffset(0x1234))
-		require.Zero(t, len(m.trapIslands))
-		require.True(t, strings.Contains(formatEmittedInstructionsInCurrentBlock(m), "exit_sequence"))
+		require.Equal(t, 1, len(m.trapIslands))
+		require.Equal(t, ssa.SourceOffset(0x1234), m.trapIslands[0].src)
+		require.False(t, strings.Contains(formatEmittedInstructionsInCurrentBlock(m), "exit_sequence"))
 	})
 }
 

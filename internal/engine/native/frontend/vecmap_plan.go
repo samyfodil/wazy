@@ -1,7 +1,9 @@
 package frontend
 
 import (
+	"cmp"
 	"runtime"
+	"slices"
 
 	"github.com/samyfodil/wazy/internal/leb128"
 	"github.com/samyfodil/wazy/internal/wasm"
@@ -191,7 +193,9 @@ type vecPlan struct {
 }
 
 type vecPlanner struct {
-	why      string
+	why string
+	// whyOp is the opcode the planner stopped at, when why is empty: see reason.
+	whyOp    int
 	p        vecPlan
 	body     []byte
 	pc       int
@@ -202,27 +206,40 @@ type vecPlanner struct {
 	exitSeen bool
 }
 
-// planVecMap plans the loop whose body starts at body[pc], just past the loop's block type. types are the
-// function's locals' types, parameters first. It reports false, and why, for a loop it does not take.
-func planVecMap(body []byte, pc int, types []wasm.ValueType) (*vecPlan, string, bool) {
-	pl := &vecPlanner{body: body, pc: pc, types: types}
-	pl.p.nodes = make([]vecNode, 0, 16)
+// plan plans the loop whose body starts at body[pc], just past the loop's block type. types are the
+// function's locals' types, parameters first. It reports false for a loop it does not take, and reason
+// then says why. The plan is pl's own, good until pl plans another loop, and so is the memory pl keeps
+// from one loop to the next.
+func (pl *vecPlanner) plan(body []byte, pc int, types []wasm.ValueType) (*vecPlan, bool) {
+	p := &pl.p
+	*pl = vecPlanner{
+		body: body, pc: pc, types: types, whyOp: -1, stack: pl.stack[:0],
+		p: vecPlan{nodes: p.nodes[:0], loads: p.loads[:0], stores: p.stores[:0], invAffs: p.invAffs[:0], reduces: p.reduces[:0]},
+	}
 	for i := range pl.p.partner {
 		pl.p.partner[i] = -1
 	}
 	if !pl.run() {
 		if pl.why == "" && pl.pc > 0 && pl.pc <= len(body) {
-			pl.why = "opcode " + wasm.InstructionName(body[pl.pc-1])
+			pl.whyOp = int(body[pl.pc-1])
 		}
-		return nil, pl.why, false
+		return nil, false
 	}
 	if !pl.finish() {
 		if pl.why == "" {
 			pl.why = "finish"
 		}
-		return nil, pl.why, false
+		return nil, false
 	}
-	return &pl.p, "", true
+	return &pl.p, true
+}
+
+// reason says why plan did not take the loop.
+func (pl *vecPlanner) reason() string {
+	if pl.whyOp >= 0 {
+		return "opcode " + wasm.InstructionName(wasm.Opcode(pl.whyOp))
+	}
+	return pl.why
 }
 
 func (pl *vecPlanner) slot(l wasm.Index) (int, bool) {
@@ -865,11 +882,8 @@ func (pl *vecPlanner) finish() bool {
 				return false
 			}
 		}
-		for _, l := range p.loads {
-			if st := p.stride(l.addr); st != 0 && st != p.unroll*p.elemSize {
-				pl.why = "load stride"
-				return false
-			}
+		if !pl.loadStrides() {
+			return false
 		}
 		for _, r := range p.reduces {
 			if !pl.onlyReads(r.slot) || !pl.selfPartners(r.node) {
@@ -957,7 +971,10 @@ func (pl *vecPlanner) rerollReduction(r *vecReduction) bool {
 			base = k
 		}
 	}
-	e := int64(p.elemSize)
+	e := int64(p.elemStride(p.loads[first].addr))
+	if e == 0 {
+		return false
+	}
 	seen := make([]bool, len(r.terms))
 	for k, t := range r.terms {
 		d := shifts[k] - shifts[base]
@@ -965,7 +982,7 @@ func (pl *vecPlanner) rerollReduction(r *vecReduction) bool {
 			return false
 		}
 		seen[d/e] = true
-		if k != base && !pl.sameShifted(r.terms[base], t, d) {
+		if k != base && !pl.sameShifted(r.terms[base], t, d/e) {
 			return false
 		}
 	}
@@ -1233,6 +1250,10 @@ func (pl *vecPlanner) normalizeExit() bool {
 		pl.why = "exit condition"
 		return false
 	}
+	// ne holds either way round, so the moving side may be on the right.
+	if p.condOp == wasm.OpcodeI32Ne && p.stride(p.condA) == 0 && p.stride(p.condB) != 0 {
+		p.condA, p.condB = p.condB, p.condA
+	}
 	// A counter may count down only to an exact equality: lt_s and lt_u need it to count up.
 	if d := int32(p.stride(p.condA)); d == 0 || d < 0 && p.condOp != wasm.OpcodeI32Ne || p.stride(p.condB) != 0 {
 		pl.why = "exit step"
@@ -1253,6 +1274,32 @@ func (pl *vecPlanner) affines() []vecAffine {
 	return append(out, p.condA, p.condB)
 }
 
+// elemStride returns how far a moving address, or an iota, moves from one element to the next: an
+// unrolled body's copies are consecutive elements, so its stride per source iteration splits among them.
+func (p *vecPlan) elemStride(a vecAffine) uint32 { return p.stride(a) / p.unroll }
+
+// vecMaxStride bounds how far apart the elements a load gathers may be, which keeps every offset the
+// expansions reach within a vector's worth of them small.
+const vecMaxStride = 1 << 20
+
+// loadStrides accepts the moving loads: each steps the same distance from one element to the next, its
+// stride per iteration split evenly among the unrolled copies. One that steps by other than an element
+// is gathered a lane at a time.
+func (pl *vecPlanner) loadStrides() bool {
+	p := &pl.p
+	for _, l := range p.loads {
+		s := p.stride(l.addr)
+		if s == 0 {
+			continue
+		}
+		if s%p.unroll != 0 || p.elemStride(l.addr) > vecMaxStride {
+			pl.why = "load stride"
+			return false
+		}
+	}
+	return true
+}
+
 // stride returns how far, in bytes, an address advances per source iteration.
 func (p *vecPlan) stride(a vecAffine) uint32 {
 	var s uint32
@@ -1271,11 +1318,22 @@ func (pl *vecPlanner) reroll() bool {
 	p := &pl.p
 	u := uint32(len(p.stores))
 	stride := u * p.elemSize
-	for _, l := range p.loads {
-		if s := p.stride(l.addr); s != 0 && s != stride {
-			pl.why = "load stride"
+	// The copies may store in any order, highest element first among them: copy zero is the lowest.
+	ref := p.stores[0]
+	for _, s := range p.stores {
+		if _, ok := shiftOf(ref, s); !ok {
+			pl.why = "store shift"
 			return false
 		}
+	}
+	slices.SortStableFunc(p.stores, func(a, b vecAccess) int {
+		da, _ := shiftOf(ref, a)
+		db, _ := shiftOf(ref, b)
+		return cmp.Compare(da, db)
+	})
+	p.unroll = u
+	if !pl.loadStrides() {
+		return false
 	}
 	for k, s := range p.stores {
 		if p.stride(s.addr) != stride {
@@ -1286,12 +1344,11 @@ func (pl *vecPlanner) reroll() bool {
 			pl.why = "store shift"
 			return false
 		}
-		if k > 0 && !pl.sameShifted(p.stores[0].node, s.node, int64(k)*int64(p.elemSize)) {
+		if k > 0 && !pl.sameShifted(p.stores[0].node, s.node, int64(k)) {
 			pl.why = "copies differ"
 			return false
 		}
 	}
-	p.unroll = u
 	return pl.selfPartners(p.stores[0].node)
 }
 
@@ -1332,12 +1389,12 @@ func shiftOf(a, b vecAccess) (int64, bool) {
 	return int64(int32(b.addr.konst-a.addr.konst)) + int64(b.offset) - int64(a.offset), true
 }
 
-// sameShifted reports whether node b computes what node a does on the element shift bytes further on:
-// the same tree, with each moving load shift bytes further and every other leaf identical.
-func (pl *vecPlanner) sameShifted(a, b uint8, shift int64) bool {
+// sameShifted reports whether node b computes what node a does on the element k further on: the same
+// tree, with each moving load k of its own elements further and every other leaf identical.
+func (pl *vecPlanner) sameShifted(a, b uint8, k int64) bool {
 	p := &pl.p
 	na, nb := p.nodes[a], p.nodes[b]
-	if na.op != nb.op || na.arg != nb.arg && na.op != vecOpLoad && na.op != vecOpInvAff {
+	if na.op != nb.op || na.arg != nb.arg && na.op != vecOpLoad && na.op != vecOpInvAff && na.op != vecOpIota {
 		return false
 	}
 	switch {
@@ -1350,17 +1407,24 @@ func (pl *vecPlanner) sameShifted(a, b uint8, shift int64) bool {
 		if p.stride(la.addr) == 0 {
 			return d == 0 && pl.pair(na.arg, nb.arg, 0)
 		}
+		shift := k * int64(p.elemStride(la.addr))
 		return d == shift && pl.pair(na.arg, nb.arg, shift)
 	case na.op == vecOpInvAff:
 		return p.invAffs[na.arg] == p.invAffs[nb.arg]
 	case na.op == vecOpIota:
-		return false // A copy's iota moves on from copy zero's.
+		// A copy's iota moves on from copy zero's by a step per element it is further on.
+		ia, ib := p.invAffs[na.arg], p.invAffs[nb.arg]
+		if p.unroll == 0 || p.stride(ia)%p.unroll != 0 {
+			return false
+		}
+		ia.konst += uint32(k) * p.elemStride(ia)
+		return ia == ib
 	case na.op == vecOpConst:
 		return na.bits == nb.bits
 	case vecUnaryOp(na.op):
-		return pl.sameShifted(na.a, nb.a, shift)
+		return pl.sameShifted(na.a, nb.a, k)
 	case vecBinaryOp(na.op):
-		return pl.sameShifted(na.a, nb.a, shift) && pl.sameShifted(na.b, nb.b, shift)
+		return pl.sameShifted(na.a, nb.a, k) && pl.sameShifted(na.b, nb.b, k)
 	}
 	return true // vecOpInv: the same slot, checked above.
 }
@@ -1371,7 +1435,6 @@ var VecPlanHook func(fn wasm.Index, pc int, ok bool, why string)
 
 // localTypes returns the types of the function's locals, parameters first.
 func (c *Compiler) localTypes() []wasm.ValueType {
-	types := make([]wasm.ValueType, 0, len(c.wasmFunctionTyp.Params)+len(c.wasmFunctionLocalTypes))
-	types = append(types, c.wasmFunctionTyp.Params...)
-	return append(types, c.wasmFunctionLocalTypes...)
+	c.localTypesBuf = append(append(c.localTypesBuf[:0], c.wasmFunctionTyp.Params...), c.wasmFunctionLocalTypes...)
+	return c.localTypesBuf
 }

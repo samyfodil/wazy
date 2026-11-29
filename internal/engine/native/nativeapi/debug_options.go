@@ -38,7 +38,13 @@ const (
 	// to make it disassemblable. This is useful when debugging the final machine code. See the places where this is used for detail.
 	// When this is enabled, functions must not be called.
 	PrintMachineCodeHexPerFunctionDisassemblable = false
+	// PrintTiering reports what the fast compiler takes and leaves, and what the optimizer recompiles of it.
+	PrintTiering = false
 )
+
+// FastCompileFirst and FastCompileEnd limit the fast compiler to the local functions in [FastCompileFirst,
+// FastCompileEnd), to bisect a miscompile.
+const FastCompileFirst, FastCompileEnd = 0, 1<<31 - 1
 
 // printTarget is the function index to print the machine code. This is used for debugging to print the machine code
 // of a specific function.

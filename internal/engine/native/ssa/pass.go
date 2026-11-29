@@ -2,6 +2,7 @@ package ssa
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 )
@@ -192,7 +193,8 @@ type cloneMark struct {
 // memory, where only pure instructions, loads and other bounds checks run between them: the earlier one
 // checks the greater ceiling of the two, and the later one goes. Two fields of a struct read one after
 // the other then cost one check. A check that would have trapped later traps earlier instead, as out of
-// bounds still, with nothing observable having happened between.
+// bounds still, with nothing observable having happened between. With debug info, where a trap reports
+// its place in the source, only a check of the same place widens.
 func passWidenMemoryBoundsOpt(b *builder) {
 	type open struct {
 		base, memLen ValueID
@@ -216,7 +218,12 @@ func passWidenMemoryBoundsOpt(b *builder) {
 					opens = append(opens, open{base: base, memLen: memLen, ceil: ceil, check: cur, ext: ext, lenV: lenV})
 					break
 				}
-				if o := &opens[i]; ceil > o.ceil {
+				if o := &opens[i]; ceil > o.ceil && o.check.sourceOffset != cur.sourceOffset {
+					// The earlier check trapping for this access would put the trap at the earlier one's
+					// place in the source: this one stays, and checks for those after it.
+					*o = open{base: base, memLen: memLen, ceil: ceil, check: cur, ext: ext, lenV: lenV}
+					break
+				} else if ceil > o.ceil {
 					// memLen < zext(base) + ceil: the form that holds for any ceiling.
 					k := b.insertBefore(blk, o.check, b.AllocateInstruction().AsIconst64(ceil))
 					end := b.insertBefore(blk, o.check, b.AllocateInstruction().AsIadd(o.ext, k))
@@ -391,11 +398,21 @@ func passDeadBlockEliminationOpt(b *builder) {
 		}
 	}
 
+	dead := false
 	for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {
 		if blk.visited != 1 {
-			blk.invalid = true
+			blk.invalid, dead = true, true
 		}
 		blk.visited = 0
+	}
+	// An unreachable block can still branch to a reachable one, as the start of an OSR entry's function
+	// does (see frontend.Compiler.SetOSRLoop): the edge goes with it.
+	if dead {
+		for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {
+			if !blk.invalid {
+				blk.preds = slices.DeleteFunc(blk.preds, func(p basicBlockPredecessorInfo) bool { return p.blk.invalid })
+			}
+		}
 	}
 }
 
@@ -425,17 +442,7 @@ func passRemoveElidedPreemptChecks(b *builder) {
 		blk.removeInstruction(br)
 		slow := b.basicBlock(BasicBlockID(br.rValue))
 		removeEdge(blk, slow, br)
-		if len(slow.preds) == 0 {
-			for _, succ := range slow.success {
-				for i := range succ.preds {
-					if succ.preds[i].blk == slow {
-						succ.preds = append(succ.preds[:i], succ.preds[i+1:]...)
-						break
-					}
-				}
-			}
-			slow.success = slow.success[:0]
-		}
+		detachDead(slow)
 	}
 }
 

@@ -77,9 +77,25 @@ type Compiler struct {
 	// threading the same fix through the N-way predecessor intersection.
 	// A deliberately coarse ceiling: ship correct now, add the memory-aware merge
 	// if multi-memory codegen benchmarks show it's worth it.
-	multiMemory    bool
-	memoryShared   []bool
-	memoryMaxPages []uint64
+	multiMemory bool
+	// displacedBases are the bases of accesses far into a memory made in the current block; see
+	// displacedAddress.
+	displacedBases []displacedBase
+
+	// sharesDisplacedAddress makes an access at a nonzero displacement from a base address go through the
+	// absolute address an earlier access through that base computed, rather than compute its own. It is
+	// worth it only where the addressing mode cannot fold base, index and displacement together: amd64
+	// can, so a shared address there only costs an instruction and a register, and puts an add between a
+	// pointer loaded from memory and the load through it. arm64 cannot, so an access with a displacement
+	// needs the add anyway; one without keeps it off the path.
+	sharesDisplacedAddress bool
+	// limitsDisplacedAccess checks an access at a nonzero displacement from its base against a limit, the
+	// memory's length less where the access ends, as one at none is, rather than add that end to the base
+	// and compare the length with the sum. amd64 then compares and branches in one fused instruction, for
+	// a register per distinct end in a loop; arm64 measured no faster.
+	limitsDisplacedAccess bool
+	memoryShared          []bool
+	memoryMaxPages        []uint64
 	// memoryIndex64 records, per memory index, whether that memory has an i64
 	// index type, in which case its address and length operands are full 64-bit
 	// values whose arithmetic can overflow. anyMemory64 is true if any does.
@@ -106,6 +122,8 @@ type Compiler struct {
 
 	knownSafeBounds    [] /* ssa.ValueID to */ knownSafeBound
 	knownSafeBoundsSet []ssa.ValueID
+	// boundsBlk is the block knownSafeBounds describe; see syncKnownSafeBounds.
+	boundsBlk ssa.BasicBlock
 
 	// wideMulTerms is scratch for fuseWideMulAdd.
 	wideMulTerms []ssa.Value
@@ -117,18 +135,37 @@ type Compiler struct {
 	inlineLeaves bool
 	// vecMap turns vector map loops on; see SetVecMap.
 	vecMap bool
-	// inlinedCallee is one more than the local index of the function inlineLeaf or inlineSelf is
-	// lowering, and zero outside one. See memoryOutOfBoundsCode.
+	// unrollLoops turns unrolling small loops on; see unrollCandidate.
+	unrollLoops bool
+
+	// osrLoop is, for an OSR entry, the loop it starts in, counted from zero in the order loops start in
+	// the body, or -1; osrEntry is the block that reads the locals and goes there, and loopsSeen counts the
+	// loops lowered so far. See SetOSRLoop.
+	osrLoop   int
+	osrEntry  ssa.BasicBlock
+	loopsSeen int
+	// inlinedCallee is one more than the local index of the innermost function inlineLeaf or inlineSelf
+	// is lowering, and zero outside one. See memoryOutOfBoundsCode.
 	inlinedCallee uint32
 	// inlineBase is, while inlineSelf lowers the function's body in place of a call to itself, how many
-	// control frames there are with the body's own; a return in it branches to that frame.
+	// control frames there are with the innermost copy's own; a return in it branches to that frame.
 	inlineBase int
+	// selfDepth is how many copies inlineSelf is lowering, one inside another, and selfInlineDepth how
+	// many isInlinableSelf lets it.
+	selfDepth, selfInlineDepth int
 	// selfInlinable caches isInlinableSelf's verdict on the body of the function being compiled.
 	selfInlinable byte
-	// inlineResults is the block type of the frame inlineSelf lowers the body in.
-	inlineResults wasm.FunctionType
+	// inlineResults is the block type of the frame inlineSelf lowers each copy in, and selfLocals the
+	// variables of each copy's locals.
+	inlineResults [ssa.MaxInlinedFrames]wasm.FunctionType
+	selfLocals    [ssa.MaxInlinedFrames][]ssa.Variable
 	// vecSum is the vector sum being lowered, and where to look for the next.
 	vecSum vecSum
+	// vecPlanner plans each loop for lowerVecMap, and popcountSim reads each for popcountLoop. They
+	// keep their memory from one loop, and one function, to the next, as localTypesBuf does.
+	vecPlanner    vecPlanner
+	popcountSim   *vsSim
+	localTypesBuf []wasm.ValueType
 	// lastStore is the last full-width store, while nothing that may write memory has run since in its
 	// block: a load of the same address and width takes its value instead of reading it back.
 	lastStore storedValue
@@ -183,27 +220,68 @@ type (
 
 var knownSafeBoundsAtTheEndOfBlockNil = nativeapi.NewNilVarLength[knownSafeBoundWithID]()
 
-// LoopYield turns emitPreemptCheck on. It is a variable only so the hang test
-// can show that, without the check, its loops do hang the process.
-var LoopYield = true
-
 // NewFrontendCompiler returns a frontend Compiler.
 func NewFrontendCompiler(m *wasm.Module, ssaBuilder ssa.Builder, offset *nativeapi.ModuleContextOffsetData, listenerOn bool, sourceInfo bool) *Compiler {
 	c := &Compiler{
-		m:                                 m,
-		ssaBuilder:                        ssaBuilder,
 		br:                                bytes.NewReader(nil),
-		offset:                            offset,
-		loopYield:                         LoopYield,
-		inlineLeaves:                      true,
-		vecMap:                            runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64",
-		needSourceOffsetInfo:              sourceInfo,
-		tryTableMetadata:                  &localTryTableMetadata{},
 		varLengthKnownSafeBoundWithIDPool: nativeapi.NewVarLengthPool[knownSafeBoundWithID](),
 	}
+	return c.Reuse(m, ssaBuilder, offset, listenerOn, sourceInfo)
+}
+
+// Reuse readies c, which may have compiled another module, to compile m, as NewFrontendCompiler would,
+// and returns it. Everything that depends on the module starts over; what c keeps is the memory of its
+// per-function scratch, which Init and the lowering empty before each function anyway.
+func (c *Compiler) Reuse(m *wasm.Module, ssaBuilder ssa.Builder, offset *nativeapi.ModuleContextOffsetData, listenerOn bool, sourceInfo bool) *Compiler {
+	*c = c.scratch()
+	c.m, c.ssaBuilder, c.offset = m, ssaBuilder, offset
+	c.loopYield = nativeapi.LoopYield
+	c.inlineLeaves = true
+	c.vecMap = runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64"
+	c.unrollLoops = true
+	c.sharesDisplacedAddress = runtime.GOARCH == "arm64"
+	c.limitsDisplacedAccess = runtime.GOARCH == "amd64"
+	c.needSourceOffsetInfo = sourceInfo
+	c.tryTableMetadata = &localTryTableMetadata{}
 	c.declareSignatures(listenerOn)
 	c.declareModuleInvariants()
 	return c
+}
+
+// Release drops what c holds of the module it compiled, keeping only its scratch memory, so that a
+// pooled c does not keep the module alive.
+func (c *Compiler) Release() {
+	*c = c.scratch()
+	c.vecPlanner.body, c.vecPlanner.types = nil, nil
+	c.br.Reset(nil)
+	frames := c.loweringState.controlFrames
+	clear(frames[:cap(frames)])
+}
+
+// scratch is a Compiler holding nothing but c's per-function scratch, emptied.
+func (c *Compiler) scratch() Compiler {
+	return Compiler{
+		br:                                c.br,
+		wasmLocalToVariable:               c.wasmLocalToVariable[:0],
+		loweringState:                     c.loweringState,
+		knownSafeBounds:                   c.knownSafeBounds,
+		knownSafeBoundsSet:                c.knownSafeBoundsSet,
+		wideMulTerms:                      c.wideMulTerms[:0],
+		inlineLocals:                      c.inlineLocals[:0],
+		selfLocals:                        c.selfLocals,
+		vecSum:                            vecSum{cands: c.vecSum.cands[:0], sim: c.vecSum.sim, run: c.vecSum.run},
+		vecPlanner:                        c.vecPlanner,
+		popcountSim:                       c.popcountSim,
+		localTypesBuf:                     c.localTypesBuf[:0],
+		knownSafeBoundsAtTheEndOfBlocks:   c.knownSafeBoundsAtTheEndOfBlocks[:0],
+		varLengthKnownSafeBoundWithIDPool: c.varLengthKnownSafeBoundWithIDPool,
+		pendingEhEntries:                  c.pendingEhEntries[:0],
+		pointers:                          c.pointers[:0],
+		bounds:                            c.bounds[:0],
+		preds:                             c.preds[:0],
+		predSeen:                          c.predSeen,
+		predSeenEpoch:                     c.predSeenEpoch,
+	}
 }
 
 // SetInlineLeaves turns off lowering small callees in place of their calls (see isInlinableLeaf), for
@@ -213,6 +291,18 @@ func (c *Compiler) SetInlineLeaves(on bool) { c.inlineLeaves = on }
 // SetVecMap turns off vectorizing loops (see lowerVecMap), for tests that pin how a loop is lowered. It must
 // be called before lowering.
 func (c *Compiler) SetVecMap(on bool) { c.vecMap = on }
+
+// SetUnrollLoops turns off unrolling small loops (see unrollCandidate), for tests that pin how a loop is
+// lowered. It must be called before lowering.
+func (c *Compiler) SetUnrollLoops(on bool) { c.unrollLoops = on }
+
+// SetSharesDisplacedAddress picks how addresses are shared between accesses through one base (see
+// sharesDisplacedAddress), for tests that pin the lowering on every host. It must be called before lowering.
+func (c *Compiler) SetSharesDisplacedAddress(on bool) { c.sharesDisplacedAddress = on }
+
+// SetLimitsDisplacedAccess picks how an access at a displacement is bounds checked (see
+// limitsDisplacedAccess), for tests that pin the lowering on every host. It must be called before lowering.
+func (c *Compiler) SetLimitsDisplacedAccess(on bool) { c.limitsDisplacedAccess = on }
 
 // tryTableMetadata accumulates try_table metadata during compilation.
 type tryTableMetadata interface {
@@ -442,8 +532,9 @@ func (c *Compiler) declareSignatures(listenerOn bool) {
 func SignatureForWasmFunctionType(typ *wasm.FunctionType) ssa.Signature {
 	sig := ssa.Signature{
 		// +2 to pass moduleContextPtr and executionContextPtr. See the inline comment LowerToSSA.
-		Params:  make([]ssa.Type, len(typ.Params)+2),
-		Results: make([]ssa.Type, len(typ.Results)),
+		Params:       make([]ssa.Type, len(typ.Params)+2),
+		Results:      make([]ssa.Type, len(typ.Results)),
+		WasmFunction: true,
 	}
 	sig.Params[0] = executionContextPtrTyp
 	sig.Params[1] = moduleContextPtrTyp
@@ -472,9 +563,11 @@ func (c *Compiler) Init(idx, typIndex wasm.Index, typ *wasm.FunctionType, localT
 		c.branchHints = c.m.CodeSection[idx].BranchHints
 	}
 	c.needListener = needListener
+	c.osrLoop, c.loopsSeen = -1, 0
 	c.selfInlinable = leafUnknown
 	c.pendingEhEntries = c.pendingEhEntries[:0]
 	c.clearSafeBounds()
+	c.displacedBases = c.displacedBases[:0]
 	c.varLengthKnownSafeBoundWithIDPool.Reset()
 	c.knownSafeBoundsAtTheEndOfBlocks = c.knownSafeBoundsAtTheEndOfBlocks[:0]
 }
@@ -489,6 +582,10 @@ const executionContextPtrTyp, moduleContextPtrTyp = ssa.TypeI64, ssa.TypeI64
 // Note that this only does the naive lowering, and do not do any optimization, instead the caller is expected to do so.
 func (c *Compiler) LowerToSSA() {
 	builder := c.ssaBuilder
+	if c.osrLoop >= 0 {
+		c.lowerOSREntry()
+		return
+	}
 
 	// Set up the entry block.
 	entryBlock := builder.AllocateBasicBlock()
@@ -530,6 +627,49 @@ func (c *Compiler) LowerToSSA() {
 	c.declareNecessaryVariables()
 
 	c.lowerBody(entryBlock)
+}
+
+// SetOSRLoop has LowerToSSA make an OSR entry into the loop-th loop of the function, counted from zero in
+// the order loops start in the body, after Init: a function that starts at that loop's header, with the
+// locals read from the execution context's OSR buffer, one in each 8 bytes, where the one-pass code
+// running the loop left them. The function keeps its signature, but takes nothing from its params.
+//
+// Loops are numbered as they are written, each once: an unrolled loop holds no other (see notSimple), so
+// lowering its body again numbers none twice.
+func (c *Compiler) SetOSRLoop(loop int) { c.osrLoop = loop }
+
+// lowerOSREntry lowers the function as an OSR entry: see SetOSRLoop. The entry block reads the locals and,
+// once the loop is lowered, jumps to its header; the function's start is a block nothing reaches.
+func (c *Compiler) lowerOSREntry() {
+	builder := c.ssaBuilder
+	entry := builder.AllocateBasicBlock()
+	builder.SetCurrentBlock(entry)
+	c.execCtxPtrValue = entry.AddParam(builder, executionContextPtrTyp)
+	c.moduleCtxPtrValue = entry.AddParam(builder, moduleContextPtrTyp)
+	for i, typ := range c.wasmFunctionTyp.Params {
+		st := WasmTypeToSSAType(typ)
+		entry.AddParam(builder, st)
+		c.setWasmLocalVariable(wasm.Index(i), builder.DeclareVariable(st))
+	}
+	c.declareWasmLocals()
+	c.declareNecessaryVariables()
+
+	// The function's start, which nothing reaches, has the same locals: the code ahead of the loop is
+	// lowered, and its blocks dropped, but its reads must find something.
+	start := builder.AllocateBasicBlock()
+	buf := builder.AllocateInstruction().
+		AsLoad(c.execCtxPtrValue, nativeapi.ExecutionContextOffsetOSRBuffer.U32(), ssa.TypeI64).
+		Insert(builder).Return()
+	for i, typ := range append(c.wasmFunctionTyp.Params[:len(c.wasmFunctionTyp.Params):len(c.wasmFunctionTyp.Params)], c.wasmFunctionLocalTypes...) {
+		v := builder.AllocateInstruction().AsLoad(buf, uint32(8*i), WasmTypeToSSAType(typ)).Insert(builder).Return()
+		builder.DefineVariable(c.localVariable(wasm.Index(i)), v, entry)
+		builder.DefineVariable(c.localVariable(wasm.Index(i)), v, start)
+	}
+	builder.Seal(entry)
+	c.osrEntry = entry
+
+	builder.SetCurrentBlock(start)
+	c.lowerBody(start)
 }
 
 // localVariable returns the SSA variable for the given Wasm local index.
@@ -796,8 +936,20 @@ func (c *Compiler) finalizeKnownSafeBoundsAtTheEndOfBlock(bID ssa.BasicBlockID) 
 	c.clearSafeBounds()
 }
 
+// syncKnownSafeBounds moves the known safe bounds to the current block if lowering has left the one they
+// describe: what held at that one's end is kept for its successors, and the current block starts with
+// what holds at the end of all of its predecessors. It is due after every instruction lowered, those of
+// an inlined body included, since a bound proven on one path must not reach a block another path enters.
+func (c *Compiler) syncKnownSafeBounds() {
+	if c.ssaBuilder.CurrentBlock() != c.boundsBlk {
+		c.finalizeKnownSafeBoundsAtTheEndOfBlock(c.boundsBlk.ID())
+		c.initializeCurrentBlockKnownBounds()
+	}
+}
+
 func (c *Compiler) initializeCurrentBlockKnownBounds() {
 	currentBlk := c.ssaBuilder.CurrentBlock()
+	c.boundsBlk = currentBlk
 	c.preds = c.preds[:0]
 	c.predSeenEpoch++
 	if c.predSeenEpoch == 0 {

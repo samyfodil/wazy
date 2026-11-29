@@ -311,4 +311,105 @@
         (f64.mul (f64.load (i32.add (local.get $a) (local.get $j)))
                  (f64.load (i32.add (local.get $a) (i32.shl (local.get $k) (i32.const 3))))))
       (br_if $l (i32.ne (local.tee $j (i32.add (local.get $j) (i32.const 8))) (local.get $n)))))
+
+  ;; Unrolled by two as clang emits a fill: the copy one element on stores first, each element is a hash of
+  ;; the counter, and the ne that ends it has the counter on its right. n is where the counter stops.
+  (func (export "hashfill") (param $p i32) (param $i i32) (param $n i32)
+    (local $t i32)
+    (loop $l
+      (i32.store (i32.add (local.get $p) (i32.const 4))
+        (i32.and
+          (i32.xor
+            (i32.shr_u
+              (local.tee $t
+                (i32.mul
+                  (i32.xor
+                    (i32.shr_u (local.tee $t (i32.add (local.get $i) (i32.const -1640531526))) (i32.const 16))
+                    (local.get $t))
+                  (i32.const -2048144789)))
+              (i32.const 13))
+            (local.get $t))
+          (i32.const 255)))
+      (i32.store (local.get $p)
+        (i32.and
+          (i32.xor
+            (i32.shr_u
+              (local.tee $t
+                (i32.mul
+                  (i32.xor
+                    (i32.shr_u (local.tee $t (i32.add (local.get $i) (i32.const -1640531527))) (i32.const 16))
+                    (local.get $t))
+                  (i32.const -2048144789)))
+              (i32.const 13))
+            (local.get $t))
+          (i32.const 255)))
+      (local.set $p (i32.add (local.get $p) (i32.const 8)))
+      (br_if $l (i32.ne (local.get $n) (local.tee $i (i32.add (local.get $i) (i32.const 2)))))))
+
+  ;; Unrolled by three, its stores out of order: d[3k+j] = (3k+j) * 7 + 5, counting up to n by lt_u.
+  (func (export "fill3") (param $d i32) (param $n i32)
+    (local $i i32)
+    (loop $l
+      (i32.store offset=8 (local.get $d) (i32.add (i32.mul (i32.add (local.get $i) (i32.const 2)) (i32.const 7)) (i32.const 5)))
+      (i32.store (local.get $d) (i32.add (i32.mul (local.get $i) (i32.const 7)) (i32.const 5)))
+      (i32.store offset=4 (local.get $d) (i32.add (i32.mul (i32.add (local.get $i) (i32.const 1)) (i32.const 7)) (i32.const 5)))
+      (local.set $d (i32.add (local.get $d) (i32.const 12)))
+      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 3))) (local.get $n)))))
+
+  ;; polybench lu's setup, as clang emits it: out[j] += a[0] * col[j*120], f64, unrolled by three, col's
+  ;; elements 960 bytes apart. end is the byte offset past the last out element, a multiple of 24.
+  (func (export "colaxpy") (param $out i32) (param $col i32) (param $a i32) (param $end i32)
+    (local $j i32) (local $o i32)
+    (loop $l
+      (f64.store (local.tee $o (i32.add (local.get $out) (local.get $j)))
+        (f64.add (f64.mul (f64.load (local.get $a)) (f64.load (local.get $col))) (f64.load (local.get $o))))
+      (f64.store offset=8 (local.get $o)
+        (f64.add (f64.mul (f64.load (local.get $a)) (f64.load offset=960 (local.get $col))) (f64.load offset=8 (local.get $o))))
+      (f64.store offset=16 (local.get $o)
+        (f64.add (f64.mul (f64.load (local.get $a)) (f64.load offset=1920 (local.get $col))) (f64.load offset=16 (local.get $o))))
+      (local.set $col (i32.add (local.get $col) (i32.const 2880)))
+      (br_if $l (i32.ne (local.tee $j (i32.add (local.get $j) (i32.const 24))) (local.get $end)))))
+
+  ;; One field of an array of three-float records: d[i] = x[i].y * k + b[i], f32, counting i up to n by lt_s.
+  (func (export "field32") (param $d i32) (param $x i32) (param $b i32) (param $n i32) (param $k f32)
+    (local $i i32)
+    (loop $l
+      (f32.store
+        (i32.add (local.get $d) (i32.shl (local.get $i) (i32.const 2)))
+        (f32.add
+          (f32.mul (f32.load offset=4 (i32.add (local.get $x) (i32.mul (local.get $i) (i32.const 12)))) (local.get $k))
+          (f32.load (i32.add (local.get $b) (i32.shl (local.get $i) (i32.const 2))))))
+      (br_if $l (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n)))))
+
+  ;; The sum of a column of i32s 20 bytes apart, unrolled by two: n counts pairs, by ne.
+  (func (export "colsum") (param $p i32) (param $n i32) (result i32)
+    (local $s i32)
+    (loop $l
+      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+      (local.set $s (i32.add (local.get $s) (i32.load offset=20 (local.get $p))))
+      (local.set $p (i32.add (local.get $p) (i32.const 40)))
+      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (local.get $s))
+
+  ;; i64s read 4 bytes apart, each overlapping the next: d[i] = x[4i..4i+8) ^ m, counting i up to n by lt_u.
+  (func (export "overlap64") (param $d i32) (param $x i32) (param $n i32) (param $m i64)
+    (local $i i32)
+    (loop $l
+      (i64.store
+        (i32.add (local.get $d) (i32.shl (local.get $i) (i32.const 3)))
+        (i64.xor (i64.load (i32.add (local.get $x) (i32.shl (local.get $i) (i32.const 2)))) (local.get $m)))
+      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n)))))
+
+  ;; A column read twice per element: d[i] = c[i*64] * c[i*64] - c[i*64], f64, counting i up to n by lt_s.
+  (func (export "colsq") (param $d i32) (param $c i32) (param $n i32)
+    (local $i i32)
+    (loop $l
+      (f64.store
+        (i32.add (local.get $d) (i32.shl (local.get $i) (i32.const 3)))
+        (f64.sub
+          (f64.mul
+            (f64.load (i32.add (local.get $c) (i32.shl (local.get $i) (i32.const 6))))
+            (f64.load (i32.add (local.get $c) (i32.shl (local.get $i) (i32.const 6)))))
+          (f64.load (i32.add (local.get $c) (i32.shl (local.get $i) (i32.const 6))))))
+      (br_if $l (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n)))))
 )

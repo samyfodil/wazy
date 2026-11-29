@@ -27,7 +27,8 @@ func TestClampedDiv(t *testing.T) {
 	ctx := context.Background()
 	var clamps [][2]int64
 	frontend.ClampedDivHook = func(lo, hi int64) { clamps = append(clamps, [2]int64{lo, hi}) }
-	compiler := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	// The optimizer's lowering is what this checks: no tiering, which starts with the fast compiler's.
+	compiler := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler().WithTiering(false))
 	defer compiler.Close(ctx)
 	cm, err := compiler.Instantiate(ctx, clampDivWasm)
 	frontend.ClampedDivHook = nil

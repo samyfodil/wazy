@@ -41,8 +41,8 @@ func (i *instruction) encode(m *machine) {
 		// We still don't know the exact address of the function to call, so we emit a placeholder.
 		c.AddRelocationInfo(i.callFuncRef(), false)
 		c.Emit4Bytes(encodeUnconditionalBranch(true, 0)) // 0 = placeholder
-		if i.inlinedCall {
-			c.Emit4Bytes(InlinedCallMarker)
+		if i.inlinedFrames != 0 {
+			c.Emit4Bytes(inlinedCallMarker(i.inlinedFrames))
 		}
 	case callInd:
 		c.Emit4Bytes(encodeUnconditionalBranchReg(regNumberInEncoding[i.rn.realReg()], true))
@@ -50,6 +50,13 @@ func (i *instruction) encode(m *machine) {
 		c.Emit4Bytes(encodeLoadOrStore(i.kind, regNumberInEncoding[i.rn.realReg()], *i.getAmode()))
 	case uLoad8, uLoad16, uLoad32, uLoad64, sLoad8, sLoad16, sLoad32, fpuLoad32, fpuLoad64, fpuLoad128:
 		c.Emit4Bytes(encodeLoadOrStore(i.kind, regNumberInEncoding[i.rd.RealReg()], *i.getAmode()))
+	case vecLoad1Lane:
+		rm, post := uint32(0), i.rm.nr().Valid()
+		if post {
+			rm = regNumberInEncoding[i.rm.nr().RealReg()]
+		}
+		c.Emit4Bytes(encodeVecLoad1Lane(regNumberInEncoding[i.rd.RealReg()], regNumberInEncoding[i.rn.realReg()], rm, post,
+			vecArrangement(i.u1), uint32(i.u2)))
 	case vecLoad1R:
 		c.Emit4Bytes(encodeVecLoad1R(
 			regNumberInEncoding[i.rd.RealReg()],
@@ -241,11 +248,7 @@ func (i *instruction) encode(m *machine) {
 		// https://developer.arm.com/documentation/ddi0596/2021-12/SIMD-FP-Instructions/MOV--vector---Move-vector--an-alias-of-ORR--vector--register--
 		rd := regNumberInEncoding[i.rd.RealReg()]
 		rn := regNumberInEncoding[i.rn.realReg()]
-		var q uint32
-		if kind == fpuMov128 {
-			q = 0b1
-		}
-		c.Emit4Bytes(q<<30 | 0b1110101<<21 | rn<<16 | 0b000111<<10 | rn<<5 | rd)
+		c.Emit4Bytes(1<<30 | 0b1110101<<21 | rn<<16 | 0b000111<<10 | rn<<5 | rd)
 	case cSet:
 		c.Emit4Bytes(encodeConditionalSelect(
 			kind,
@@ -1556,6 +1559,20 @@ func encodeLoadOrStore(kind instructionKind, rt uint32, amode addressMode) uint3
 
 // encodeVecLoad1R encodes as Load one single-element structure and Replicate to all lanes (of one register) in
 // https://developer.arm.com/documentation/ddi0596/2021-12/SIMD-FP-Instructions/LD1R--Load-one-single-element-structure-and-Replicate-to-all-lanes--of-one-register--?lang=en#sa_imm
+// encodeVecLoad1Lane encodes LD1 (single structure) to lane index of an S or D arrangement, with no offset
+// or, with post, post-indexed by register rm.
+func encodeVecLoad1Lane(rt, rn, rm uint32, post bool, arr vecArrangement, index uint32) uint32 {
+	q, s, size := index>>1, index&1, uint32(0)
+	if arr == vecArrangementD {
+		q, s, size = index, 0, 1
+	}
+	w := q<<30 | 0b001101<<24 | 1<<22 | 0b100<<13 | s<<12 | size<<10 | rn<<5 | rt
+	if post {
+		w |= 1<<23 | rm<<16
+	}
+	return w
+}
+
 func encodeVecLoad1R(rt, rn uint32, arr vecArrangement) uint32 {
 	size, q := arrToSizeQEncoded(arr)
 	return q<<30 | 0b001101010000001100<<12 | size<<10 | rn<<5 | rt

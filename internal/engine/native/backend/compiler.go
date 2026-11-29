@@ -3,10 +3,12 @@ package backend
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/engine/native/ssa"
+	"github.com/samyfodil/wazy/internal/wasm"
 )
 
 // NewCompiler returns a new Compiler that can generate a machine code.
@@ -57,10 +59,8 @@ type Compiler interface {
 	// Buf returns the buffer of the encoded machine code. This is only used for testing purpose.
 	Buf() []byte
 
-	// TakeBuf returns the encoded machine-code buffer and relinquishes ownership:
-	// the next Compile/Finalize allocates a fresh buffer instead of reusing this
-	// one. This lets the caller retain the buffer without copying it (it would
-	// otherwise be overwritten when the next function is compiled).
+	// TakeBuf returns the encoded machine code, the caller's to keep: the next function
+	// compiled does not overwrite it.
 	TakeBuf() []byte
 
 	BufPtr() *[]byte
@@ -172,8 +172,11 @@ type compiler struct {
 	tmpVals         []ssa.Value
 	ssaTypeOfVRegID [] /* VRegID to */ ssa.Type
 	buf             []byte
-	relocations     []RelocationInfo
-	sourceOffsets   []SourceOffsetInfo
+	// bodies is where TakeBuf copies the code to, a chunk at a time, which spares each function
+	// growing a buffer of its own from nothing.
+	bodies        []byte
+	relocations   []RelocationInfo
+	sourceOffsets []SourceOffsetInfo
 	// abis maps ssa.SignatureID to the ABI implementation.
 	abis                           []FunctionABI
 	argResultInts, argResultFloats []regalloc.RealReg
@@ -240,15 +243,30 @@ func (c *compiler) assignVirtualRegisters() {
 		c.ssaValueToVRegs = append(c.ssaValueToVRegs, make([]regalloc.VReg, diff+1)...)
 	}
 
+	execCtx, moduleCtx := regalloc.VRegInvalid, regalloc.VRegInvalid
+	if sig := builder.Signature(); sig != nil && sig.WasmFunction && c.callsWasmFunction() {
+		execCtx, moduleCtx = c.mach.PinContext()
+	}
 	for blk := builder.BlockIteratorReversePostOrderBegin(); blk != nil; blk = builder.BlockIteratorReversePostOrderNext() {
 		// First we assign a virtual register to each parameter.
 		for i := 0; i < blk.Params(); i++ {
 			p := blk.Param(i)
 			pid := p.ID()
 			typ := p.Type()
-			vreg := c.AllocateVReg(typ)
+			var vreg regalloc.VReg
+			switch {
+			case blk.EntryBlock() && i == 0 && execCtx.Valid():
+				vreg = execCtx
+			case blk.EntryBlock() && i == 1 && moduleCtx.Valid():
+				vreg = moduleCtx
+			default:
+				vreg = c.AllocateVReg(typ)
+			}
 			c.ssaValueToVRegs[pid] = vreg
-			c.ssaTypeOfVRegID[vreg.ID()] = p.Type()
+			if int(vreg.ID()) >= len(c.ssaTypeOfVRegID) {
+				c.ssaTypeOfVRegID = append(c.ssaTypeOfVRegID, make([]ssa.Type, vreg.ID()+1)...)
+			}
+			c.ssaTypeOfVRegID[vreg.ID()] = typ
 		}
 
 		// Assigns each value to a virtual register produced by instructions.
@@ -280,6 +298,29 @@ func (c *compiler) assignVirtualRegisters() {
 	}
 }
 
+// callsWasmFunction reports whether the function being compiled calls a wasm function, so it passes the
+// context pointers on.
+func (c *compiler) callsWasmFunction() bool {
+	builder := c.ssaBuilder
+	for blk := builder.BlockIteratorReversePostOrderBegin(); blk != nil; blk = builder.BlockIteratorReversePostOrderNext() {
+		for cur := blk.Root(); cur != nil; cur = cur.Next() {
+			var sigID ssa.SignatureID
+			switch cur.Opcode() {
+			case ssa.OpcodeCall, ssa.OpcodeTailCallReturnCall:
+				_, sigID, _ = cur.CallData()
+			case ssa.OpcodeCallIndirect, ssa.OpcodeTailCallReturnCallIndirect:
+				_, sigID, _, _ = cur.CallIndirectData()
+			default:
+				continue
+			}
+			if builder.ResolveSignature(sigID).WasmFunction {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // AllocateVReg implements Compiler.AllocateVReg.
 func (c *compiler) AllocateVReg(typ ssa.Type) regalloc.VReg {
 	regType := regalloc.RegTypeOf(typ)
@@ -309,9 +350,10 @@ func (c *compiler) Init() {
 
 // InitModule implements Compiler.InitModule.
 func (c *compiler) InitModule() {
-	// GetFunctionABI re-initializes an entry whenever it is not Initialized, and append writes
-	// zeroes over the retained backing array, so truncating is a complete reset.
-	c.abis = c.abis[:0]
+	// GetFunctionABI re-initializes an entry that is not Initialized, into the slices it already has.
+	for i := range c.abis {
+		c.abis[i].Initialized = false
+	}
 }
 
 // ValueDefinition implements Compiler.ValueDefinition.
@@ -420,9 +462,50 @@ func (c *compiler) EmitByte(b byte) {
 
 // Buf implements Compiler.Buf.
 func (c *compiler) TakeBuf() []byte {
-	buf := c.buf
-	c.buf = nil // next Compile/Finalize allocates fresh; caller now owns buf.
-	return buf
+	n := len(c.buf)
+	if n > bodiesChunk/4 {
+		return slices.Clone(c.buf)
+	}
+	if cap(c.bodies)-len(c.bodies) < n {
+		c.bodies = make([]byte, 0, max(n, bodiesChunk))
+	}
+	at := len(c.bodies)
+	c.bodies = append(c.bodies, c.buf...)
+	return c.bodies[at : at+n : at+n]
+}
+
+// bodiesChunk is how much code TakeBuf makes room for at once. A function with more than a
+// quarter of it gets its own, which the compiler does not keep.
+const bodiesChunk = 16 << 10
+
+// FastCompiler is a Machine that can compile a local function straight from its wasm body, with no SSA
+// and no register allocation, or reports that it cannot.
+type FastCompiler interface {
+	Compile(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) bool
+	// Declined is why Compile last left a function.
+	Declined() string
+}
+
+// CompileFast compiles local function localIndex of m with the machine's FastCompiler, and returns its
+// code and relocations, or false if the machine has none or it does not take the function.
+func (c *compiler) CompileFast(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) ([]byte, []RelocationInfo, bool) {
+	op, ok := c.mach.(FastCompiler)
+	if !ok {
+		return nil, nil, false
+	}
+	c.Init()
+	if !op.Compile(ctx, m, localIndex, offsets) {
+		return nil, nil, false
+	}
+	return c.buf, c.relocations, true
+}
+
+// FastDeclined is why CompileFast last left a function.
+func (c *compiler) FastDeclined() string {
+	if op, ok := c.mach.(FastCompiler); ok {
+		return op.Declined()
+	}
+	return ""
 }
 
 func (c *compiler) Buf() []byte {

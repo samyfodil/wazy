@@ -387,6 +387,45 @@ func TestAllocator_livenessAnalysis_copy(t *testing.T) {
 	a.livenessAnalysis(f)
 }
 
+// TestAllocator_livenessAnalysis_records requires liveness to record each block's instructions, from
+// the last, as allocBlock replays them: uses, calls and copies with what they define.
+func TestAllocator_livenessAnalysis_records(t *testing.T) {
+	v := func(id VRegID) VReg { return VReg(id).SetRegType(RegTypeInt) }
+	b0 := newMockBlock(0,
+		newMockInstr().def(v(1)),
+		newMockInstr().use(v(1)).def(v(2)).asCopy(),
+	).entry()
+	call, indirect := newMockInstr().use(v(2)).asCall(), newMockInstr().use(v(1), v(2)).asIndirectCall()
+	b1 := newMockBlock(1, call, indirect)
+	b1.addPred(b0)
+	f := newMockFunction(b0, b1)
+	a := _newAllocator(&RegisterInfo{})
+	a.livenessAnalysis(f)
+
+	type rec struct {
+		uses                 []VReg
+		call, indirect, copy bool
+		def                  VReg
+	}
+	recorded := func(id int32) (out []rec) {
+		info := a.getOrAllocateBlockState(id)
+		begin := info.instrUsesBegin
+		for _, r := range a.instrs[info.instrsBegin:info.instrsEnd] {
+			out = append(out, rec{uses: a.instrUses[begin:r.usesEnd], call: r.call, indirect: r.indirect, copy: r.copy, def: r.def})
+			begin = r.usesEnd
+		}
+		return
+	}
+	require.Equal(t, []rec{
+		{uses: []VReg{v(1), v(2)}, call: true, indirect: true},
+		{uses: []VReg{v(2)}, call: true},
+	}, recorded(1))
+	require.Equal(t, []rec{
+		{uses: []VReg{v(1)}, copy: true, def: v(2)},
+		{uses: []VReg{}},
+	}, recorded(0))
+}
+
 func Test_findOrSpillAllocatable_prefersSpill(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
 		a := &_allocator{}
@@ -410,33 +449,33 @@ func Test_findOrSpillAllocatable_prefersSpill(t *testing.T) {
 	})
 }
 
-func TestAllocator_loopTreeDFS_siblingsShareLiveIns(t *testing.T) {
-	// A loop header with three forest children: every child gets the identical propagated set,
-	// so they must all point at one range of liveInsBuf instead of each holding a copy.
+func TestAllocator_loopTreeDFS_leavesOutOwnLiveIns(t *testing.T) {
+	// A loop header with three forest children: each gets what is live into the loop, but not what is
+	// among its own live-ins already, and nothing twice.
 	loop, c0, c1, c2 := newMockBlock(0), newMockBlock(1), newMockBlock(2), newMockBlock(3)
 	loop.loop(c0, c1, c2)
 	f := newMockFunction(loop, c0, c1, c2)
 
 	a := _newAllocator(&RegisterInfo{})
-	v := &_vrState{v: VReg(4444).SetRegType(RegTypeInt)}
+	v := &_vrState{v: VReg(4444).SetRegType(RegTypeInt), loopMark: -1}
+	w := &_vrState{v: VReg(5555).SetRegType(RegTypeInt), loopMark: -1}
 	loopState := a.getOrAllocateBlockState(0)
-	a.liveInsBuf = append(a.liveInsBuf, v)
-	loopState.liveInsBegin, loopState.liveInsEnd = 0, 1
+	a.liveInsBuf = append(a.liveInsBuf, v, w, w)
+	a.firstUseBuf = append(a.firstUseBuf, -1, -1, -1)
+	loopState.liveInsBegin, loopState.liveInsEnd = 0, 2
+	loopState.loopLiveInsBegin, loopState.loopLiveInsEnd = 2, 3
 	for _, id := range []int32{1, 2, 3} {
 		a.getOrAllocateBlockState(id)
 	}
+	// c1 has w among its own live-ins.
+	c1State := a.blockStates.Get(2)
+	c1State.liveInsBegin, c1State.liveInsEnd = 1, 2
 	a.loopTreeDFS(f, loop)
 
-	first := a.blockStates.Get(1)
-	require.Equal(t, []*_vrState{v}, a.loopLiveIns(first), "propagated live ins")
-	for _, id := range []int{2, 3} {
-		sibling := a.blockStates.Get(id)
-		require.Equal(t, first.loopLiveInsBegin, sibling.loopLiveInsBegin)
-		require.Equal(t, first.loopLiveInsEnd, sibling.loopLiveInsEnd)
-	}
-	// Only the one shared range was appended: v itself plus the loop's own live-in.
-	require.Equal(t, 2, len(a.liveInsBuf))
-	// loopTreeDFS borrows vrState.spilled as its work flag and must hand it back cleared.
+	require.Equal(t, []*_vrState{v, w}, a.loopLiveIns(a.blockStates.Get(1)))
+	require.Equal(t, []*_vrState{v}, a.loopLiveIns(c1State))
+	require.Equal(t, []*_vrState{v, w}, a.loopLiveIns(a.blockStates.Get(3)))
+	require.Equal(t, len(a.liveInsBuf), len(a.firstUseBuf))
 	require.False(t, v.spilled)
 }
 
@@ -544,4 +583,84 @@ func TestAllocator_preloadLoopLiveIns_frees(t *testing.T) {
 		a.preloadLoopLiveIns(nil, nil, blk, header, 0)
 		require.Equal(t, RealReg(1), unused.r)
 	})
+}
+
+func TestAllocator_edgesOf(t *testing.T) {
+	b0, b1, b2 := newMockBlock(0), newMockBlock(1), newMockBlock(2)
+	b1.addPred(b0)
+	b2.addPred(b0)
+	b2.addPred(b1)
+	b2.succs = append(b2.succs, nil) // The return block.
+	f := newMockFunction(b0, b1, b2)
+
+	a := _newAllocator(&RegisterInfo{})
+	st := func(b *mockBlock) *blockState[*mockInstr, *mockBlock, *mockFunction] {
+		return a.getOrAllocateBlockState(b.ID())
+	}
+	type e = edge[*mockInstr, *mockBlock, *mockFunction]
+	succs, preds := a.edgesOf(f, b0, st(b0))
+	require.Equal(t, []e{{blk: b1, st: st(b1)}, {blk: b2, st: st(b2)}}, succs)
+	require.Equal(t, 0, len(preds))
+	succs, preds = a.edgesOf(f, b2, st(b2))
+	require.Equal(t, []e{{}}, succs)
+	require.Equal(t, []e{{blk: b0, st: st(b0)}, {blk: b1, st: st(b1)}}, preds)
+
+	// They are recorded once: the CFG does not change while it is allocated.
+	b0.succs = nil
+	succs, _ = a.edgesOf(f, b0, st(b0))
+	require.Equal(t, 2, len(succs))
+	// Appending to what one returns does not overwrite the next block's.
+	grown := append(succs, e{blk: b2})
+	require.Equal(t, b2, grown[2].blk)
+	_, preds = a.edgesOf(f, b2, st(b2))
+	require.Equal(t, b0, preds[0].blk)
+}
+
+func TestAllocator_Reserve(t *testing.T) {
+	a := _newAllocator(&RegisterInfo{
+		AllocatableRegisters: [NumRegType][]RealReg{RegTypeInt: {1, 2, 3, 4, 5}},
+		CalleeSavedRegisters: NewRegSet(2, 4),
+	})
+	require.Equal(t, []RealReg{1, 2, 3, 4, 5}, a.allRegs[RegTypeInt])
+	require.Equal(t, []RealReg{1, 3, 5, 2, 4}, a.leafRegs[RegTypeInt])
+
+	a.Reserve(NewRegSet(2, 5))
+	require.Equal(t, []RealReg{1, 3, 4}, a.allRegs[RegTypeInt])
+	require.Equal(t, []RealReg{1, 3, 4}, a.leafRegs[RegTypeInt])
+	require.Equal(t, NewRegSet(1, 3, 4), a.allocatableSet)
+
+	a.Reserve(0)
+	require.Equal(t, []RealReg{1, 2, 3, 4, 5}, a.allRegs[RegTypeInt])
+	require.Equal(t, []RealReg{1, 3, 5, 2, 4}, a.leafRegs[RegTypeInt])
+	require.Equal(t, NewRegSet(1, 2, 3, 4, 5), a.allocatableSet)
+}
+
+func TestAllocator_determineCalleeSavedRealRegs(t *testing.T) {
+	realRegToVReg := make([]VReg, 6)
+	for r := range realRegToVReg {
+		realRegToVReg[r] = FromRealReg(RealReg(r), RegTypeInt)
+	}
+	a := _newAllocator(&RegisterInfo{
+		AllocatableRegisters:    [NumRegType][]RealReg{RegTypeInt: {1, 2, 3, 4, 5}},
+		CalleeSavedRegisters:    NewRegSet(2, 3, 4, 5),
+		CalleeSavedArgRegisters: NewRegSet(4, 5),
+		RealRegToVReg:           realRegToVReg,
+	})
+	f := newMockFunction()
+
+	a.state.allocatedRegSet = NewRegSet(1, 2, 4, 5)
+	a.state.writtenRegSet = NewRegSet(5)
+	a.determineCalleeSavedRealRegs(f)
+	require.Equal(t, []VReg{realRegToVReg[2], realRegToVReg[5]}, f.clobbered)
+
+	// A function a throw may resume saves every callee-saved register, written or not.
+	a.releaseCalleeSavedRegs(RealRegInvalid)
+	a.determineCalleeSavedRealRegs(f)
+	require.Equal(t, []VReg{realRegToVReg[2], realRegToVReg[3], realRegToVReg[4], realRegToVReg[5]}, f.clobbered)
+
+	// But not the reserved ones, which the backend keeps: an epilogue restoring one would undo what the
+	// backend set it to for a tail call.
+	a.Reserve(NewRegSet(4, 5))
+	a.determineCalleeSavedRealRegs(f)
+	require.Equal(t, []VReg{realRegToVReg[2], realRegToVReg[3]}, f.clobbered)
 }

@@ -2,6 +2,7 @@ package wasm
 
 import (
 	"cmp"
+	"math"
 	"slices"
 
 	"github.com/samyfodil/wazy/internal/u32"
@@ -114,10 +115,11 @@ func (b *entryCheckBuilder) markUnbounded(idx Index) {
 }
 
 // solve returns, per local function, whether it needs a preemption check on
-// entry, and how much wasm code a call to it runs at most: zero unless that is
-// sure to be short (see entryCheckBuilder) and within PreemptBudget. referenced
-// holds the function indices whose references may be taken.
-func (b *entryCheckBuilder) solve(referenced map[Index]struct{}) (needs []bool, work []uint32) {
+// entry, how much wasm code a call to it runs at most: zero unless that is sure
+// to be short (see entryCheckBuilder) and within PreemptBudget, and, for one
+// checked on entry, how much a call to it runs before it reaches another check.
+// referenced holds the function indices whose references may be taken.
+func (b *entryCheckBuilder) solve(referenced map[Index]struct{}) (needs []bool, work, checked []uint32) {
 	if b.foreign {
 		referenced = nil // no indirect call reaches them unchecked
 	}
@@ -234,7 +236,13 @@ func (b *entryCheckBuilder) solve(referenced map[Index]struct{}) (needs []bool, 
 			}
 		}
 	}
-	return needs[:n], work
+	checked = make([]uint32, n)
+	for v := range checked {
+		if needs[v] {
+			checked[v] = uint32(min(uc[v], math.MaxUint32))
+		}
+	}
+	return needs[:n], work, checked
 }
 
 // breakHubCycles checks on entry the functions of scc, a strongly connected

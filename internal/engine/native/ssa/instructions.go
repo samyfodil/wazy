@@ -49,19 +49,24 @@ type Instruction struct {
 	// pinned marks a float constant LICM moved out of a loop: it is computed once where it now stands,
 	// into a register the loop reads, rather than at each use. See Constant.
 	pinned bool
-	// inlinedCall marks a call made from a copy of a function's body lowered in place of a call to it.
-	// See MarkInlinedCall.
-	inlinedCall bool
+	// inlinedFrames is how many copies of a function's body, each lowered in place of a call to it, a
+	// call is made from. See MarkInlinedCall.
+	inlinedFrames uint8
+	// tailCallsOut marks a call that may return from another module's function. See MarkTailCallsOut.
+	tailCallsOut bool
+	// displacedBase marks an add of a memory's base and a constant. See MarkDisplacedBase.
+	displacedBase bool
 }
 
 // SourceOffset represents the offset of the source of an instruction.
 type SourceOffset int64
 
-const sourceOffsetUnknown = -1
+// SourceOffsetUnknown is a SourceOffset that is not valid: there is none.
+const SourceOffsetUnknown SourceOffset = -1
 
 // Valid returns true if this source offset is valid.
 func (l SourceOffset) Valid() bool {
-	return l != sourceOffsetUnknown
+	return l != SourceOffsetUnknown
 }
 
 func (i *Instruction) annotateSourceOffset(line SourceOffset) {
@@ -104,6 +109,15 @@ func (i *Instruction) MarkMayThrow() {
 	i.mayThrow = true
 }
 
+// MarkDisplacedBase marks this add, of a memory's base and a constant, as the base of accesses that far
+// into the memory, which their own displacement could not reach as cheaply. Unlike other address
+// arithmetic, passLoopInvariantCodeMotionOpt moves it out of a loop, and one copy before the loop serves
+// all the loop's.
+func (i *Instruction) MarkDisplacedBase() *Instruction {
+	i.displacedBase = true
+	return i
+}
+
 // MarkContextLoad marks this load as reading module state, such as a memory's base or length, that
 // nothing changes but a call or a store through the module context pointer. A loop doing neither can
 // load it once before it starts: see passLoopInvariantCodeMotionOpt.
@@ -117,17 +131,31 @@ func (i *Instruction) MayThrow() bool {
 	return i.mayThrow
 }
 
-// MarkInlinedCall marks this call as made from a copy of a function's body the frontend lowered in place
-// of a call to that function. The function holding the call is the one the copy is of, so a backtrace
-// through the call has a frame for the copy, and one for the function: the backend marks such a call
-// where the unwinder sees it.
-func (i *Instruction) MarkInlinedCall() {
-	i.inlinedCall = true
+// MaxInlinedFrames is how deep the frontend lowers copies of a function's body one inside another.
+const MaxInlinedFrames = 2
+
+// MarkInlinedCall marks this call as made from frames copies of a function's body, one inside another,
+// the frontend lowered in place of a call to that function. The function holding the call is the one the
+// copies are of, so a backtrace through the call has a frame for each copy, and one for the function: the
+// backend marks such a call where the unwinder sees it.
+func (i *Instruction) MarkInlinedCall(frames uint8) {
+	i.inlinedFrames = frames
 }
 
-// InlinedCall reports whether MarkInlinedCall was called on this call.
-func (i *Instruction) InlinedCall() bool {
-	return i.inlinedCall
+// InlinedFrames reports what MarkInlinedCall marked this call with, or zero.
+func (i *Instruction) InlinedFrames() uint8 {
+	return i.inlinedFrames
+}
+
+// MarkTailCallsOut marks this direct call as one to a function that may return_call into another module
+// (wasm.Module.FunctionTailCallsOut), so the call can come back with that module's context.
+func (i *Instruction) MarkTailCallsOut() {
+	i.tailCallsOut = true
+}
+
+// TailCallsOut reports whether MarkTailCallsOut was called on this call.
+func (i *Instruction) TailCallsOut() bool {
+	return i.tailCallsOut
 }
 
 // resetInstruction resets this instruction to the initial state.
@@ -139,7 +167,7 @@ func resetInstruction(i *Instruction) {
 	i.rValue = ValueInvalid
 	i.typ = typeInvalid
 	i.vs = ValuesNil
-	i.sourceOffset = sourceOffsetUnknown
+	i.sourceOffset = SourceOffsetUnknown
 }
 
 // InstructionGroupID is assigned to each instruction and represents a group of instructions

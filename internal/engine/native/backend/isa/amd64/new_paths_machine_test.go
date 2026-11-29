@@ -403,9 +403,74 @@ func TestMachine_LowerInstr_exitIfTrueWithCode_sourceOffset(t *testing.T) {
 		require.False(t, strings.Contains(formatEmittedInstructionsInCurrentBlock(m), "exit_sequence"))
 	})
 
-	t.Run("source offset keeps the sequence inline", func(t *testing.T) {
+	t.Run("source offset gets an island of its own", func(t *testing.T) {
 		m := lower(t, ssa.SourceOffset(0x1234))
-		require.Zero(t, len(m.trapIslands))
-		require.True(t, strings.Contains(formatEmittedInstructionsInCurrentBlock(m), "exit_sequence"))
+		require.Equal(t, 1, len(m.trapIslands))
+		require.Equal(t, ssa.SourceOffset(0x1234), m.trapIslands[0].src)
+		require.False(t, strings.Contains(formatEmittedInstructionsInCurrentBlock(m), "exit_sequence"))
 	})
+}
+
+// TestMachine_LowerInstr_Icmp_cmpMemImm covers a single-use load compared with a constant, which
+// compares in memory, and the comparisons that must not.
+func TestMachine_LowerInstr_Icmp_cmpMemImm(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		op    ssa.Opcode
+		typ   ssa.Type
+		imm   uint64
+		cond  ssa.IntegerCmpCond
+		twice bool
+		exp   string
+	}{
+		{name: "byte eq", op: ssa.OpcodeUload8, typ: ssa.TypeI32, imm: 114, cond: ssa.IntegerCmpCondEqual, exp: "cmpb $114, 8(%rax)\nsetz %r100?"},
+		{name: "byte unsigned gt", op: ssa.OpcodeUload8, typ: ssa.TypeI64, imm: 200, cond: ssa.IntegerCmpCondUnsignedGreaterThan, exp: "cmpb $200, 8(%rax)\nsetnbe %r100?"},
+		{name: "byte signed lt", op: ssa.OpcodeUload8, typ: ssa.TypeI32, imm: 5, cond: ssa.IntegerCmpCondSignedLessThan, exp: "cmpl $5, %edx\nsetl %r100?"},
+		{name: "byte against 256", op: ssa.OpcodeUload8, typ: ssa.TypeI32, imm: 256, cond: ssa.IntegerCmpCondEqual, exp: "cmpl $256, %edx\nsetz %r100?"},
+		{name: "i32 signed lt", op: ssa.OpcodeLoad, typ: ssa.TypeI32, imm: 0xffffffff, cond: ssa.IntegerCmpCondSignedLessThan, exp: "cmpl $-1, 8(%rax)\nsetl %r100?"},
+		{name: "i64 eq", op: ssa.OpcodeLoad, typ: ssa.TypeI64, imm: 7, cond: ssa.IntegerCmpCondEqual, exp: "cmpq $7, 8(%rax)\nsetz %r100?"},
+		{name: "i64 against 2^31", op: ssa.OpcodeLoad, typ: ssa.TypeI64, imm: 1 << 31, cond: ssa.IntegerCmpCondEqual, exp: "movabsq $2147483648, %r100?\ncmpq %r100?, %rdx\nsetz %r101?"},
+		{name: "load read twice", op: ssa.OpcodeLoad, typ: ssa.TypeI32, imm: 7, cond: ssa.IntegerCmpCondEqual, twice: true, exp: "cmpl $7, %edx\nsetz %r100?"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, b, m := newSetupWithMockContext()
+			ctx.vRegCounter = 99
+
+			ptr := b.CurrentBlock().AddParam(b, ssa.TypeI64)
+			ctx.vRegMap[ptr] = raxVReg
+			ctx.definitions[ptr] = backend.SSAValueDefinition{V: ptr}
+
+			load := b.AllocateInstruction()
+			if tc.op == ssa.OpcodeLoad {
+				load.AsLoad(ptr, 8, tc.typ)
+			} else {
+				load.AsExtLoad(tc.op, ptr, 8, tc.typ == ssa.TypeI64)
+			}
+			load.Insert(b)
+			x := load.Return()
+			ctx.vRegMap[x] = rdxVReg
+			def := backend.SSAValueDefinition{V: x, Instr: load}
+			if tc.twice {
+				def.RefCount = 2
+			}
+			ctx.definitions[x] = def
+
+			k := b.AllocateInstruction()
+			if tc.typ == ssa.TypeI32 {
+				k.AsIconst32(uint32(tc.imm))
+			} else {
+				k.AsIconst64(tc.imm)
+			}
+			k.Insert(b)
+			y := k.Return()
+			ctx.definitions[y] = backend.SSAValueDefinition{V: y, Instr: k}
+
+			icmp := b.AllocateInstruction().AsIcmp(x, y, tc.cond).Insert(b)
+			ctx.vRegMap[icmp.Return()] = rcxVReg
+			m.LowerInstr(icmp)
+
+			got := strings.Split(formatEmittedInstructionsInCurrentBlock(m), "\n")
+			require.Equal(t, tc.exp, strings.Join(got[:len(got)-1], "\n"))
+		})
+	}
 }

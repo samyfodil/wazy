@@ -23,10 +23,15 @@ func TestContextCancel(t *testing.T) {
 		configs["compiler"] = wazy.NewRuntimeConfigCompiler
 	}
 	shapes := map[string]func() (*wasm.Module, api.CoreFeatures){
-		"tight":    loopYieldShapes["tight"],
-		"counted":  loopYieldShapes["counted"],
-		"calltree": loopYieldShapes["calltree"],
-		"tailcall": loopYieldShapes["tailcall"],
+		"tight":   loopYieldShapes["tight"],
+		"counted": loopYieldShapes["counted"],
+		// No counter, so these count down to their checks.
+		"call":         loopYieldShapes["call"],
+		"chase":        loopYieldShapes["chase"],
+		"scramble":     loopYieldShapes["scramble"],
+		"scramblelong": loopYieldShapes["scramblelong"],
+		"calltree":     loopYieldShapes["calltree"],
+		"tailcall":     loopYieldShapes["tailcall"],
 		// (loop call $host br 0): returns to Go on every iteration, where Go code
 		// can serve a preemption request before compiled code sees it.
 		"hostcall": func() (*wasm.Module, api.CoreFeatures) {

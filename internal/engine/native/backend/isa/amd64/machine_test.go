@@ -303,6 +303,35 @@ L2:
 `, m.Format())
 }
 
+// A trap whose source offset is tracked branches to an island of its own, so that its address maps back
+// to it; the others share one per exit code.
+func TestMachine_lowerExitIfTrueWithCodeShared(t *testing.T) {
+	ctx, b, m := newSetupWithMockContext()
+	m.nextLabel = 1
+	p := b.CurrentBlock().AddParam(b, ssa.TypeI32)
+	ctx.vRegMap[p] = raxVReg
+	for _, src := range []ssa.SourceOffset{10, 20, ssa.SourceOffsetUnknown, ssa.SourceOffsetUnknown} {
+		m.lowerExitIfTrueWithCodeShared(p, nativeapi.ExitCodeUnreachable, src)
+	}
+	m.FlushPendingInstructions()
+	m.rootInstr = m.perBlockHead
+	require.Equal(t, `
+	testl %eax, %eax
+	jnz L1
+	testl %eax, %eax
+	jnz L2
+	testl %eax, %eax
+	jnz L3
+	testl %eax, %eax
+	jnz L3
+`, m.Format())
+	require.Equal(t, []trapIsland{
+		{code: nativeapi.ExitCodeUnreachable, l: 1, src: 10},
+		{code: nativeapi.ExitCodeUnreachable, l: 2, src: 20},
+		{code: nativeapi.ExitCodeUnreachable, l: 3, src: ssa.SourceOffsetUnknown},
+	}, m.trapIslands)
+}
+
 // A yield, keeping 32 bytes below the frame, leaves a function that makes no call
 // a leaf, whose stack check can go; in one with the reserved context slot, it
 // reloads the execution context from there.
@@ -560,5 +589,112 @@ L2:
 			m.rootInstr = m.perBlockHead
 			require.Equal(t, tc.exp, m.Format())
 		})
+	}
+}
+
+// A branch on an add of a constant right before it takes the flag the add sets; one with anything in
+// between, or an add that is not of a constant that fits, tests the sum as usual.
+func Test_machine_lowerAddConstToFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		typ     ssa.Type
+		konst   uint64
+		noConst bool
+		apart   bool
+		exp     string
+	}{
+		{
+			name: "i32 countdown", typ: ssa.TypeI32, konst: 0xffffffff,
+			exp: `
+	movq %rax, %r1?
+	add $-1, %r1d?
+	movq %r1?, %rdx
+`,
+		},
+		{
+			name: "i64", typ: ssa.TypeI64, konst: 2,
+			exp: `
+	movq %rax, %r1?
+	add $2, %r1?
+	movq %r1?, %rdx
+`,
+		},
+		{name: "i64 constant too wide", typ: ssa.TypeI64, konst: 1 << 40},
+		{name: "not a constant", typ: ssa.TypeI32, noConst: true},
+		{name: "not right before the branch", typ: ssa.TypeI32, konst: 1, apart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, b, m := newSetupWithMockContext()
+			x := b.CurrentBlock().AddParam(b, tc.typ)
+			ctx.vRegMap[x] = raxVReg
+			ctx.typeOf[raxVReg.ID()] = tc.typ
+			var y ssa.Value
+			if tc.noConst {
+				y = b.CurrentBlock().AddParam(b, tc.typ)
+			} else {
+				c := b.AllocateInstruction()
+				if tc.typ == ssa.TypeI32 {
+					c.AsIconst32(uint32(tc.konst))
+				} else {
+					c.AsIconst64(tc.konst)
+				}
+				b.InsertInstruction(c)
+				y = c.Return()
+				ctx.definitions[y] = backend.SSAValueDefinition{Instr: c}
+			}
+			ctx.vRegMap[y] = rcxVReg
+			add := b.AllocateInstruction().AsIadd(x, y)
+			b.InsertInstruction(add)
+			sum := add.Return()
+			ctx.vRegMap[sum] = rdxVReg
+			ctx.definitions[sum] = backend.SSAValueDefinition{Instr: add}
+			if tc.apart {
+				b.InsertInstruction(b.AllocateInstruction().AsIconst32(0))
+			}
+			br := b.AllocateInstruction()
+			br.AsBrz(sum, ssa.ValuesNil, b.AllocateBasicBlock())
+			b.InsertInstruction(br)
+
+			ok := m.lowerAddConstToFlag(ctx.definitions[sum], br)
+			require.Equal(t, tc.exp != "", ok)
+			require.Equal(t, ok, add.Lowered())
+			if ok {
+				m.FlushPendingInstructions()
+				m.rootInstr = m.perBlockHead
+				require.Equal(t, tc.exp, m.Format())
+			}
+		})
+	}
+}
+
+func TestMachine_threadJump(t *testing.T) {
+	_, b, m := newSetupWithMockContext()
+	block := func(l label, body ...*instruction) {
+		pos := m.labelPositionPool.GetOrAllocate(int(l))
+		pos.sb = b.AllocateBasicBlock()
+		pos.begin = m.allocateInstr().asNop0WithLabel(l)
+		cur := pos.begin
+		for _, i := range body {
+			cur = linkInstr(cur, i)
+		}
+		pos.end = cur
+	}
+	jmp := func(l label) *instruction { return m.allocateInstr().asJmp(newOperandLabel(l)) }
+	block(1, jmp(2))
+	block(2, jmp(3))
+	block(3, m.allocateInstr().asRet())
+	block(4, jmp(4))
+	block(5, m.allocateInstr().asJmp(newOperandReg(raxVReg)))
+	block(6)
+	for l := label(10); l < 15; l++ {
+		block(l, jmp(l+1))
+	}
+	block(15, m.allocateInstr().asRet())
+	m.labelPositionPool.GetOrAllocate(20)
+
+	for _, tc := range []struct{ from, to label }{
+		{1, 3}, {2, 3}, {3, 3}, {4, 4}, {5, 5}, {6, 6}, {10, 14}, {20, 20}, {30, 30}, {labelReturn, labelReturn},
+	} {
+		require.Equal(t, tc.to, m.threadJump(tc.from), tc.from)
 	}
 }
