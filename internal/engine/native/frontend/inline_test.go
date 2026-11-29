@@ -60,8 +60,10 @@ func Test_inlinableBody(t *testing.T) {
 		{name: "too large for a leaf", body: append(bytes.Repeat([]byte{wasm.OpcodeDrop}, inlineLeafMaxBody), wasm.OpcodeEnd)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.ok, inlinableBody(tc.body, inlineLeafMaxBody, false, 0))
-			require.Equal(t, tc.control, inlinableBody(tc.body, inlineSelfMaxBody, true, 1))
+			ok, _ := inlinableBody(tc.body, inlineLeafMaxBody, false, 0, 0)
+			require.Equal(t, tc.ok, ok)
+			ok, _ = inlinableBody(tc.body, inlineSelfMaxBody, true, 1, 0)
+			require.Equal(t, tc.control, ok)
 		})
 	}
 }

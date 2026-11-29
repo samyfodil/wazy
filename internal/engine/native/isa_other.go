@@ -11,7 +11,7 @@ func newMachine() backend.Machine {
 	panic("unsupported architecture")
 }
 
-func inlinedCallAt(uintptr) bool { return false }
+func inlinedFramesAt(uintptr) int { return 0 }
 
 // unwindStack is a function to unwind the stack, and appends return addresses to `returnAddresses` slice.
 // The implementation must be aligned with the ABI/Calling convention.

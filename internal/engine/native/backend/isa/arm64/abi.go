@@ -314,7 +314,7 @@ func (m *machine) lowerCall(si *ssa.Instruction) {
 		call := m.allocateInstr()
 		call.asCall(directCallee, calleeABI)
 		call.mayThrow = si.MayThrow()
-		call.inlinedCall = si.InlinedCall()
+		call.inlinedFrames = si.InlinedFrames()
 		m.insert(call)
 	} else {
 		ptr := m.compiler.VRegOf(indirectCalleePtr)

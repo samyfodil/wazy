@@ -5,6 +5,7 @@ import (
 	"unsafe"
 
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
+	"github.com/samyfodil/wazy/internal/engine/native/ssa"
 	"github.com/samyfodil/wazy/internal/wasmdebug"
 )
 
@@ -140,14 +141,24 @@ func GoCallStackView(stackPointerBeforeGoCall *uint64) []uint64 {
 }
 
 // InlinedCallMarker follows, where it returns to, a call from a copy of a function's body lowered in
-// place of a call to it: orr xzr, x19, x23, lsl #42, which writes nothing and nothing else emits. See
-// ssa.Instruction.MarkInlinedCall.
+// place of a call to it: orr xzr, x19, x23, lsl #42, which writes nothing and nothing else emits. A call
+// from a copy inside a copy shifts by 43, and so on. See ssa.Instruction.MarkInlinedCall.
 const InlinedCallMarker = 0xaa17aa7f
 
-// InlinedCallAt reports whether the call returning to retAddr is from such a copy.
-func InlinedCallAt(retAddr uintptr) bool {
+func inlinedCallMarker(frames uint8) uint32 {
+	return InlinedCallMarker + uint32(frames-1)<<10
+}
+
+// InlinedFramesAt returns how many copies the call returning to retAddr is made from.
+func InlinedFramesAt(retAddr uintptr) int {
 	var code []byte // Read as the stack is.
 	hdr := (*sliceHeader)(unsafe.Pointer(&code))
 	hdr.Data, hdr.Len, hdr.Cap = retAddr, 4, 4
-	return binary.LittleEndian.Uint32(code) == InlinedCallMarker
+	w := binary.LittleEndian.Uint32(code)
+	for f := uint8(1); f <= ssa.MaxInlinedFrames; f++ {
+		if w == inlinedCallMarker(f) {
+			return int(f)
+		}
+	}
+	return 0
 }

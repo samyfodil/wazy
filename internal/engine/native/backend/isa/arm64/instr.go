@@ -32,8 +32,8 @@ type (
 		// mayThrow is set on a call a caught exception resumes after; see
 		// ClobbersAllRegisters.
 		mayThrow bool
-		// inlinedCall is set on a call from a copy of a function's body; see InlinedCallMarker.
-		inlinedCall bool
+		// inlinedFrames is set on a call from copies of a function's body; see InlinedCallMarker.
+		inlinedFrames uint8
 		// threadLabel is threadJumps' scratch: one more than the label the instruction begins.
 		threadLabel uint32
 	}
@@ -1663,8 +1663,8 @@ func (i *instruction) String() (str string) {
 		str = fmt.Sprintf("mrs %s fpsr", formatVRegSized(i.rd, 64))
 	case call:
 		str = fmt.Sprintf("bl %s", ssa.FuncRef(i.u1))
-		if i.inlinedCall {
-			str += "; orr xzr, x19, x23, lsl #42"
+		if i.inlinedFrames != 0 {
+			str += fmt.Sprintf("; orr xzr, x19, x23, lsl #%d", 41+i.inlinedFrames)
 		}
 	case callInd:
 		str = fmt.Sprintf("bl %s", formatVRegSized(i.rn.nr(), 64))
@@ -2840,7 +2840,7 @@ const exitSequenceSize = 6 * 4 // 6 instructions as in encodeExitSequence.
 func (i *instruction) size() int64 {
 	switch i.kind {
 	case call:
-		if i.inlinedCall {
+		if i.inlinedFrames != 0 {
 			return 8
 		}
 		return 4

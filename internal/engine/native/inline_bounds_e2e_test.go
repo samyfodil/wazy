@@ -45,7 +45,8 @@ func TestInlinedSelfCallBoundsE2E(t *testing.T) {
 				t.Run(fmt.Sprintf("%d/%d/%d", p, q, a), func(t *testing.T) {
 					var results [2][]uint64
 					var errs [2]error
-					for k, cfg := range []wazy.RuntimeConfig{wazy.NewRuntimeConfigCompiler(), wazy.NewRuntimeConfigInterpreter()} {
+					// Without tiering: the optimizer inlines, the fast compiler does not.
+					for k, cfg := range []wazy.RuntimeConfig{wazy.NewRuntimeConfigCompiler().WithTiering(false), wazy.NewRuntimeConfigInterpreter()} {
 						r := wazy.NewRuntimeWithConfig(ctx, cfg)
 						inst, err := r.Instantiate(ctx, bin)
 						require.NoError(t, err)

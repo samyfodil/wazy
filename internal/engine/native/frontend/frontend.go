@@ -144,16 +144,21 @@ type Compiler struct {
 	osrLoop   int
 	osrEntry  ssa.BasicBlock
 	loopsSeen int
-	// inlinedCallee is one more than the local index of the function inlineLeaf or inlineSelf is
-	// lowering, and zero outside one. See memoryOutOfBoundsCode.
+	// inlinedCallee is one more than the local index of the innermost function inlineLeaf or inlineSelf
+	// is lowering, and zero outside one. See memoryOutOfBoundsCode.
 	inlinedCallee uint32
 	// inlineBase is, while inlineSelf lowers the function's body in place of a call to itself, how many
-	// control frames there are with the body's own; a return in it branches to that frame.
+	// control frames there are with the innermost copy's own; a return in it branches to that frame.
 	inlineBase int
+	// selfDepth is how many copies inlineSelf is lowering, one inside another, and selfInlineDepth how
+	// many isInlinableSelf lets it.
+	selfDepth, selfInlineDepth int
 	// selfInlinable caches isInlinableSelf's verdict on the body of the function being compiled.
 	selfInlinable byte
-	// inlineResults is the block type of the frame inlineSelf lowers the body in.
-	inlineResults wasm.FunctionType
+	// inlineResults is the block type of the frame inlineSelf lowers each copy in, and selfLocals the
+	// variables of each copy's locals.
+	inlineResults [ssa.MaxInlinedFrames]wasm.FunctionType
+	selfLocals    [ssa.MaxInlinedFrames][]ssa.Variable
 	// vecSum is the vector sum being lowered, and where to look for the next.
 	vecSum vecSum
 	// vecPlanner plans each loop for lowerVecMap, and popcountSim reads each for popcountLoop. They
@@ -263,6 +268,7 @@ func (c *Compiler) scratch() Compiler {
 		knownSafeBoundsSet:                c.knownSafeBoundsSet,
 		wideMulTerms:                      c.wideMulTerms[:0],
 		inlineLocals:                      c.inlineLocals[:0],
+		selfLocals:                        c.selfLocals,
 		vecSum:                            vecSum{cands: c.vecSum.cands[:0], sim: c.vecSum.sim, run: c.vecSum.run},
 		vecPlanner:                        c.vecPlanner,
 		popcountSim:                       c.popcountSim,

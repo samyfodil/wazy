@@ -41,8 +41,8 @@ func (i *instruction) encode(m *machine) {
 		// We still don't know the exact address of the function to call, so we emit a placeholder.
 		c.AddRelocationInfo(i.callFuncRef(), false)
 		c.Emit4Bytes(encodeUnconditionalBranch(true, 0)) // 0 = placeholder
-		if i.inlinedCall {
-			c.Emit4Bytes(InlinedCallMarker)
+		if i.inlinedFrames != 0 {
+			c.Emit4Bytes(inlinedCallMarker(i.inlinedFrames))
 		}
 	case callInd:
 		c.Emit4Bytes(encodeUnconditionalBranchReg(regNumberInEncoding[i.rn.realReg()], true))

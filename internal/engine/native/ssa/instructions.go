@@ -49,9 +49,9 @@ type Instruction struct {
 	// pinned marks a float constant LICM moved out of a loop: it is computed once where it now stands,
 	// into a register the loop reads, rather than at each use. See Constant.
 	pinned bool
-	// inlinedCall marks a call made from a copy of a function's body lowered in place of a call to it.
-	// See MarkInlinedCall.
-	inlinedCall bool
+	// inlinedFrames is how many copies of a function's body, each lowered in place of a call to it, a
+	// call is made from. See MarkInlinedCall.
+	inlinedFrames uint8
 	// tailCallsOut marks a call that may return from another module's function. See MarkTailCallsOut.
 	tailCallsOut bool
 	// displacedBase marks an add of a memory's base and a constant. See MarkDisplacedBase.
@@ -131,17 +131,20 @@ func (i *Instruction) MayThrow() bool {
 	return i.mayThrow
 }
 
-// MarkInlinedCall marks this call as made from a copy of a function's body the frontend lowered in place
-// of a call to that function. The function holding the call is the one the copy is of, so a backtrace
-// through the call has a frame for the copy, and one for the function: the backend marks such a call
-// where the unwinder sees it.
-func (i *Instruction) MarkInlinedCall() {
-	i.inlinedCall = true
+// MaxInlinedFrames is how deep the frontend lowers copies of a function's body one inside another.
+const MaxInlinedFrames = 2
+
+// MarkInlinedCall marks this call as made from frames copies of a function's body, one inside another,
+// the frontend lowered in place of a call to that function. The function holding the call is the one the
+// copies are of, so a backtrace through the call has a frame for each copy, and one for the function: the
+// backend marks such a call where the unwinder sees it.
+func (i *Instruction) MarkInlinedCall(frames uint8) {
+	i.inlinedFrames = frames
 }
 
-// InlinedCall reports whether MarkInlinedCall was called on this call.
-func (i *Instruction) InlinedCall() bool {
-	return i.inlinedCall
+// InlinedFrames reports what MarkInlinedCall marked this call with, or zero.
+func (i *Instruction) InlinedFrames() uint8 {
+	return i.inlinedFrames
 }
 
 // MarkTailCallsOut marks this direct call as one to a function that may return_call into another module

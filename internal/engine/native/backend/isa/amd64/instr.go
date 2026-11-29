@@ -22,6 +22,8 @@ type instruction struct {
 	threadLabel uint32
 	// vecProg is a vecMap's program.
 	vecProg *ssa.VecProgram
+	// inlinedFrames is set on a call from copies of a function's body; see InlinedCallMarker.
+	inlinedFrames uint8
 }
 
 // IsCall implements regalloc.Instr.
@@ -265,8 +267,8 @@ func (i *instruction) String() string {
 	case ud2:
 		return "ud2"
 	case call:
-		if i.b1 {
-			return fmt.Sprintf("call %s; nopl %#x(%%rax)", ssa.FuncRef(i.u1), InlinedCallMarker)
+		if i.inlinedFrames != 0 {
+			return fmt.Sprintf("call %s; nopl %#x(%%rax)", ssa.FuncRef(i.u1), inlinedCallMarker(i.inlinedFrames))
 		}
 		return fmt.Sprintf("call %s", ssa.FuncRef(i.u1))
 	case callIndirect:

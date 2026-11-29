@@ -12,10 +12,10 @@ func newMachine() backend.Machine {
 	return amd64.NewBackend()
 }
 
-// inlinedCallAt reports whether the call returning to retAddr is from a copy of the body of the function
-// holding it, which has its own frame in a backtrace.
-func inlinedCallAt(retAddr uintptr) bool {
-	return amd64.InlinedCallAt(retAddr)
+// inlinedFramesAt returns how many copies of the body of the function holding it the call returning to
+// retAddr is made from, each of which has its own frame in a backtrace.
+func inlinedFramesAt(retAddr uintptr) int {
+	return amd64.InlinedFramesAt(retAddr)
 }
 
 // unwindStack is a function to unwind the stack, and appends return addresses to `returnAddresses` slice.

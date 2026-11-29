@@ -5,6 +5,7 @@ import (
 	"unsafe"
 
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
+	"github.com/samyfodil/wazy/internal/engine/native/ssa"
 	"github.com/samyfodil/wazy/internal/wasmdebug"
 )
 
@@ -168,12 +169,26 @@ func AdjustClonedStack(oldRsp, oldTop, rsp, rbp, top uintptr) {
 }
 
 // InlinedCallMarker is the displacement of the nop that follows a call from a copy of a function's body
-// lowered in place of a call to it, which no other nop has: see ssa.Instruction.MarkInlinedCall.
+// lowered in place of a call to it, which no other nop has: see ssa.Instruction.MarkInlinedCall. A call
+// from a copy inside a copy has the next one, and so on.
 const InlinedCallMarker = 0x7c11ed1c
 
-// InlinedCallAt reports whether the call returning to retAddr is from such a copy.
+func inlinedCallMarker(frames uint8) uint32 {
+	return InlinedCallMarker + uint32(frames-1)
+}
+
+// InlinedFramesAt returns how many copies the call returning to retAddr is made from.
 // It reads no further than the instruction there: one that starts 0F 1F 80 is seven bytes long.
-func InlinedCallAt(retAddr uintptr) bool {
+func InlinedFramesAt(retAddr uintptr) int {
 	b := stackView(retAddr, retAddr+7) // Code, not stack, but read the same way.
-	return b[0] == 0x0f && b[1] == 0x1f && b[2] == 0x80 && binary.LittleEndian.Uint32(b[3:]) == InlinedCallMarker
+	if b[0] != 0x0f || b[1] != 0x1f || b[2] != 0x80 {
+		return 0
+	}
+	d := binary.LittleEndian.Uint32(b[3:])
+	for f := uint8(1); f <= ssa.MaxInlinedFrames; f++ {
+		if d == inlinedCallMarker(f) {
+			return int(f)
+		}
+	}
+	return 0
 }

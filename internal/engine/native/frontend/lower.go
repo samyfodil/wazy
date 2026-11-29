@@ -4341,8 +4341,8 @@ func (c *Compiler) lowerCall(fnIndex uint32) {
 	} else {
 		call.AsCall(ssa.FuncRef(funcRefOrPtrValue), sig, args)
 	}
-	if c.inlineBase > 0 {
-		call.MarkInlinedCall()
+	if c.selfDepth > 0 {
+		call.MarkInlinedCall(uint8(c.selfDepth))
 	}
 	if !isIndirect && c.tailCallsOut(fnIndex) {
 		call.MarkTailCallsOut()

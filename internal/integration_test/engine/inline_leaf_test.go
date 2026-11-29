@@ -56,7 +56,8 @@ func TestInlineLeaf(t *testing.T) {
 		{name: "load_via_far_leaf", params: []uint64{65533}},
 	} {
 		want := run(wazy.NewRuntimeConfigInterpreter(), tc.name, tc.params...)
-		got := run(wazy.NewRuntimeConfigCompiler(), tc.name, tc.params...)
+		// Without tiering: the optimizer inlines, the fast compiler does not.
+		got := run(wazy.NewRuntimeConfigCompiler().WithTiering(false), tc.name, tc.params...)
 		require.Equal(t, want, got, "%s%v", tc.name, tc.params)
 	}
 }

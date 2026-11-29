@@ -2441,7 +2441,7 @@ func (m *machine) lowerCall(si *ssa.Instruction) {
 	if isDirectCall {
 		call := m.allocateInstr().asCall(directCallee, calleeABI)
 		call.mayThrow = si.MayThrow()
-		call.b1 = si.InlinedCall()
+		call.inlinedFrames = si.InlinedFrames()
 		m.insert(call)
 	} else {
 		callInd := m.allocateInstr().asCallIndirect(m.calleePtrOperand(indirectCalleePtr, saved), calleeABI)
