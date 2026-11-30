@@ -36,7 +36,11 @@ func compilerPlatformSupports(features api.CoreFeatures) bool {
 			return true
 		}
 		fallthrough
-	case "dragonfly", "solaris", "illumos":
+	// OpenBSD needs JIT code to run on MAP_STACK memory (see MakeStack), and
+	// never enforces branch-target CFI on a Go process: the Go linker marks
+	// every binary PT_OPENBSD_NOBTCFI, so JIT code needs no ENDBR64 or BTI
+	// landing pads. Only amd64 runs in CI there.
+	case "dragonfly", "solaris", "illumos", "openbsd":
 		return runtime.GOARCH == "amd64" && amd64CompilerSupports(CpuFeatures)
 	default:
 		return false

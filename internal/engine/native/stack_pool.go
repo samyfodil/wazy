@@ -115,7 +115,10 @@ func stackPoolClassForRelease(n int) int {
 // allocate on every single release (a slice header doesn't fit in the
 // interface's single data word), defeating a good chunk of the point.
 func (e *engine) acquireStack(n int) (buf []byte, boxed *[]byte) {
-	class := stackPoolClassForAcquire(n)
+	// The class is chosen by the size MakeStack really returns, which is what
+	// releaseStack files the buffer under: on OpenBSD a 10 KiB request gets
+	// 40 KiB, and choosing class 0 for it would never find it again.
+	class := stackPoolClassForAcquire(platform.StackSize(n))
 	if class < 0 {
 		return platform.MakeStack(n), nil
 	}

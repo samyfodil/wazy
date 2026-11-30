@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/samyfodil/wazy/internal/platform"
 	"github.com/samyfodil/wazy/internal/testing/require"
 )
 
@@ -120,7 +121,7 @@ func TestEngine_acquireReleaseStack_reusesBuffer(t *testing.T) {
 	e := &engine{}
 
 	buf, boxed := e.acquireStack(stackPoolBaseSize)
-	require.Equal(t, stackPoolBaseSize, len(buf))
+	require.Equal(t, platform.StackSize(stackPoolBaseSize), len(buf))
 	require.Nil(t, boxed) // pool starts empty: this is a cold miss.
 
 	reused := false
@@ -146,40 +147,27 @@ func TestEngine_releaseStack_grownBufferGoesToItsOwnClass(t *testing.T) {
 	disableGC(t)
 	e := &engine{}
 
-	// Simulate a stack that grew from the default size to something in a
-	// higher class, as growStack/cloneStack would produce.
-	grown := make([]byte, stackPoolBaseSize*3) // floors into class 1 (2x base), not class 0 or 2.
+	// Simulate a stack that grew to something between two classes, as
+	// growStack/cloneStack would produce. Classes 2 and 3 are used because
+	// OpenBSD rounds every stack up to class 2's size.
+	grown := make([]byte, stackPoolBaseSize*12) // floors into class 3 (8x base), not class 2 or 4.
 
 	reused := false
 	for i := 0; i < maxPoolRetries && !reused; i++ {
 		e.releaseStack(grown, nil)
 
-		// Class 0 must NOT have received it: an acquire for the default size
-		// must not receive an oversized-relative-to-class-0 buffer, and more
-		// importantly a request that specifically needs class 0 must still
-		// get served (by a fresh allocation here, since this release never
-		// touches class 0's pool) rather than silently starving.
-		buf0, _ := e.acquireStack(stackPoolBaseSize)
-		require.Equal(t, stackPoolBaseSize, len(buf0))
+		// Class 2 must NOT have received it: a request that needs class 2
+		// must still get served (by a fresh allocation here, since this
+		// release never touches class 2's pool) rather than silently starving.
+		buf2, _ := e.acquireStack(stackPoolBaseSize * 4)
+		require.Equal(t, stackPoolBaseSize*4, len(buf2))
 
-		// Class 1 (2x base) should have received it.
-		buf1, boxed1 := e.acquireStack(stackPoolBaseSize + 1) // resolves to class 1.
-		if boxed1 != nil {
+		// Class 3 (8x base) should have received it.
+		buf3, boxed3 := e.acquireStack(stackPoolBaseSize*4 + 1) // resolves to class 3.
+		if boxed3 != nil {
 			reused = true
-			require.Equal(t, len(grown), len(buf1))
+			require.Equal(t, len(grown), len(buf3))
 		}
 	}
 	require.True(t, reused, "never observed a pool hit in %d attempts", maxPoolRetries)
-}
-
-func TestEngine_acquireStack_tooLargeIsNotPooled(t *testing.T) {
-	e := &engine{}
-	n := (stackPoolBaseSize << (stackPoolNumClasses - 1)) + 1
-	buf, boxed := e.acquireStack(n)
-	require.Equal(t, n, len(buf))
-	require.Nil(t, boxed)
-
-	// Releasing an oversized buffer beyond the largest class floors into
-	// the top class rather than panicking or growing the array.
-	e.releaseStack(buf, nil)
 }

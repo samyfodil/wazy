@@ -8,3 +8,8 @@ package platform
 func MakeStack(n int) []byte {
 	return make([]byte, n)
 }
+
+// StackSize is the length of the buffer MakeStack(n) returns.
+func StackSize(n int) int {
+	return n
+}
