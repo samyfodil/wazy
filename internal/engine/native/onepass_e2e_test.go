@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/samyfodil/wazy"
+	"github.com/samyfodil/wazy/api"
 	"github.com/samyfodil/wazy/internal/engine/native"
 	"github.com/samyfodil/wazy/internal/leb128"
 	"github.com/samyfodil/wazy/internal/testing/binaryencoding"
@@ -703,4 +704,115 @@ func TestOnePassZeroBeforeImmediate(t *testing.T) {
 			require.Equal(t, tc.want, res[0])
 		})
 	}
+}
+
+// TestOnePassImportedMemory runs one-pass code on a memory another module exports: its accesses, size and
+// growth, and the memory growing under it, by memory.grow and by a call that grows it, so that its base
+// and length are reloaded from the memory's instance.
+func TestOnePassImportedMemory(t *testing.T) {
+	restore, ok := native.SetTierUpForTest(1 << 40)
+	if !ok {
+		t.Skip("no one-pass compiler on this architecture")
+	}
+	defer restore()
+
+	i32, i64 := wasm.ValueTypeI32, wasm.ValueTypeI64
+	ctx := context.Background()
+	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	defer r.Close(ctx)
+	env, err := r.InstantiateWithConfig(ctx, binaryencoding.EncodeModule(&wasm.Module{
+		MemorySection: []wasm.Memory{{Min: 1, Max: 4, IsMaxEncoded: true}},
+		ExportSection: []wasm.Export{{Name: "memory", Type: wasm.ExternTypeMemory, Index: 0}},
+	}), wazy.NewModuleConfig().WithName("env"))
+	require.NoError(t, err)
+	mem := env.Memory()
+	_, err = r.NewHostModuleBuilder("host").NewFunctionBuilder().
+		WithGoFunction(api.GoFunc(func(context.Context, []uint64) { mem.Grow(1) }), nil, nil).Export("grow").
+		Instantiate(ctx)
+	require.NoError(t, err)
+
+	const pageEnd = 65536
+	loadAfterGrowCall := []byte{
+		wasm.OpcodeLocalGet, 0, wasm.OpcodeI64Load, 3, 0, wasm.OpcodeDrop, wasm.OpcodeCall, 0,
+		wasm.OpcodeLocalGet, 1, wasm.OpcodeI64Load, 3, 0, wasm.OpcodeEnd,
+	}
+	before := func() int64 { taken, _ := native.OnePassStats(); return taken }()
+	_, declinedBefore := native.OnePassStats()
+	mod, err := r.Instantiate(ctx, binaryencoding.EncodeModule(&wasm.Module{
+		TypeSection: []wasm.FunctionType{
+			{Params: []wasm.ValueType{i32, i64}},
+			{Params: []wasm.ValueType{i32}, Results: []wasm.ValueType{i64}},
+			{Results: []wasm.ValueType{i32}},
+			{Params: []wasm.ValueType{i32}, Results: []wasm.ValueType{i32}},
+			{},
+			{Params: []wasm.ValueType{i32, i32}, Results: []wasm.ValueType{i64}},
+		},
+		ImportSection: []wasm.Import{
+			{Module: "host", Name: "grow", Type: wasm.ExternTypeFunc, DescFunc: 4},
+			{Module: "env", Name: "memory", Type: wasm.ExternTypeMemory, DescMem: &wasm.Memory{Min: 1, Max: 4, IsMaxEncoded: true}},
+		},
+		ImportFunctionCount: 1,
+		ImportMemoryCount:   1,
+		FunctionSection:     []wasm.Index{0, 1, 2, 3, 5},
+		CodeSection: []wasm.Code{
+			{Body: []byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeLocalGet, 1, wasm.OpcodeI64Store, 3, 0, wasm.OpcodeEnd}},
+			{Body: []byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeI64Load, 3, 0, wasm.OpcodeEnd}},
+			{Body: []byte{wasm.OpcodeMemorySize, 0, wasm.OpcodeEnd}},
+			{Body: []byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeMemoryGrow, 0, wasm.OpcodeEnd}},
+			{Body: loadAfterGrowCall},
+		},
+		ExportSection: []wasm.Export{
+			{Name: "store", Type: wasm.ExternTypeFunc, Index: 1},
+			{Name: "load", Type: wasm.ExternTypeFunc, Index: 2},
+			{Name: "size", Type: wasm.ExternTypeFunc, Index: 3},
+			{Name: "grow", Type: wasm.ExternTypeFunc, Index: 4},
+			{Name: "loadAfterGrowCall", Type: wasm.ExternTypeFunc, Index: 5},
+		},
+	}))
+	require.NoError(t, err)
+	taken, declined := native.OnePassStats()
+	require.Equal(t, int64(5), taken-before)
+	require.Equal(t, declinedBefore, declined)
+
+	call := func(name string, args ...uint64) (uint64, error) {
+		res, err := mod.ExportedFunction(name).Call(ctx, args...)
+		if err != nil || len(res) == 0 {
+			return 0, err
+		}
+		return res[0], nil
+	}
+	oob := func(name string, args ...uint64) {
+		_, err := call(name, args...)
+		require.Error(t, err, "%s %v", name, args)
+		require.Contains(t, err.Error(), "out of bounds memory access")
+	}
+	returns := func(name string, want uint64, args ...uint64) {
+		got, err := call(name, args...)
+		require.NoError(t, err, "%s %v", name, args)
+		require.Equal(t, want, got, "%s %v", name, args)
+	}
+
+	_, err = call("store", 8, 0x1122334455667788)
+	require.NoError(t, err)
+	returns("load", 0x1122334455667788, 8)
+	v, _ := mem.ReadUint64Le(8)
+	require.Equal(t, uint64(0x1122334455667788), v)
+	returns("size", 1)
+	oob("load", pageEnd-4)
+
+	returns("grow", 1, 1)
+	returns("size", 2)
+	_, err = call("store", pageEnd, 42)
+	require.NoError(t, err)
+	returns("load", 42, pageEnd)
+	oob("load", 2*pageEnd-4)
+
+	mem.Grow(1)
+	returns("size", 3)
+	returns("load", 0, 2*pageEnd)
+
+	// The second load is past the end until the call grows the memory.
+	returns("loadAfterGrowCall", 0, 8, 3*pageEnd+8)
+	returns("size", 4)
+	oob("loadAfterGrowCall", 0, 4*pageEnd)
 }
