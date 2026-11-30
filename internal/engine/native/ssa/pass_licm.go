@@ -43,6 +43,7 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 	defBlk := b.licmDefBlk()
 	clobbers := b.licmContextClobbers(loopOf)
 	floatConsts, intConsts := make(map[*basicBlock]int), make(map[*basicBlock]int)
+	extends := extendsBefore{b: b, at: make(map[extendKey]*Instruction), scanned: make(map[*basicBlock]bool)}
 	// How many blocks each loop has, its inner loops' outside them.
 	loopBlocks := make(map[*basicBlock]int)
 	for _, blk := range b.reversePostOrderedBasicBlocks {
@@ -109,6 +110,13 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 				if same := target.contextLoadLike(cur); same != nil {
 					// Every block of a loop reloads a memory's base, since none of them is on a linear
 					// path from the one before the loop; one load before the loop serves them all.
+					b.alias(cur.rValue, same.rValue)
+					defBlk[cur.rValue.ID()] = target
+					cur = next
+					continue
+				}
+				if same := extends.like(target, cur); same != nil {
+					// Every block of a loop wrapping or extending one value hoists a copy of its own.
 					b.alias(cur.rValue, same.rValue)
 					defBlk[cur.rValue.ID()] = target
 					cur = next
@@ -450,6 +458,50 @@ func (b *builder) limitLike(blk *basicBlock, sub *Instruction) *Instruction {
 			return cur
 		}
 	}
+	return nil
+}
+
+// extendsBefore finds, for a wrap or extension moving into a block, one of the same value already there.
+type extendsBefore struct {
+	b       *builder
+	at      map[extendKey]*Instruction
+	scanned map[*basicBlock]bool
+}
+
+type extendKey struct {
+	blk BasicBlockID
+	op  Opcode
+	v   ValueID
+	u1  uint64
+	typ Type
+}
+
+func isExtend(op Opcode) bool {
+	return op == OpcodeIreduce || op == OpcodeUExtend || op == OpcodeSExtend
+}
+
+// like returns the wrap or extension in blk that computes what instr does, recording instr as that for
+// blk where there is none.
+func (e *extendsBefore) like(blk *basicBlock, instr *Instruction) *Instruction {
+	if !isExtend(instr.opcode) {
+		return nil
+	}
+	if !e.scanned[blk] {
+		e.scanned[blk] = true
+		for cur := blk.rootInstr; cur != nil; cur = cur.next {
+			if isExtend(cur.opcode) {
+				k := extendKey{blk.id, cur.opcode, e.b.resolveAlias(cur.v).ID(), cur.u1, cur.typ}
+				if _, ok := e.at[k]; !ok {
+					e.at[k] = cur
+				}
+			}
+		}
+	}
+	k := extendKey{blk.id, instr.opcode, e.b.resolveAlias(instr.v).ID(), instr.u1, instr.typ}
+	if same, ok := e.at[k]; ok {
+		return same
+	}
+	e.at[k] = instr
 	return nil
 }
 
