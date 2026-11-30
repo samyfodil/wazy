@@ -659,3 +659,48 @@ func TestOnePassFarSlots(t *testing.T) {
 		require.Equal(t, uint64(6*x+1), res[0], "x=%d", x)
 	}
 }
+
+// TestOnePassZeroBeforeImmediate adds, subtracts and compares a constant zero and a constant the
+// instruction takes as an immediate. arm64 holds the zero in the zero register, which is register 31, and
+// register 31 before an immediate is the stack pointer.
+func TestOnePassZeroBeforeImmediate(t *testing.T) {
+	restore, ok := native.SetTierUpForTest(1 << 40)
+	if !ok {
+		t.Skip("no one-pass compiler on this architecture")
+	}
+	defer restore()
+
+	i32, i64 := wasm.ValueTypeI32, wasm.ValueTypeI64
+	for _, tc := range []struct {
+		name   string
+		result wasm.ValueType
+		body   []byte
+		want   uint64
+	}{
+		{"i64.add", i64, []byte{wasm.OpcodeI64Const, 0, wasm.OpcodeI64Const, 1, wasm.OpcodeI64Add}, 1},
+		{"i32.sub", i32, []byte{wasm.OpcodeI32Const, 0, wasm.OpcodeI32Const, 5, wasm.OpcodeI32Sub}, uint64(uint32(0xfffffffb))},
+		{"i64.lt_u", i32, []byte{wasm.OpcodeI64Const, 0, wasm.OpcodeI64Const, 5, wasm.OpcodeI64LtU}, 1},
+		{"i32.gt_s", i32, []byte{wasm.OpcodeI32Const, 0, wasm.OpcodeI32Const, 5, wasm.OpcodeI32GtS}, 0},
+		{"i32.lt_u if", i32, []byte{
+			wasm.OpcodeI32Const, 0, wasm.OpcodeI32Const, 5, wasm.OpcodeI32LtU,
+			wasm.OpcodeIf, byte(i32), wasm.OpcodeI32Const, 7, wasm.OpcodeElse, wasm.OpcodeI32Const, 9, wasm.OpcodeEnd,
+		}, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := binaryencoding.EncodeModule(&wasm.Module{
+				TypeSection:     []wasm.FunctionType{{Results: []wasm.ValueType{tc.result}}},
+				FunctionSection: []wasm.Index{0},
+				CodeSection:     []wasm.Code{{Body: append(tc.body, wasm.OpcodeEnd)}},
+				ExportSection:   []wasm.Export{{Name: "f", Type: wasm.ExternTypeFunc, Index: 0}},
+			})
+			ctx := context.Background()
+			r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+			defer r.Close(ctx)
+			mod, err := r.Instantiate(ctx, bin)
+			require.NoError(t, err)
+			res, err := mod.ExportedFunction("f").Call(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, res[0])
+		})
+	}
+}
