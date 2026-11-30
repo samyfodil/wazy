@@ -1161,14 +1161,12 @@ L7 (SSA Block: blk7):
 	ldr x141?, [x21]
 	tbnz x141?, #63, L8
 L12 (SSA Block: blk12):
-	mov x142?, x133?
-	mov x133?, x142?
+	mov x133?, x133?
 	load_const_block_arg x134?, 0x1112
 	b L1
 L8 (SSA Block: blk8):
 	yield x128?
-	mov x143?, x133?
-	mov x133?, x143?
+	mov x133?, x133?
 	load_const_block_arg x134?, 0x1112
 	b L1
 L9 (SSA Block: blk9):

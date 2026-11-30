@@ -88,22 +88,54 @@ func TestCompiler_lowerBlockArguments(t *testing.T) {
 				c.ssaValueToVRegs = []regalloc.VReg{0, 1, 2, 3}
 				c.nextVRegID = 100 // Temporary reg should start with 100.
 				return c, []ssa.Value{v2, v1, v3 /* Swaps v1, v2 and pass v3 as-is. */}, blk, func(t *testing.T) {
-					require.Equal(t, 6, len(insertMoves)) // Three values are overlapped.
-					mov1, mov2, mov3, mov4, mov5, mov6 := insertMoves[0], insertMoves[1], insertMoves[2], insertMoves[3], insertMoves[4], insertMoves[5]
-					// Save the values to the temporary registers.
-					require.Equal(t, regalloc.VRegID(1), mov1.src.ID())
-					require.Equal(t, regalloc.VRegID(100), mov1.dst.ID())
-					require.Equal(t, regalloc.VRegID(0), mov2.src.ID())
-					require.Equal(t, regalloc.VRegID(101), mov2.dst.ID())
-					require.Equal(t, regalloc.VRegID(2), mov3.src.ID())
-					require.Equal(t, regalloc.VRegID(102), mov3.dst.ID())
-					// Then move back to the original place.
-					require.Equal(t, regalloc.VRegID(100), mov4.src.ID())
-					require.Equal(t, regalloc.VRegID(0), mov4.dst.ID())
-					require.Equal(t, regalloc.VRegID(101), mov5.src.ID())
-					require.Equal(t, regalloc.VRegID(1), mov5.dst.ID())
-					require.Equal(t, regalloc.VRegID(102), mov6.src.ID())
-					require.Equal(t, regalloc.VRegID(2), mov6.dst.ID())
+					// The swap moves one value aside, and v3, passed to itself, moves last.
+					requireMoves(t, insertMoves, [][2]regalloc.VRegID{{0, 100}, {1, 0}, {100, 1}, {2, 2}})
+				}
+			},
+		},
+		{
+			name: "chain",
+			setup: func(builder ssa.Builder) (*compiler, []ssa.Value, ssa.BasicBlock, func(t *testing.T)) {
+				blk := builder.AllocateBasicBlock()
+				builder.SetCurrentBlock(blk)
+				v1 := blk.AddParam(builder, ssa.TypeI64)
+				v2 := blk.AddParam(builder, ssa.TypeI64)
+				v3 := blk.AddParam(builder, ssa.TypeI64)
+				add := builder.AllocateInstruction()
+				add.AsIadd(v1, v1)
+				builder.InsertInstruction(add)
+
+				var insertMoves []struct{ src, dst regalloc.VReg }
+				m := &mockMachine{insertMove: func(dst, src regalloc.VReg) {
+					insertMoves = append(insertMoves, struct{ src, dst regalloc.VReg }{src: src, dst: dst})
+				}}
+				c := newCompiler(context.Background(), m, builder)
+				c.ssaValueToVRegs = []regalloc.VReg{0, 1, 2, 3}
+				c.nextVRegID = 100
+				return c, []ssa.Value{v2, v3, add.Return()}, blk, func(t *testing.T) {
+					// Each value is read before it is overwritten, so nothing moves aside.
+					requireMoves(t, insertMoves, [][2]regalloc.VRegID{{1, 0}, {2, 1}, {3, 2}})
+				}
+			},
+		},
+		{
+			name: "one value to two",
+			setup: func(builder ssa.Builder) (*compiler, []ssa.Value, ssa.BasicBlock, func(t *testing.T)) {
+				blk := builder.AllocateBasicBlock()
+				v1 := blk.AddParam(builder, ssa.TypeI64)
+				blk.AddParam(builder, ssa.TypeI64)
+				v3 := blk.AddParam(builder, ssa.TypeI64)
+
+				var insertMoves []struct{ src, dst regalloc.VReg }
+				m := &mockMachine{insertMove: func(dst, src regalloc.VReg) {
+					insertMoves = append(insertMoves, struct{ src, dst regalloc.VReg }{src: src, dst: dst})
+				}}
+				c := newCompiler(context.Background(), m, builder)
+				c.ssaValueToVRegs = []regalloc.VReg{0, 1, 2}
+				c.nextVRegID = 100
+				return c, []ssa.Value{v3, v1, v1}, blk, func(t *testing.T) {
+					// v1 goes to v2 at once; v1 and v3 swap, so v1 moves aside first.
+					requireMoves(t, insertMoves, [][2]regalloc.VRegID{{0, 1}, {0, 100}, {2, 0}, {100, 2}})
 				}
 			},
 		},
@@ -202,4 +234,13 @@ func TestCompiler_TakeBuf(t *testing.T) {
 		require.Equal(t, bytes.Repeat([]byte{byte(i)}, bodiesChunk/4), b)
 	}
 	require.Equal(t, bytes.Repeat([]byte{1}, 10), first[:10])
+}
+
+func requireMoves(t *testing.T, moves []struct{ src, dst regalloc.VReg }, want [][2]regalloc.VRegID) {
+	t.Helper()
+	got := make([][2]regalloc.VRegID, len(moves))
+	for i, m := range moves {
+		got[i] = [2]regalloc.VRegID{m.src.ID(), m.dst.ID()}
+	}
+	require.Equal(t, want, got)
 }

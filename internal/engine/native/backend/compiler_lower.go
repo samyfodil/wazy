@@ -166,61 +166,68 @@ func (c *compiler) lowerBlockArguments(args []ssa.Value, succ ssa.BasicBlock) {
 		}
 	}
 
-	// Check if there's an overlap among the dsts and srcs in varEdges.
-	c.vRegIDs = c.vRegIDs[:0]
-	for _, edge := range c.varEdges {
-		src := edge[0].ID()
-		if int(src) >= len(c.vRegSet) {
-			c.vRegSet = append(c.vRegSet, make([]bool, src+1)...)
-		}
-		c.vRegSet[src] = true
-		c.vRegIDs = append(c.vRegIDs, src)
-	}
-	separated := true
-	for _, edge := range c.varEdges {
-		dst := edge[1].ID()
-		if int(dst) >= len(c.vRegSet) {
-			c.vRegSet = append(c.vRegSet, make([]bool, dst+1)...)
-		} else {
-			if c.vRegSet[dst] {
-				separated = false
-				break
-			}
-		}
-	}
-	for _, id := range c.vRegIDs {
-		c.vRegSet[id] = false // reset for the next use.
-	}
-
-	if separated {
-		// If there's no overlap, we can simply move the source to destination.
-		for i, edge := range c.varEdges {
-			src, dst := edge[0], edge[1]
-			c.mach.InsertMove(dst, src, c.varEdgeTypes[i])
-		}
-	} else {
-		// Otherwise, we allocate a temporary registers and move the source to the temporary register,
-		//
-		// First move all of them to temporary registers.
-		c.tempRegs = c.tempRegs[:0]
-		for i, edge := range c.varEdges {
-			src := edge[0]
-			typ := c.varEdgeTypes[i]
-			temp := c.AllocateVReg(typ)
-			c.tempRegs = append(c.tempRegs, temp)
-			c.mach.InsertMove(temp, src, typ)
-		}
-		// Then move the temporary registers to the destination.
-		for i, edge := range c.varEdges {
-			temp := c.tempRegs[i]
-			dst := edge[1]
-			c.mach.InsertMove(dst, temp, c.varEdgeTypes[i])
-		}
-	}
+	c.moveVarEdges()
 
 	// Finally, move the constants.
 	for _, edge := range c.constEdges {
 		cInst, dst := edge.cInst, edge.dst
 		c.mach.InsertLoadConstantBlockArg(cInst, dst)
 	}
+}
+
+// moveVarEdges moves each varEdges source to its destination, as one parallel copy: a move goes once no
+// move still to come reads the register it overwrites, and a cycle of moves first moves one destination
+// aside. A value passed to itself overwrites nothing, so it never waits and never goes aside.
+func (c *compiler) moveVarEdges() {
+	edges, types, readers := c.varEdges, c.varEdgeTypes, c.edgeReaders
+	for _, e := range edges {
+		for _, v := range e {
+			if id := int(v.ID()); id >= len(readers) {
+				readers = append(readers, make([]int32, id+1-len(readers))...)
+			}
+		}
+		if e[0].ID() != e[1].ID() {
+			readers[e[0].ID()]++
+		}
+	}
+	pending := c.pendingEdges[:0]
+	for i, e := range edges {
+		if e[0].ID() != e[1].ID() {
+			pending = append(pending, int32(i))
+		}
+	}
+	for len(pending) > 0 {
+		n := 0
+		for _, i := range pending {
+			if src, dst := edges[i][0], edges[i][1]; readers[dst.ID()] == 0 {
+				c.mach.InsertMove(dst, src, types[i])
+				readers[src.ID()]--
+				continue
+			}
+			pending[n] = i
+			n++
+		}
+		if n == len(pending) {
+			dst, typ := edges[pending[0]][1], types[pending[0]]
+			aside := c.AllocateVReg(typ)
+			if id := int(aside.ID()); id >= len(readers) {
+				readers = append(readers, make([]int32, id+1-len(readers))...)
+			}
+			c.mach.InsertMove(aside, dst, typ)
+			for _, i := range pending {
+				if edges[i][0].ID() == dst.ID() {
+					edges[i][0] = aside
+					readers[dst.ID()]--
+					readers[aside.ID()]++
+				}
+			}
+		}
+		pending = pending[:n]
+	}
+	for i, e := range edges {
+		if e[0].ID() == e[1].ID() {
+			c.mach.InsertMove(e[1], e[0], types[i])
+		}
+	}
+	c.edgeReaders, c.pendingEdges = readers, pending
 }
