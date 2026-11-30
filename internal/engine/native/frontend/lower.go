@@ -1185,9 +1185,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 		if state.unreachable {
 			break
 		}
-		x := state.pop()
-		wrap := builder.AllocateInstruction().AsIreduce(x, ssa.TypeI32).Insert(builder).Return()
-		state.push(wrap)
+		state.push(c.wrap(state.pop()))
 	case wasm.OpcodeGlobalGet:
 		index := c.readI32u()
 		if state.unreachable {
@@ -5240,6 +5238,22 @@ func (c *Compiler) displacedAddress(memIndex wasm.Index, addr ssa.Value, disp ui
 // address an earlier access through that base computed (see sharesDisplacedAddress).
 func (c *Compiler) sharesAddress(disp uint64) bool {
 	return c.sharesDisplacedAddress && disp != 0
+}
+
+// wrap returns x wrapped to 32 bits, reusing the current block's earlier wrap of x.
+func (c *Compiler) wrap(x ssa.Value) ssa.Value {
+	builder := c.ssaBuilder
+	id, blk := x.ID(), builder.CurrentBlock().ID()
+	if int(id) < len(c.wraps) {
+		if w := c.wraps[id]; w.gen == c.wrapGen && w.blk == blk {
+			return w.v
+		}
+	} else {
+		c.wraps = append(c.wraps, make([]wrapOf, int(id)+1-len(c.wraps))...)
+	}
+	v := builder.AllocateInstruction().AsIreduce(x, ssa.TypeI32).Insert(builder).Return()
+	c.wraps[id] = wrapOf{gen: c.wrapGen, blk: blk, v: v}
+	return v
 }
 
 func (c *Compiler) memOpSetup(memIndex wasm.Index, baseAddr ssa.Value, constOffset, operationSizeInBytes uint64) (address ssa.Value) {

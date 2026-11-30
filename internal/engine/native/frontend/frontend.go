@@ -122,6 +122,11 @@ type Compiler struct {
 
 	knownSafeBounds    [] /* ssa.ValueID to */ knownSafeBound
 	knownSafeBoundsSet []ssa.ValueID
+	// wraps is each value's i32.wrap_i64 in the block that computed it, so that addresses wrapped from one
+	// value are one value, which the bounds checks' caches and passes are keyed by. Entries of another
+	// function have another wrapGen.
+	wraps   [] /* ssa.ValueID to */ wrapOf
+	wrapGen uint32
 	// boundsBlk is the block knownSafeBounds describe; see syncKnownSafeBounds.
 	boundsBlk ssa.BasicBlock
 
@@ -203,6 +208,12 @@ type Compiler struct {
 }
 
 type (
+	wrapOf struct {
+		gen uint32
+		blk ssa.BasicBlockID
+		v   ssa.Value
+	}
+
 	// knownSafeBound represents a known safe bound for a value.
 	knownSafeBound struct {
 		// bound is a constant upper bound for the value.
@@ -567,6 +578,7 @@ func (c *Compiler) Init(idx, typIndex wasm.Index, typ *wasm.FunctionType, localT
 	c.selfInlinable = leafUnknown
 	c.pendingEhEntries = c.pendingEhEntries[:0]
 	c.clearSafeBounds()
+	c.wrapGen++
 	c.displacedBases = c.displacedBases[:0]
 	c.varLengthKnownSafeBoundWithIDPool.Reset()
 	c.knownSafeBoundsAtTheEndOfBlocks = c.knownSafeBoundsAtTheEndOfBlocks[:0]
