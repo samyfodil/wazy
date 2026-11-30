@@ -264,6 +264,8 @@ func (m *Module) validateTable(enabledFeatures api.CoreFeatures, tables []Table,
 	// Create bounds checks as these can err prior to instantiation
 	funcCount := m.ImportFunctionCount + m.SectionElementCount(SectionIDFunction)
 	globalsCount := m.ImportGlobalCount + m.SectionElementCount(SectionIDGlobal)
+	// Typing a segment's references to imports looks each up, so the import types are gathered once.
+	funcEnv := constExprEnv{types: m.TypeSection, funcs: m, importFuncTypes: m.importFuncTypes()}
 
 	// Now, we have to figure out which table elements can be resolved before instantiation and also fail early if there
 	// are any imported globals that are known to be invalid by their declarations.
@@ -289,26 +291,17 @@ func (m *Module) validateTable(enabledFeatures api.CoreFeatures, tables []Table,
 					}
 					return 0, nil
 				},
-				constExprEnv{types: m.TypeSection},
+				funcEnv,
 			)
 			if err != nil {
 				return err
 			}
 
-			switch elem.Type {
-			case RefTypeFuncref:
-				if initType != ValueTypeFuncref {
-					return fmt.Errorf("%s[%d].init[%d] must be funcref but was %s", SectionIDName(SectionIDElement), idx, ei, ValueTypeName(initType))
-				}
-			case RefTypeExternref:
-				if initType != ValueTypeExternref {
-					return fmt.Errorf("%s[%d].init[%d] must be externref but was %s", SectionIDName(SectionIDElement), idx, ei, ValueTypeName(initType))
-				}
-			default:
-				if !isRefSubtypeOf(initType, elem.Type, m.TypeSection) && initType != ValueTypeFuncref {
-					return fmt.Errorf("%s[%d].init[%d] must be %s but was %s",
-						SectionIDName(SectionIDElement), idx, ei, ValueTypeName(elem.Type), ValueTypeName(initType))
-				}
+			// ref.func has its precise type, (ref $t), so a segment of a concrete type takes only functions
+			// of that type or a subtype: call_ref through one trusts it.
+			if !isRefSubtypeOf(initType, elem.Type, m.TypeSection) {
+				return fmt.Errorf("%s[%d].init[%d] must be %s but was %s",
+					SectionIDName(SectionIDElement), idx, ei, ValueTypeName(elem.Type), ValueTypeName(initType))
 			}
 		}
 

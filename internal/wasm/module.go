@@ -643,7 +643,7 @@ func (m *Module) declaredFunctionIndexes(enabledFeatures api.CoreFeatures) (ret 
 				ret[funcIndex] = struct{}{}
 				return 0, nil
 			},
-			constExprEnv{types: m.TypeSection},
+			constExprEnv{types: m.TypeSection, funcs: m},
 		)
 
 		if initErr != nil {
@@ -671,7 +671,7 @@ func (m *Module) declaredFunctionIndexes(enabledFeatures api.CoreFeatures) (ret 
 						ret[funcIndex] = struct{}{}
 						return 0, nil
 					},
-					constExprEnv{types: m.TypeSection},
+					constExprEnv{types: m.TypeSection, funcs: m},
 				)
 			default:
 				ret[v] = struct{}{}
@@ -813,7 +813,6 @@ func (m *Module) validateExports(enabledFeatures api.CoreFeatures, functions []I
 }
 
 func (m *Module) validateConstExpression(globals []GlobalType, numFuncs uint32, expr *ConstantExpression, expectedType ValueType) (err error) {
-	var lastRefFuncIdx Index
 	_, typ, err := evaluateConstExpr(
 		expr,
 		func(globalIndex Index) (ValueType, uint64, uint64, error) {
@@ -829,18 +828,12 @@ func (m *Module) validateConstExpression(globals []GlobalType, numFuncs uint32, 
 			if funcIndex >= numFuncs {
 				return 0, fmt.Errorf("ref.func index out of range [%d] with length %d", funcIndex, numFuncs-1)
 			}
-			lastRefFuncIdx = funcIndex
 			return 0, nil
 		},
-		constExprEnv{types: m.TypeSection},
+		constExprEnv{types: m.TypeSection, funcs: m},
 	)
 	if err != nil {
 		return err
-	}
-	if typ == ValueTypeFuncref {
-		if typeIndex, ok := m.typeIndexOfFunction(lastRefFuncIdx); ok {
-			typ = ValueTypeConcreteRef(typeIndex, false)
-		}
 	}
 	if !isRefSubtypeOf(typ, expectedType, m.TypeSection) {
 		return fmt.Errorf("const expression type mismatch expected %s but got %s", ValueTypeName(expectedType), ValueTypeName(typ))
@@ -882,7 +875,7 @@ func (m *ModuleInstance) buildGlobals(module *Module, funcRefResolver func(funcI
 		// every global declared before this one -- is already in place. Validation decides what is
 		// allowed; this only has to make it reachable.
 		g.initialize(m.Globals[:i+module.ImportGlobalCount], &gs.Init, funcRefResolver,
-			constExprEnv{types: module.TypeSection, inst: m})
+			constExprEnv{types: module.TypeSection, inst: m, funcs: module})
 	}
 }
 

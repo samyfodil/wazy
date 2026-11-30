@@ -74,3 +74,56 @@ func TestEvalGCConstExpr_operandTypes(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+// ref.func has the function's precise type, (ref $t), wherever it appears in a constant expression, so a GC
+// instruction taking a typed function reference accepts it and one taking another type refuses it.
+func TestEvalGCConstExpr_refFuncIsTyped(t *testing.T) {
+	types := []FunctionType{
+		{},                                   // 0: func
+		{Results: []ValueType{ValueTypeI32}}, // 1: func (result i32)
+		{CompositeKind: CompositeKindStruct, Fields: []FieldType{{Type: ValueTypeConcreteRef(0, false)}}}, // 2: struct { (ref 0) }
+		{CompositeKind: CompositeKindArray, Fields: []FieldType{{Type: ValueTypeConcreteRef(0, true)}}},   // 3: array (ref null 0)
+	}
+	CanonicalizeTypes(types)
+	m := &Module{TypeSection: types, FunctionSection: []Index{0, 1}} // function 0 is a type 0, function 1 a type 1
+	eval := func(data ...byte) (ValueType, error) {
+		_, typ, err := evaluateConstExpr(&ConstantExpression{Data: data},
+			func(Index) (ValueType, uint64, uint64, error) { return 0, 0, 0, nil },
+			func(Index) (Reference, error) { return 0, nil },
+			constExprEnv{types: types, funcs: m})
+		return typ, err
+	}
+	const gc = OpcodeGCPrefix
+
+	typ, err := eval(OpcodeRefFunc, 1, OpcodeEnd)
+	require.NoError(t, err)
+	require.Equal(t, ValueTypeConcreteRef(1, false), typ)
+
+	_, err = eval(OpcodeRefFunc, 0, gc, OpcodeGCStructNew, 2, OpcodeEnd)
+	require.NoError(t, err)
+	_, err = eval(OpcodeRefFunc, 0, OpcodeRefFunc, 0, gc, OpcodeGCArrayNewFixed, 3, 2, OpcodeEnd)
+	require.NoError(t, err)
+
+	_, err = eval(OpcodeRefFunc, 1, gc, OpcodeGCStructNew, 2, OpcodeEnd)
+	require.Error(t, err)
+	_, err = eval(OpcodeRefFunc, 0, OpcodeRefFunc, 1, gc, OpcodeGCArrayNewFixed, 3, 2, OpcodeEnd)
+	require.Error(t, err)
+}
+
+// An imported function's ref.func type comes from its import, whether or not the caller gathered the import
+// types up front, and a non-function import does not shift the function indexes.
+func TestRefFuncType_imports(t *testing.T) {
+	m := &Module{
+		TypeSection:         []FunctionType{{}, {Results: []ValueType{ValueTypeI32}}},
+		ImportSection:       []Import{{Type: ExternTypeFunc, DescFunc: 1}, {Type: ExternTypeGlobal}, {Type: ExternTypeFunc, DescFunc: 0}},
+		ImportFunctionCount: 2,
+		FunctionSection:     []Index{1},
+	}
+	for _, env := range []constExprEnv{{funcs: m}, {funcs: m, importFuncTypes: m.importFuncTypes()}} {
+		require.Equal(t, ValueTypeConcreteRef(1, false), env.refFuncType(0))
+		require.Equal(t, ValueTypeConcreteRef(0, false), env.refFuncType(1))
+		require.Equal(t, ValueTypeConcreteRef(1, false), env.refFuncType(2))
+		require.Equal(t, ValueTypeFuncref, env.refFuncType(3))
+	}
+	require.Equal(t, ValueTypeFuncref, constExprEnv{}.refFuncType(0))
+}

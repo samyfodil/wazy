@@ -26,6 +26,7 @@ func evaluateConstExprFast(
 	data []byte,
 	globalResolver func(globalIndex Index) (ValueType, uint64, uint64, error),
 	funcRefResolver func(funcIndex Index) (Reference, error),
+	env constExprEnv,
 ) (lo, hi uint64, typ ValueType, ok bool, err error) {
 	if len(data) < 3 {
 		return 0, 0, 0, false, nil
@@ -112,7 +113,7 @@ func evaluateConstExprFast(
 		if rErr != nil {
 			return 0, 0, 0, true, rErr
 		}
-		return uint64(ref), 0, ValueTypeFuncref, true, nil
+		return uint64(ref), 0, env.refFuncType(Index(v)), true, nil
 	case OpcodeVecPrefix:
 		if len(data) != 19 || data[1] != OpcodeVecV128Const || data[18] != OpcodeEnd { // 1 + 1 + 16 + 1.
 			return 0, 0, 0, false, nil
@@ -126,14 +127,53 @@ func evaluateConstExprFast(
 // constExprEnv is what a constant expression needs beyond its own bytes and the two resolvers: the type
 // section, to know how many operands a struct.new takes, and the module instance to allocate against. Only
 // the GC proposal's constant instructions use either, and a caller that just wants the expression's type --
-// every validation-time one -- leaves both nil.
+// every validation-time one -- leaves inst nil.
+//
+// funcs is the module the expression is in, so that ref.func has its precise type, (ref $t), as it does in a
+// function body. Without it ref.func is a funcref, which a GC instruction that takes a typed function
+// reference refuses. importFuncTypes, when set, is the type index of each imported function, for a caller
+// typing many references: finding an import's type otherwise walks the import section.
 type constExprEnv struct {
-	types []FunctionType
-	inst  *ModuleInstance
+	types           []FunctionType
+	inst            *ModuleInstance
+	funcs           *Module
+	importFuncTypes []Index
+}
+
+// refFuncType is the type of ref.func funcIndex.
+func (env constExprEnv) refFuncType(funcIndex Index) ValueType {
+	m := env.funcs
+	if m == nil {
+		return ValueTypeFuncref
+	}
+	if funcIndex < Index(len(env.importFuncTypes)) {
+		if t := env.importFuncTypes[funcIndex]; t < Index(len(m.TypeSection)) {
+			return ValueTypeConcreteRef(t, false)
+		}
+		return ValueTypeFuncref
+	}
+	if t, ok := m.typeIndexOfFunction(funcIndex); ok {
+		return ValueTypeConcreteRef(t, false)
+	}
+	return ValueTypeFuncref
+}
+
+// importFuncTypes is the type index of each function m imports.
+func (m *Module) importFuncTypes() []Index {
+	if m.ImportFunctionCount == 0 {
+		return nil
+	}
+	ret := make([]Index, 0, m.ImportFunctionCount)
+	for i := range m.ImportSection {
+		if imp := &m.ImportSection[i]; imp.Type == ExternTypeFunc {
+			ret = append(ret, imp.DescFunc)
+		}
+	}
+	return ret
 }
 
 func evaluateConstExpr(e *ConstantExpression, globalResolver func(globalIndex Index) (ValueType, uint64, uint64, error), funcRefResolver func(funcIndex Index) (Reference, error), env constExprEnv) ([]uint64, ValueType, error) {
-	if lo, hi, typ, ok, err := evaluateConstExprFast(e.Data, globalResolver, funcRefResolver); ok {
+	if lo, hi, typ, ok, err := evaluateConstExprFast(e.Data, globalResolver, funcRefResolver, env); ok {
 		if err != nil {
 			return nil, 0, err
 		}
@@ -259,7 +299,7 @@ func evaluateConstExpr(e *ConstantExpression, globalResolver func(globalIndex In
 				return nil, 0, err
 			}
 			stack = append(stack, uint64(ref))
-			typeStack = append(typeStack, ValueTypeFuncref)
+			typeStack = append(typeStack, env.refFuncType(Index(v)))
 		case OpcodeVecPrefix:
 			if data[pc] != OpcodeVecV128Const {
 				return nil, 0, fmt.Errorf("invalid vector opcode for const expression: %#x", data[pc-1])
@@ -383,6 +423,7 @@ func evaluateConstExprScalarInModuleInstance(e *ConstantExpression, m *ModuleIns
 		func(funcIndex Index) (Reference, error) {
 			return m.Engine.FunctionInstanceReference(funcIndex), nil
 		},
+		constExprEnv{}, // only the value is read
 	); ok {
 		if err != nil {
 			return 0
@@ -398,7 +439,7 @@ func evaluateConstExprScalarInModuleInstance(e *ConstantExpression, m *ModuleIns
 func evaluateConstExprInModuleInstance(e *ConstantExpression, m *ModuleInstance) []uint64 {
 	env := constExprEnv{inst: m}
 	if m.Source != nil {
-		env.types = m.Source.TypeSection
+		env.types, env.funcs = m.Source.TypeSection, m.Source
 	}
 	v, _, _ := evaluateConstExpr(
 		e,
@@ -445,7 +486,11 @@ func evaluateElementInit(
 		if err != nil {
 			return 0, 0, err
 		}
-		return ref, ValueTypeFuncref, nil
+		if env.inst != nil {
+			// Instantiating: the entry was validated, and only its value is read.
+			return ref, ValueTypeFuncref, nil
+		}
+		return ref, env.refFuncType(v), nil
 	}
 }
 
@@ -456,7 +501,7 @@ func evaluateElementInit(
 func evaluateElementInitInModuleInstance(e *ElementSegment, i int, m *ModuleInstance) Reference {
 	env := constExprEnv{inst: m}
 	if m.Source != nil {
-		env.types = m.Source.TypeSection
+		env.types, env.funcs = m.Source.TypeSection, m.Source
 	}
 	ref, _, _ := evaluateElementInit(
 		e, i,
