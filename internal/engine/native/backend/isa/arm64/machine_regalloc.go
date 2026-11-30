@@ -402,20 +402,22 @@ func (m *machine) insertReloadRegisterAt(v regalloc.VReg, instr *instruction, af
 	return linkInstr(cur, prevNext)
 }
 
-// pairSpillAccesses merges neighbouring 64-bit spill stores/reloads into a single
-// STP/LDP, extending to the spill region what C9 already does for the clobbered
-// registers. Two such accesses adjacent in the list have nothing between them and
-// address disjoint slots, so one pair instruction does the same work with half the
-// memory operations. Run after postRegAlloc, when every address mode is final.
+// pairAccesses merges neighbouring 64-bit stores and loads of one base register into a
+// single STP/LDP: spill slots, as C9 already does for the clobbered registers, and the
+// fields of a structure in memory, such as an emulator's guest registers loaded on
+// entry and stored on exit. Two such accesses adjacent in the list have nothing between
+// them and address disjoint words, so one pair instruction does the same work with half
+// the memory operations. Neither can fault: every access to linear memory is bounds
+// checked before it. Run after postRegAlloc, when every address mode is final.
 //
 // Nothing but a store64/uLoad64 is ever unlinked, and every labelPosition begins and
 // ends on a nop0 (see StartBlock/EndBlock), so no block bound is disturbed -- and a
 // block bound between two accesses is exactly what stops them from being paired,
 // which is what keeps a spill from moving across a control-flow edge.
-func (m *machine) pairSpillAccesses() {
+func (m *machine) pairAccesses() {
 	var prev *instruction
 	for cur := m.rootInstr; cur != nil; cur = cur.next {
-		if prev != nil && m.tryPairSpillAccess(prev, cur) {
+		if prev != nil && m.tryPairAccess(prev, cur) {
 			prev = nil
 			continue
 		}
@@ -427,30 +429,34 @@ func (m *machine) pairSpillAccesses() {
 	}
 }
 
-// tryPairSpillAccess rewrites `a` into the STP/LDP covering both `a` and `b` and
+// tryPairAccess rewrites `a` into the STP/LDP covering both `a` and `b` and
 // unlinks `b`, reporting whether it did.
-func (m *machine) tryPairSpillAccess(a, b *instruction) bool {
+func (m *machine) tryPairAccess(a, b *instruction) bool {
 	if a.kind != b.kind {
 		return false
 	}
 	load := a.kind == uLoad64
 	am, bm := a.getAmode(), b.getAmode()
-	if am.rn != spVReg || bm.rn != spVReg || !immOffsetAmode(am) || !immOffsetAmode(bm) {
+	base := am.rn.RealReg()
+	if bm.rn.RealReg() != base || !immOffsetAmode(am) || !immOffsetAmode(bm) {
 		return false
 	}
 	var r1, r2 regalloc.VReg
 	if load {
 		r1, r2 = a.rd, b.rd
+		// b's address is the base a loads into.
+		if r1.RealReg() == base {
+			return false
+		}
 	} else {
 		if a.rn.kind != operandKindNR || b.rn.kind != operandKindNR {
 			return false
 		}
 		r1, r2 = a.rn.nr(), b.rn.nr()
 	}
-	// LDP with two identical destinations is CONSTRAINED UNPREDICTABLE, and a
-	// duplicate store is not worth pairing either. Two values can be in the one
-	// register, the first reloaded for nothing.
-	if r1.RealReg() == r2.RealReg() {
+	// LDP with two identical destinations is CONSTRAINED UNPREDICTABLE. Two values can
+	// be in the one register, the first loaded for nothing.
+	if load && r1.RealReg() == r2.RealReg() {
 		return false
 	}
 	lo, hi := am.imm, bm.imm
@@ -465,7 +471,7 @@ func (m *machine) tryPairSpillAccess(a, b *instruction) bool {
 	}
 
 	amode := m.amodePool.Allocate()
-	*amode = addressMode{kind: addressModeKindRegSignedImm7, rn: spVReg, imm: lo}
+	*amode = addressMode{kind: addressModeKindRegSignedImm7, rn: am.rn, imm: lo}
 	if load {
 		a.asLoadPair64(r1, r2, amode)
 	} else {

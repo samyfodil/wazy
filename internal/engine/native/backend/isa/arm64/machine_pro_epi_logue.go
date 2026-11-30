@@ -13,7 +13,7 @@ func (m *machine) PostRegAlloc() {
 	m.setupPrologue()
 	m.postRegAlloc()
 	m.expandVecMaps()
-	m.pairSpillAccesses()
+	m.pairAccesses()
 	m.emitTrapIslands()
 	m.emitPreemptIslands()
 	m.threadJumps()

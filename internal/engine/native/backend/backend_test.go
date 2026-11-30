@@ -1966,12 +1966,11 @@ L0 (SSA Block: blk0):
 	orr x27, xzr, #0x10
 	str x27, [sp, #-0x20]!
 	ldr x8, [x21]
-	tbnz x8, #63, #0x3c (L1)
+	tbnz x8, #63, #0x38 (L1)
 L3 (SSA Block: blk3):
 L2 (SSA Block: blk2):
 	str x23, [x22, #0x8]
-	ldr x8, [x23, #0x8]
-	ldr x9, [x23, #0x10]
+	ldp x8, x9, [x23, #0x8]
 	mov x10, x23
 	str x10, [sp, #0x10]
 	mov x23, x9
@@ -1985,7 +1984,7 @@ L2 (SSA Block: blk2):
 	ret
 L1 (SSA Block: blk1):
 	yield x22
-	b #-0x48 (L2)
+	b #-0x44 (L2)
 `,
 		},
 		{
