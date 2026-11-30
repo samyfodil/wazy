@@ -26,6 +26,7 @@ func evaluateConstExprFast(
 	data []byte,
 	globalResolver func(globalIndex Index) (ValueType, uint64, uint64, error),
 	funcRefResolver func(funcIndex Index) (Reference, error),
+	env constExprEnv,
 ) (lo, hi uint64, typ ValueType, ok bool, err error) {
 	if len(data) < 3 {
 		return 0, 0, 0, false, nil
@@ -112,7 +113,7 @@ func evaluateConstExprFast(
 		if rErr != nil {
 			return 0, 0, 0, true, rErr
 		}
-		return uint64(ref), 0, ValueTypeFuncref, true, nil
+		return uint64(ref), 0, env.refFuncType(Index(v)), true, nil
 	case OpcodeVecPrefix:
 		if len(data) != 19 || data[1] != OpcodeVecV128Const || data[18] != OpcodeEnd { // 1 + 1 + 16 + 1.
 			return 0, 0, 0, false, nil
@@ -126,14 +127,53 @@ func evaluateConstExprFast(
 // constExprEnv is what a constant expression needs beyond its own bytes and the two resolvers: the type
 // section, to know how many operands a struct.new takes, and the module instance to allocate against. Only
 // the GC proposal's constant instructions use either, and a caller that just wants the expression's type --
-// every validation-time one -- leaves both nil.
+// every validation-time one -- leaves inst nil.
+//
+// funcs is the module the expression is in, so that ref.func has its precise type, (ref $t), as it does in a
+// function body. Without it ref.func is a funcref, which a GC instruction that takes a typed function
+// reference refuses. importFuncTypes, when set, is the type index of each imported function, for a caller
+// typing many references: finding an import's type otherwise walks the import section.
 type constExprEnv struct {
-	types []FunctionType
-	inst  *ModuleInstance
+	types           []FunctionType
+	inst            *ModuleInstance
+	funcs           *Module
+	importFuncTypes []Index
+}
+
+// refFuncType is the type of ref.func funcIndex.
+func (env constExprEnv) refFuncType(funcIndex Index) ValueType {
+	m := env.funcs
+	if m == nil {
+		return ValueTypeFuncref
+	}
+	if funcIndex < Index(len(env.importFuncTypes)) {
+		if t := env.importFuncTypes[funcIndex]; t < Index(len(m.TypeSection)) {
+			return ValueTypeConcreteRef(t, false)
+		}
+		return ValueTypeFuncref
+	}
+	if t, ok := m.typeIndexOfFunction(funcIndex); ok {
+		return ValueTypeConcreteRef(t, false)
+	}
+	return ValueTypeFuncref
+}
+
+// importFuncTypes is the type index of each function m imports.
+func (m *Module) importFuncTypes() []Index {
+	if m.ImportFunctionCount == 0 {
+		return nil
+	}
+	ret := make([]Index, 0, m.ImportFunctionCount)
+	for i := range m.ImportSection {
+		if imp := &m.ImportSection[i]; imp.Type == ExternTypeFunc {
+			ret = append(ret, imp.DescFunc)
+		}
+	}
+	return ret
 }
 
 func evaluateConstExpr(e *ConstantExpression, globalResolver func(globalIndex Index) (ValueType, uint64, uint64, error), funcRefResolver func(funcIndex Index) (Reference, error), env constExprEnv) ([]uint64, ValueType, error) {
-	if lo, hi, typ, ok, err := evaluateConstExprFast(e.Data, globalResolver, funcRefResolver); ok {
+	if lo, hi, typ, ok, err := evaluateConstExprFast(e.Data, globalResolver, funcRefResolver, env); ok {
 		if err != nil {
 			return nil, 0, err
 		}
@@ -259,7 +299,7 @@ func evaluateConstExpr(e *ConstantExpression, globalResolver func(globalIndex In
 				return nil, 0, err
 			}
 			stack = append(stack, uint64(ref))
-			typeStack = append(typeStack, ValueTypeFuncref)
+			typeStack = append(typeStack, env.refFuncType(Index(v)))
 		case OpcodeVecPrefix:
 			if data[pc] != OpcodeVecV128Const {
 				return nil, 0, fmt.Errorf("invalid vector opcode for const expression: %#x", data[pc-1])
@@ -383,6 +423,7 @@ func evaluateConstExprScalarInModuleInstance(e *ConstantExpression, m *ModuleIns
 		func(funcIndex Index) (Reference, error) {
 			return m.Engine.FunctionInstanceReference(funcIndex), nil
 		},
+		constExprEnv{}, // only the value is read
 	); ok {
 		if err != nil {
 			return 0
@@ -398,7 +439,7 @@ func evaluateConstExprScalarInModuleInstance(e *ConstantExpression, m *ModuleIns
 func evaluateConstExprInModuleInstance(e *ConstantExpression, m *ModuleInstance) []uint64 {
 	env := constExprEnv{inst: m}
 	if m.Source != nil {
-		env.types = m.Source.TypeSection
+		env.types, env.funcs = m.Source.TypeSection, m.Source
 	}
 	v, _, _ := evaluateConstExpr(
 		e,
@@ -445,7 +486,11 @@ func evaluateElementInit(
 		if err != nil {
 			return 0, 0, err
 		}
-		return ref, ValueTypeFuncref, nil
+		if env.inst != nil {
+			// Instantiating: the entry was validated, and only its value is read.
+			return ref, ValueTypeFuncref, nil
+		}
+		return ref, env.refFuncType(v), nil
 	}
 }
 
@@ -456,7 +501,7 @@ func evaluateElementInit(
 func evaluateElementInitInModuleInstance(e *ElementSegment, i int, m *ModuleInstance) Reference {
 	env := constExprEnv{inst: m}
 	if m.Source != nil {
-		env.types = m.Source.TypeSection
+		env.types, env.funcs = m.Source.TypeSection, m.Source
 	}
 	ref, _, _ := evaluateElementInit(
 		e, i,
@@ -502,40 +547,61 @@ func NewConstantExpressionFromI64(val int64) ConstantExpression {
 // immediates, not by what it would allocate.
 func evalGCConstExpr(op OpcodeGC, data []byte, stack *[]uint64, typeStack *[]ValueType, env constExprEnv) (uint64, ValueType, error) {
 	name := GCInstructionName(op)
-	// pop removes words words from the value stack and values entries from the type stack. The two counts
-	// differ as soon as a vector is involved: a v128 is one value on the type stack and two words on the
-	// value stack, so popping both by the same number leaves one of them wrong.
-	pop := func(words, values int) []uint64 {
+	// operands checks that the top of the type stack is wants, each operand a subtype of its want, then
+	// removes them from both stacks and returns their words in push order. An operand that is not checked
+	// here is a value the guest picked for a type it did not have: an i64.const read back as an externref
+	// names whatever the host or the GC heap keeps at that number.
+	//
+	// The type stack holds one entry per value and the value stack one word per slot, so a v128 operand
+	// takes one entry and two words.
+	operands := func(wants ...ValueType) ([]uint64, error) {
+		ts := *typeStack
+		if len(wants) > len(ts) {
+			return nil, fmt.Errorf("%s: expected %d operands but the stack has %d", name, len(wants), len(ts))
+		}
+		have := ts[len(ts)-len(wants):]
+		words := 0
+		for i, want := range wants {
+			if !valueTypeMatches(have[i], want, env.types) {
+				return nil, fmt.Errorf("%s: expected %s but got %s", name, ValueTypeName(want), ValueTypeName(have[i]))
+			}
+			words += int(SlotsForStorageType(want))
+		}
 		s := *stack
 		if words > len(s) {
-			words = len(s)
+			return nil, fmt.Errorf("%s: expected %d operand words but the stack has %d", name, words, len(s))
 		}
 		got := s[len(s)-words:]
 		*stack = s[:len(s)-words]
-		if ts := *typeStack; values <= len(ts) {
-			*typeStack = ts[:len(ts)-values]
-		}
-		return got
+		*typeStack = ts[:len(ts)-len(wants)]
+		return got, nil
 	}
 
 	switch op {
 	case OpcodeGCRefI31:
-		v := pop(1, 1)
-		var ref uint64
-		if len(v) == 1 {
-			ref = EncodeI31(uint32(v[0]))
+		v, err := operands(ValueTypeI32)
+		if err != nil {
+			return 0, 0, err
 		}
-		*stack = append(*stack, ref)
+		*stack = append(*stack, EncodeI31(uint32(v[0])))
 		return 0, ValueTypeI31ref.AsNonNullable(), nil
 
 	case OpcodeGCAnyConvertExtern, OpcodeGCExternConvertAny:
-		// Both are bijections on the same value, so only the static type changes.
-		to := ValueTypeAnyref
+		from, to := ValueTypeExternref, ValueTypeAnyref
 		if op == OpcodeGCExternConvertAny {
-			to = ValueTypeExternref
+			from, to = ValueTypeAnyref, ValueTypeExternref
 		}
-		pop(1, 1)
-		*stack = append(*stack, 0)
+		ts := *typeStack
+		if len(ts) > 0 && !ts[len(ts)-1].IsNullable() && ts[len(ts)-1].IsRef() {
+			// The conversion is bijective, so it carries nullability across, as the function-body
+			// validator does.
+			to = to.AsNonNullable()
+		}
+		v, err := operands(from)
+		if err != nil {
+			return 0, 0, err
+		}
+		*stack = append(*stack, v[0])
 		return 0, to, nil
 	}
 
@@ -545,38 +611,46 @@ func evalGCConstExpr(op OpcodeGC, data []byte, stack *[]uint64, typeStack *[]Val
 	}
 	read := n
 
-	// operandCount is how many stack *words* come off the stack, and mode what RunGC is asked to do. A
-	// word is not a value: a v128 field or element occupies two of them, so counting fields or elements
-	// would leave half of every vector behind and hand RunGC a scratch area of the wrong length.
-	var operandCount int
-	// valueCount is the same operands counted as *values*, which is what the parallel type stack holds.
-	var valueCount int
-	var mode uint64
-	// elemSlots is how many words one array element takes, needed by the two array forms that take an
-	// element value rather than a count of them.
-	var elemSlots int
-	if op != OpcodeGCStructNewDefault && op != OpcodeGCStructNew {
-		if u32.OutOfRange(typeIndex, len(env.types)) {
-			return read, 0, fmt.Errorf("%s: unknown type %d", name, typeIndex)
-		}
-		if fields := env.types[typeIndex].Fields; len(fields) > 0 {
-			elemSlots = int(SlotsForStorageType(fields[0].Type))
-		}
+	kind := CompositeKindArray
+	if op == OpcodeGCStructNew || op == OpcodeGCStructNewDefault {
+		kind = CompositeKindStruct
 	}
+	if u32.OutOfRange(typeIndex, len(env.types)) {
+		return read, 0, fmt.Errorf("%s: unknown type %d", name, typeIndex)
+	}
+	t := &env.types[typeIndex]
+	if t.CompositeKind != kind {
+		return read, 0, fmt.Errorf("%s: type %d is not a %s type", name, typeIndex, map[CompositeKind]string{CompositeKindStruct: "struct", CompositeKindArray: "array"}[kind])
+	}
+	var elem ValueType
+	if kind == CompositeKindArray {
+		elem = t.Fields[0].Type
+	}
+
+	// wants are the operand types in push order, and mode what RunGC is asked to do.
+	var wants []ValueType
+	var mode uint64
 	switch op {
 	case OpcodeGCStructNewDefault:
 		mode = GCStructNewDefault
+		for i, f := range t.Fields {
+			if !isDefaultable(f.Type) {
+				return read, 0, fmt.Errorf("%s: field %d of type %d has no default value", name, i, typeIndex)
+			}
+		}
 	case OpcodeGCStructNew:
 		mode = GCStructNew
-		if u32.OutOfRange(typeIndex, len(env.types)) {
-			return read, 0, fmt.Errorf("%s: unknown type %d", name, typeIndex)
+		for _, f := range t.Fields {
+			wants = append(wants, unpackedType(f.Type))
 		}
-		operandCount, valueCount = structSlots(&env.types[typeIndex]), len(env.types[typeIndex].Fields)
 	case OpcodeGCArrayNewDefault:
-		mode, operandCount, valueCount = GCArrayNewDefault, 1, 1
+		if !isDefaultable(elem) {
+			return read, 0, fmt.Errorf("%s: the element of type %d has no default value", name, typeIndex)
+		}
+		mode, wants = GCArrayNewDefault, []ValueType{ValueTypeI32}
 	case OpcodeGCArrayNew:
 		// The initial element, then the i32 length.
-		mode, operandCount, valueCount = GCArrayNew, elemSlots+1, 2
+		mode, wants = GCArrayNew, []ValueType{unpackedType(elem), ValueTypeI32}
 	case OpcodeGCArrayNewFixed:
 		mode = GCArrayNewFixed
 		count, n2, err := leb128.LoadUint32(data[read:])
@@ -584,27 +658,37 @@ func evalGCConstExpr(op OpcodeGC, data []byte, stack *[]uint64, typeStack *[]Val
 			return read, 0, fmt.Errorf("read element count for %s: %w", name, err)
 		}
 		read += n2
-		operandCount, valueCount = int(count)*elemSlots, int(count)
+		if int(count) > len(*typeStack) {
+			return read, 0, fmt.Errorf("%s: expected %d operands but the stack has %d", name, count, len(*typeStack))
+		}
+		wants = make([]ValueType, count)
+		for i := range wants {
+			wants[i] = unpackedType(elem)
+		}
 	default:
 		return read, 0, fmt.Errorf("%s is not supported in a constant expression", name)
 	}
 
-	operands := pop(operandCount, valueCount)
+	ops, err := operands(wants...)
+	if err != nil {
+		return read, 0, err
+	}
 	var ref uint64
 	if env.inst != nil {
 		switch mode {
 		case GCStructNew, GCArrayNewFixed:
-			ref = RunGC(env.inst, mode, uint64(typeIndex), 0, 0, 0, 0, operands)
+			ref = RunGC(env.inst, mode, uint64(typeIndex), 0, 0, 0, 0, ops)
 		case GCArrayNew:
 			// The operands were pushed as (init..., length), the init being one word or, for a
 			// vector element, its low half then its high half.
+			elemSlots := int(SlotsForStorageType(elem))
 			var initHi uint64
 			if elemSlots == 2 {
-				initHi = operands[1]
+				initHi = ops[1]
 			}
-			ref = RunGC(env.inst, mode, uint64(typeIndex), operands[elemSlots], operands[0], initHi, 0, nil)
+			ref = RunGC(env.inst, mode, uint64(typeIndex), ops[elemSlots], ops[0], initHi, 0, nil)
 		case GCArrayNewDefault:
-			ref = RunGC(env.inst, mode, uint64(typeIndex), operands[0], 0, 0, 0, nil)
+			ref = RunGC(env.inst, mode, uint64(typeIndex), ops[0], 0, 0, 0, nil)
 		default:
 			ref = RunGC(env.inst, mode, uint64(typeIndex), 0, 0, 0, 0, nil)
 		}
