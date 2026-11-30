@@ -62,15 +62,8 @@ func (b *builder) runPreBlockLayoutPasses() {
 
 type dominatedMemoryBound struct {
 	base ValueID
-	// memLen is the resolved-alias ValueID of the memory-length operand the
-	// bounds check compared against. Under the multi-memory proposal, distinct
-	// memories load their length from distinct opaque-context offsets and so
-	// necessarily produce distinct SSA values here (see getMemoryLenValue) --
-	// matching on it (in addition to base/ceil) is what keeps a bound proven
-	// for one memory from being incorrectly reused to eliminate a check
-	// against a different memory that happens to share the same base address
-	// value and a smaller-or-equal ceil.
-	memLen ValueID
+	// memLen is the memory the bounds check compared against the length of. See memoryOf.
+	memLen memoryID
 	ceil   uint64
 	next   int
 }
@@ -105,7 +98,7 @@ func passDominatedMemoryBoundsEliminationOpt(b *builder) {
 	}
 }
 
-func memoryBoundsCheckData(b *builder, instr *Instruction) (base, memLen ValueID, ceil uint64, ok bool) {
+func memoryBoundsCheckData(b *builder, instr *Instruction) (base ValueID, memLen memoryID, ceil uint64, ok bool) {
 	base, memLen, ceil, _, _, ok = memoryBoundsCheckParts(b, instr)
 	return
 }
@@ -197,10 +190,11 @@ type cloneMark struct {
 // its place in the source, only a check of the same place widens.
 func passWidenMemoryBoundsOpt(b *builder) {
 	type open struct {
-		base, memLen ValueID
-		ceil         uint64
-		check        *Instruction
-		ext, lenV    Value
+		base      ValueID
+		memLen    memoryID
+		ceil      uint64
+		check     *Instruction
+		ext, lenV Value
 	}
 	var opens []open
 	for _, blk := range b.reversePostOrderedBasicBlocks {
@@ -255,7 +249,7 @@ func (b *builder) insertBefore(blk *basicBlock, at, instr *Instruction) Value {
 
 // memoryBoundsCheckParts is memoryBoundsCheckData with the zero-extended address and the memory length it
 // compares.
-func memoryBoundsCheckParts(b *builder, instr *Instruction) (base, memLen ValueID, ceil uint64, ext, lenV Value, ok bool) {
+func memoryBoundsCheckParts(b *builder, instr *Instruction) (base ValueID, memLen memoryID, ceil uint64, ext, lenV Value, ok bool) {
 	if instr.opcode != OpcodeExitIfTrueWithCode {
 		return
 	}
@@ -283,7 +277,7 @@ func memoryBoundsCheckParts(b *builder, instr *Instruction) (base, memLen ValueI
 		if from, to, _ := extend.ExtendData(); from != 32 || to != 64 {
 			return
 		}
-		return b.resolveAlias(extend.Arg()).ID(), b.resolveAlias(memLenV).ID(), uint64(constant.ConstantVal()), lenOperand, memLenV, true
+		return b.addressBase(extend.Arg()), b.memoryOf(memLenV), uint64(constant.ConstantVal()), lenOperand, memLenV, true
 	}
 	if cond != IntegerCmpCondUnsignedLessThan {
 		return
@@ -309,10 +303,44 @@ func memoryBoundsCheckParts(b *builder, instr *Instruction) (base, memLen ValueI
 	if from != 32 || to != 64 {
 		return
 	}
-	return b.resolveAlias(extend.Arg()).ID(), b.resolveAlias(lenOperand).ID(), ceil, extended, lenOperand, true
+	return b.addressBase(extend.Arg()), b.memoryOf(lenOperand), ceil, extended, lenOperand, true
 }
 
-func (b *builder) hasDominatingMemoryBound(blk *basicBlock, base, memLen ValueID, ceil uint64) bool {
+// memoryID identifies the memory a bounds check compares an address against the length of.
+type memoryID struct {
+	root      ValueID
+	off, off2 uint32
+	depth     uint8
+}
+
+// memoryOf identifies the memory memLen is the length of: where it is loaded from the module context,
+// directly or through the memory's instance, the place it is loaded from, which every reload shares. A
+// memory never shrinks, so a bound proven against one load of its length holds against any later one.
+// Distinct memories are at distinct places, so a bound of one never stands for another.
+func (b *builder) memoryOf(memLen Value) memoryID {
+	memLen = b.resolveAlias(memLen)
+	l := b.InstructionOfValue(memLen)
+	if l == nil || l.opcode != OpcodeLoad || !l.contextLoad {
+		return memoryID{root: memLen.ID()}
+	}
+	ptr := b.resolveAlias(l.v)
+	if p := b.InstructionOfValue(ptr); p != nil && p.opcode == OpcodeLoad && p.contextLoad {
+		return memoryID{root: b.resolveAlias(p.v).ID(), off: uint32(p.u1), off2: uint32(l.u1), depth: 2}
+	}
+	return memoryID{root: ptr.ID(), off: uint32(l.u1), depth: 1}
+}
+
+// addressBase is what identifies the 32-bit address addr in a bounds check: the 64-bit value it wraps,
+// where it is a wrap, since every block wrapping a value has a wrap of its own.
+func (b *builder) addressBase(addr Value) ValueID {
+	addr = b.resolveAlias(addr)
+	if def := b.InstructionOfValue(addr); def != nil && def.opcode == OpcodeIreduce {
+		return b.resolveAlias(def.v).ID()
+	}
+	return addr.ID()
+}
+
+func (b *builder) hasDominatingMemoryBound(blk *basicBlock, base ValueID, memLen memoryID, ceil uint64) bool {
 	for {
 		for i := b.dominatedMemoryBoundHeads[blk.id]; i >= 0; i = b.dominatedMemoryBounds[i].next {
 			bound := &b.dominatedMemoryBounds[i]
@@ -328,7 +356,7 @@ func (b *builder) hasDominatingMemoryBound(blk *basicBlock, base, memLen ValueID
 	}
 }
 
-func (b *builder) recordDominatingMemoryBound(blk *basicBlock, base, memLen ValueID, ceil uint64) {
+func (b *builder) recordDominatingMemoryBound(blk *basicBlock, base ValueID, memLen memoryID, ceil uint64) {
 	head := b.dominatedMemoryBoundHeads[blk.id]
 	for i := head; i >= 0; i = b.dominatedMemoryBounds[i].next {
 		bound := &b.dominatedMemoryBounds[i]

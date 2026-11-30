@@ -130,6 +130,68 @@ func TestPassDominatedMemoryBoundsElimination(t *testing.T) {
 		passDominatedMemoryBoundsEliminationOpt(b)
 		require.Equal(t, 2, countMemoryBoundsChecks(b))
 	})
+
+	// twoBlocks checks an address in entry and again, for a smaller ceil, in a block entry dominates, each
+	// computing its address and memory length with addr and length, and returns how many checks are left.
+	twoBlocks := func(addr func(b *builder, x Value) Value, length func(b *builder, ctx Value) Value) int {
+		b := NewBuilder().(*builder)
+		entry, child := b.AllocateBasicBlock(), b.AllocateBasicBlock()
+		ctx, x := entry.AddParam(b, TypeI64), entry.AddParam(b, TypeI64)
+		b.SetCurrentBlock(entry)
+		insertMemoryBoundsCheck(b, ctx, length(b, ctx), addr(b, x), 8)
+		b.AllocateInstruction().AsJump(ValuesNil, child).Insert(b)
+		b.Seal(entry)
+		b.SetCurrentBlock(child)
+		insertMemoryBoundsCheck(b, ctx, length(b, ctx), addr(b, x), 4)
+		b.AllocateInstruction().AsReturn(ValuesNil).Insert(b)
+		b.Seal(child)
+		passCalculateImmediateDominators(b)
+		passDominatedMemoryBoundsEliminationOpt(b)
+		return countMemoryBoundsChecks(b)
+	}
+	wrap := func(b *builder, x Value) Value {
+		return b.AllocateInstruction().AsIreduce(x, TypeI32).Insert(b).Return()
+	}
+	load := func(b *builder, from Value, off uint32) Value {
+		return b.AllocateInstruction().AsLoad(from, off, TypeI64).MarkContextLoad().Insert(b).Return()
+	}
+	localLen := func(off uint32) func(b *builder, ctx Value) Value {
+		return func(b *builder, ctx Value) Value { return load(b, ctx, off) }
+	}
+
+	t.Run("wraps of one value in two blocks", func(t *testing.T) {
+		var memLen Value
+		require.Equal(t, 1, twoBlocks(wrap, func(b *builder, ctx Value) Value {
+			if !memLen.Valid() {
+				memLen = load(b, ctx, 16)
+			}
+			return memLen
+		}))
+	})
+
+	t.Run("length reloaded from one place", func(t *testing.T) {
+		require.Equal(t, 1, twoBlocks(wrap, localLen(16)))
+	})
+
+	t.Run("imported memory's length reloaded through its instance", func(t *testing.T) {
+		require.Equal(t, 1, twoBlocks(wrap, func(b *builder, ctx Value) Value { return load(b, load(b, ctx, 16), 8) }))
+	})
+
+	t.Run("lengths loaded from two places", func(t *testing.T) {
+		offs := []uint32{16, 32}
+		require.Equal(t, 2, twoBlocks(wrap, func(b *builder, ctx Value) Value {
+			off := offs[0]
+			offs = offs[1:]
+			return load(b, ctx, off)
+		}))
+	})
+
+	t.Run("wraps of two values", func(t *testing.T) {
+		require.Equal(t, 2, twoBlocks(func(b *builder, x Value) Value {
+			y := b.AllocateInstruction().AsIadd(x, b.AllocateInstruction().AsIconst64(0).Insert(b).Return()).Insert(b).Return()
+			return wrap(b, y)
+		}, localLen(16)))
+	})
 }
 
 func TestBuilder_passes(t *testing.T) {
