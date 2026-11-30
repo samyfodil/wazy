@@ -1,6 +1,7 @@
 package wazy
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -162,6 +163,53 @@ func TestLookupFunction_importedFunctionInATable(t *testing.T) {
 			got, err := f.Call(ctx)
 			require.NoError(t, err)
 			require.Equal(t, uint64(3), got[0])
+		})
+	}
+}
+
+// wrongTypeInElem is
+//
+//	(type $t1 (func (result externref)))
+//	(type $t2 (func (result i64)))
+//	(table $tab 1 (ref null $t1))
+//	(func $f1 (type $t1) (ref.null extern))
+//	(func $f2 (type $t2) (i64.const 0x4141414140))
+//	(elem (table $tab) (i32.const 0) (ref $t1) (ref.func $f2))
+//	(func (export "go") (result externref)
+//	  (call_ref $t1 (ref.as_non_null (table.get $tab (i32.const 0)))))
+//
+// which no validator accepts: $f2 is not a $t1.
+var wrongTypeInElem = []byte{
+	0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x02, 0x60,
+	0x00, 0x01, 0x6f, 0x60, 0x00, 0x01, 0x7e, 0x03, 0x04, 0x03, 0x00, 0x01,
+	0x00, 0x04, 0x05, 0x01, 0x63, 0x00, 0x00, 0x01, 0x07, 0x06, 0x01, 0x02,
+	0x67, 0x6f, 0x00, 0x02, 0x09, 0x0c, 0x01, 0x06, 0x00, 0x41, 0x00, 0x0b,
+	0x64, 0x00, 0x01, 0xd2, 0x01, 0x0b, 0x0a, 0x1a, 0x03, 0x04, 0x00, 0xd0,
+	0x6f, 0x0b, 0x09, 0x00, 0x42, 0xc0, 0x82, 0x85, 0x8a, 0x94, 0x08, 0x0b,
+	0x09, 0x00, 0x41, 0x00, 0x25, 0x00, 0xd4, 0x14, 0x00, 0x0b,
+}
+
+// An element segment of a concrete function type takes only functions of that type. call_ref through the
+// table trusts the segment's type, so a $f2 let in returns its i64 as the externref the caller expects.
+func TestElem_refFuncOfAnotherTypeIsRejected(t *testing.T) {
+	ctx := context.Background()
+	rightType := bytes.Clone(wrongTypeInElem)
+	i := bytes.Index(rightType, []byte{0xd2, 1, 0x0b})
+	require.True(t, i > 0)
+	rightType[i+1] = 0 // ref.func $f1
+	for name, config := range identityConfigs() {
+		t.Run(name, func(t *testing.T) {
+			r := NewRuntimeWithConfig(ctx, config.WithCoreFeatures(api.CoreFeaturesV3))
+			defer r.Close(ctx)
+			_, err := r.CompileModule(ctx, wrongTypeInElem)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "must be (ref 0) but was (ref 1)")
+
+			mod, err := r.Instantiate(ctx, rightType)
+			require.NoError(t, err)
+			got, err := mod.ExportedFunction("go").Call(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(0), got[0])
 		})
 	}
 }
