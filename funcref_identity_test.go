@@ -7,9 +7,10 @@ import (
 	"github.com/samyfodil/wazy/api"
 	"github.com/samyfodil/wazy/internal/platform"
 	"github.com/samyfodil/wazy/internal/testing/require"
+	"github.com/samyfodil/wazy/table"
 )
 
-func identityConfigs(t *testing.T) map[string]RuntimeConfig {
+func identityConfigs() map[string]RuntimeConfig {
 	configs := map[string]RuntimeConfig{"interpreter": NewRuntimeConfigInterpreter()}
 	if platform.CompilerSupported() {
 		configs["compiler"] = NewRuntimeConfigCompiler()
@@ -43,7 +44,7 @@ var importer = []byte{
 // the defining module gives, so a host comparing references sees the same function.
 func TestFuncref_importSharesTheDefinersReference(t *testing.T) {
 	ctx := context.Background()
-	for name, config := range identityConfigs(t) {
+	for name, config := range identityConfigs() {
 		t.Run(name, func(t *testing.T) {
 			r := NewRuntimeWithConfig(ctx, config)
 			defer r.Close(ctx)
@@ -72,7 +73,7 @@ var externGlobal = []byte{
 // global holds the i31 made external, not null.
 func TestConstExpr_externConvertAnyKeepsTheValue(t *testing.T) {
 	ctx := context.Background()
-	for name, config := range identityConfigs(t) {
+	for name, config := range identityConfigs() {
 		t.Run(name, func(t *testing.T) {
 			r := NewRuntimeWithConfig(ctx, config)
 			defer r.Close(ctx)
@@ -80,6 +81,87 @@ func TestConstExpr_externConvertAnyKeepsTheValue(t *testing.T) {
 			require.NoError(t, err)
 			g := mod.ExportedGlobal("g").Get()
 			require.NotEqual(t, uint64(0), g)
+		})
+	}
+}
+
+// nonNullExternGlobal is externGlobal with the global typed (ref extern): the conversion of a non-null i31
+// is non-null, so the module is valid.
+var nonNullExternGlobal = []byte{
+	0, 'a', 's', 'm', 1, 0, 0, 0,
+	6, 11, 1, 0x64, 0x6f, 0, 0x41, 5, 0xfb, 28, 0xfb, 27, 0x0b,
+	7, 5, 1, 1, 'g', 3, 0,
+}
+
+func TestConstExpr_externConvertAnyKeepsNonNullability(t *testing.T) {
+	ctx := context.Background()
+	for name, config := range identityConfigs() {
+		t.Run(name, func(t *testing.T) {
+			r := NewRuntimeWithConfig(ctx, config)
+			defer r.Close(ctx)
+			mod, err := r.Instantiate(ctx, nonNullExternGlobal)
+			require.NoError(t, err)
+			require.NotEqual(t, uint64(0), mod.ExportedGlobal("g").Get())
+		})
+	}
+}
+
+// forgedExternGlobal initializes an externref global to extern.convert_any (i64.const 5): a reference the
+// guest made up, which validation rejects.
+var forgedExternGlobal = []byte{
+	0, 'a', 's', 'm', 1, 0, 0, 0,
+	6, 8, 1, 0x6f, 0, 0x42, 5, 0xfb, 27, 0x0b,
+}
+
+func TestConstExpr_cannotForgeAReference(t *testing.T) {
+	ctx := context.Background()
+	for name, config := range identityConfigs() {
+		t.Run(name, func(t *testing.T) {
+			r := NewRuntimeWithConfig(ctx, config)
+			defer r.Close(ctx)
+			_, err := r.CompileModule(ctx, forgedExternGlobal)
+			require.Error(t, err)
+		})
+	}
+}
+
+// threeFuncs exports a, b and c, each () -> i32 returning 1, 2 and 3.
+var threeFuncs = []byte{
+	0, 'a', 's', 'm', 1, 0, 0, 0,
+	1, 5, 1, 0x60, 0, 1, 0x7f,
+	3, 4, 3, 0, 0, 0,
+	7, 13, 3, 1, 'a', 0, 0, 1, 'b', 0, 1, 1, 'c', 0, 2,
+	10, 16, 3, 4, 0, 0x41, 1, 0x0b, 4, 0, 0x41, 2, 0x0b, 4, 0, 0x41, 3, 0x0b,
+}
+
+// tableOfC imports a, b and c from "three" and exports t, a table holding only c.
+var tableOfC = []byte{
+	0, 'a', 's', 'm', 1, 0, 0, 0,
+	1, 5, 1, 0x60, 0, 1, 0x7f,
+	2, 31, 3,
+	5, 't', 'h', 'r', 'e', 'e', 1, 'a', 0, 0,
+	5, 't', 'h', 'r', 'e', 'e', 1, 'b', 0, 0,
+	5, 't', 'h', 'r', 'e', 'e', 1, 'c', 0, 0,
+	4, 4, 1, 0x70, 0, 1,
+	7, 5, 1, 1, 't', 1, 0,
+	9, 7, 1, 0, 0x41, 0, 0x0b, 1, 2,
+}
+
+// A table entry for an imported function is found as that function: looking up c calls c, not another import.
+func TestLookupFunction_importedFunctionInATable(t *testing.T) {
+	ctx := context.Background()
+	for name, config := range identityConfigs() {
+		t.Run(name, func(t *testing.T) {
+			r := NewRuntimeWithConfig(ctx, config)
+			defer r.Close(ctx)
+			_, err := r.InstantiateWithConfig(ctx, threeFuncs, NewModuleConfig().WithName("three"))
+			require.NoError(t, err)
+			imp, err := r.InstantiateWithConfig(ctx, tableOfC, NewModuleConfig().WithName("importer"))
+			require.NoError(t, err)
+			f := table.LookupFunction(imp, 0, 0, nil, []api.ValueType{api.ValueTypeI32})
+			got, err := f.Call(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), got[0])
 		})
 	}
 }
