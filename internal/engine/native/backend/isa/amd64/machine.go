@@ -20,6 +20,7 @@ func NewBackend() backend.Machine {
 		cpuFeatures:                         platform.CpuFeatures,
 		regAlloc:                            regalloc.NewAllocator[*instruction, *labelPosition, *regAllocFn](regInfo),
 		spillSlots:                          map[regalloc.VRegID]int64{},
+		spillSlotOwners:                     map[regalloc.VRegID]regalloc.VRegID{},
 		remat:                               map[regalloc.VRegID]uint64{},
 		amodePool:                           nativeapi.NewPool[amode](nil),
 		labelPositionPool:                   nativeapi.NewIDedPool[labelPosition](resetLabelPosition),
@@ -79,6 +80,8 @@ type (
 
 		spillSlotSize int64
 		spillSlots    map[regalloc.VRegID]int64
+		// spillSlotOwners maps a value spilling to another's slot to that other; see ShareSpillSlot.
+		spillSlotOwners map[regalloc.VRegID]regalloc.VRegID
 		// hasEHContext is set (via SetHasEHContext) for functions containing
 		// a try_table with catch clauses. When true, RegAlloc reserves the
 		// first ehCtxReservedSlotSize bytes of the spill-slot region for the
@@ -271,6 +274,7 @@ func (m *machine) Reset() {
 	for _, key := range m.clobberedRegs {
 		delete(m.spillSlots, regalloc.VRegID(key))
 	}
+	clear(m.spillSlotOwners)
 
 	m.stackBoundsCheckDisabled = false
 	m.hasEHContext = false
@@ -3022,6 +3026,9 @@ func (m *machine) allocateLabel() (label, *labelPosition) {
 }
 
 func (m *machine) getVRegSpillSlotOffsetFromSP(id regalloc.VRegID, size byte) int64 {
+	if owner, ok := m.spillSlotOwners[id]; ok {
+		id = owner
+	}
 	offset, ok := m.spillSlots[id]
 	if !ok {
 		// Natural alignment: bump-allocating packs an 8-byte slot right after a 4-byte one and

@@ -253,3 +253,20 @@ func TestMachineSwap(t *testing.T) {
 		})
 	}
 }
+
+func TestMachine_ShareSpillSlot(t *testing.T) {
+	_, _, m := newSetupWithMockContext()
+	f := &regAllocFn{m: m}
+	owner, v, remat := regalloc.VReg(100), regalloc.VReg(101), regalloc.VReg(102)
+	m.remat[remat.ID()] = 7
+
+	require.True(t, f.ShareSpillSlot(v, owner))
+	require.False(t, f.ShareSpillSlot(remat, owner), "a rematerialized value is never stored, so its reload would not find it")
+	slot := m.getVRegSpillSlotOffsetFromSP(owner.ID(), 8)
+	require.Equal(t, slot, m.getVRegSpillSlotOffsetFromSP(v.ID(), 8))
+	require.NotEqual(t, slot, m.getVRegSpillSlotOffsetFromSP(remat.ID(), 8))
+
+	m.Reset()
+	require.NotEqual(t, m.getVRegSpillSlotOffsetFromSP(owner.ID(), 8), m.getVRegSpillSlotOffsetFromSP(v.ID(), 8),
+		"the next function's values share nothing")
+}

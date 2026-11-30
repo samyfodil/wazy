@@ -59,6 +59,8 @@ func (m *mockFunction) SwapBefore(x1, x2, tmp VReg, instr *mockInstr) { panic("T
 
 func (m *mockFunction) InsertMoveBefore(dst, src VReg, instr *mockInstr) { panic("TODO") }
 
+func (m *mockFunction) ShareSpillSlot(v, owner VReg) bool { return false }
+
 func newMockFunction(blocks ...*mockBlock) *mockFunction {
 	return &mockFunction{blocks: blocks}
 }

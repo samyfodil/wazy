@@ -112,6 +112,16 @@ func (f *regAllocFn) InsertMoveBefore(dst, src regalloc.VReg, instr *instruction
 	f.m.insertMoveBefore(dst, src, instr)
 }
 
+// ShareSpillSlot implements regalloc.Function.
+func (f *regAllocFn) ShareSpillSlot(v, owner regalloc.VReg) bool {
+	m := f.m
+	if _, ok := m.remat[v.ID()]; ok {
+		return false
+	}
+	m.spillSlotOwners[v.ID()] = owner.ID()
+	return true
+}
+
 // LoopNestingForestChild implements regalloc.Function.
 func (f *regAllocFn) LoopNestingForestChild(pos *labelPosition, i int) *labelPosition {
 	childSB := pos.sb.LoopNestingForestChildren()[i]

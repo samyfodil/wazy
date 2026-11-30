@@ -126,6 +126,8 @@ type (
 		// Also note that this is only known after register allocation.
 		spillSlotSize int64
 		spillSlots    map[regalloc.VRegID]int64 // regalloc.VRegID to offset.
+		// spillSlotOwners maps a value spilling to another's slot to that other; see ShareSpillSlot.
+		spillSlotOwners map[regalloc.VRegID]regalloc.VRegID
 		// remat holds the bits of each constant LICM pinned, by its VReg: spilling one stores
 		// nothing and reloading it loads the constant again. See insertReloadRegisterAt.
 		remat map[regalloc.VRegID]uint64
@@ -226,6 +228,7 @@ func resetLabelPosition(l *labelPosition) {
 func NewBackend() backend.Machine {
 	m := &machine{
 		spillSlots:        make(map[regalloc.VRegID]int64),
+		spillSlotOwners:   make(map[regalloc.VRegID]regalloc.VRegID),
 		remat:             map[regalloc.VRegID]uint64{},
 		regAlloc:          regalloc.NewAllocator[*instruction, *labelPosition, *regAllocFn](regInfo),
 		amodePool:         nativeapi.NewPool[addressMode](resetAddressMode),
@@ -382,6 +385,7 @@ func (m *machine) Reset() {
 	for _, key := range m.clobberedRegs {
 		delete(m.spillSlots, regalloc.VRegID(key))
 	}
+	clear(m.spillSlotOwners)
 	m.clobberedRegs = m.clobberedRegs[:0]
 	m.regAllocStarted = false
 	m.hasEHContext = false
@@ -828,6 +832,9 @@ func (m *machine) InsertReturn() {
 }
 
 func (m *machine) getVRegSpillSlotOffsetFromSP(id regalloc.VRegID, size byte) int64 {
+	if owner, ok := m.spillSlotOwners[id]; ok {
+		id = owner
+	}
 	offset, ok := m.spillSlots[id]
 	if !ok {
 		// Align the slot to its own size (always 4, 8 or 16). The returned offset adds 16,

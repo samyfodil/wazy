@@ -3316,3 +3316,120 @@ func constExprV128(lo, hi uint64) wasm.ConstantExpression {
 		},
 	)
 }
+
+// DispatchLoopValues is how many i64s DispatchLoop carries around its loop: more than either ISA has
+// registers for.
+const DispatchLoopValues = 48
+
+// DispatchLoop carries DispatchLoopValues i64s, computed before it, around a loop that picks a case with
+// br_table, as an emulator's translated code does: each case changes one value and passes all the others
+// back unchanged.
+// It takes the trip count, greater than zero, and returns DispatchLoopResult of it.
+var DispatchLoop = TestCase{Name: "dispatch_loop", Module: dispatchLoop()}
+
+func dispatchLoop() *wasm.Module {
+	const k = DispatchLoopValues
+	locals := make([]wasm.ValueType, k)
+	var body []byte
+	for i := range k {
+		locals[i] = i64
+		body = append(body, wasm.OpcodeLocalGet, 0, wasm.OpcodeI64ExtendI32U, wasm.OpcodeI64Const)
+		body = append(body, leb128.EncodeInt64(int64(i+1)*3)...)
+		body = append(body, wasm.OpcodeI64Mul, wasm.OpcodeLocalSet, byte(1+i))
+	}
+	body = append(body, wasm.OpcodeBlock, blockSignature_vv, wasm.OpcodeLoop, blockSignature_vv)
+	for range k {
+		body = append(body, wasm.OpcodeBlock, blockSignature_vv)
+	}
+	body = append(body, wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Const, 7, wasm.OpcodeI32Mul,
+		wasm.OpcodeI32Const, k, wasm.OpcodeI32RemU, wasm.OpcodeBrTable, k)
+	for i := range k {
+		body = append(body, byte(i))
+	}
+	body = append(body, k-1)
+	for c := range k {
+		body = append(body, wasm.OpcodeEnd,
+			wasm.OpcodeLocalGet, byte(1+c), wasm.OpcodeLocalGet, byte(1+(c+1)%k), wasm.OpcodeI64Add,
+			wasm.OpcodeLocalSet, byte(1+c),
+			wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Const, 1, wasm.OpcodeI32Sub, wasm.OpcodeLocalTee, 0,
+			wasm.OpcodeBrIf, byte(k-1-c), wasm.OpcodeBr, byte(k-c))
+	}
+	body = append(body, wasm.OpcodeEnd, wasm.OpcodeEnd, wasm.OpcodeI64Const, 0)
+	for i := range k {
+		body = append(body, wasm.OpcodeI64Const, 31, wasm.OpcodeI64Mul, wasm.OpcodeLocalGet, byte(1+i), wasm.OpcodeI64Add)
+	}
+	body = append(body, wasm.OpcodeEnd)
+	return SingleFunctionModule(wasm.FunctionType{Params: []wasm.ValueType{i32}, Results: []wasm.ValueType{i64}}, body, locals)
+}
+
+// DispatchLoopResult is what DispatchLoop returns for n trips.
+func DispatchLoopResult(n uint32) uint64 {
+	const k = DispatchLoopValues
+	var x [k]uint64
+	for i := range x {
+		x[i] = uint64(n) * uint64(i+1) * 3
+	}
+	for {
+		c := n * 7 % k
+		x[c] += x[(c+1)%k]
+		if n--; n == 0 {
+			break
+		}
+	}
+	var acc uint64
+	for _, v := range x {
+		acc = acc*31 + v
+	}
+	return acc
+}
+
+const LoopReadsStartValues = 24
+
+// LoopReadsStart carries LoopReadsStartValues i64s around a loop that also reads each one's start value,
+// computed before it, on every trip: more values in all than there are registers.
+// It takes the trip count, greater than zero, and returns LoopReadsStartResult of it.
+var LoopReadsStart = TestCase{Name: "loop_reads_start", Module: loopReadsStart()}
+
+func loopReadsStart() *wasm.Module {
+	const k = LoopReadsStartValues
+	locals := make([]wasm.ValueType, 2*k)
+	var body []byte
+	for i := range k {
+		locals[i], locals[k+i] = i64, i64
+		body = append(body, wasm.OpcodeLocalGet, 0, wasm.OpcodeI64ExtendI32U, wasm.OpcodeI64Const)
+		body = append(body, leb128.EncodeInt64(int64(i+1)*5)...)
+		body = append(body, wasm.OpcodeI64Mul, wasm.OpcodeLocalTee, byte(1+i), wasm.OpcodeLocalSet, byte(1+k+i))
+	}
+	body = append(body, wasm.OpcodeLoop, blockSignature_vv)
+	for i := range k {
+		body = append(body, wasm.OpcodeLocalGet, byte(1+k+i), wasm.OpcodeI64Const, 3, wasm.OpcodeI64Mul,
+			wasm.OpcodeLocalGet, byte(1+i), wasm.OpcodeI64Add, wasm.OpcodeLocalSet, byte(1+k+i))
+	}
+	body = append(body, wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Const, 1, wasm.OpcodeI32Sub, wasm.OpcodeLocalTee, 0,
+		wasm.OpcodeBrIf, 0, wasm.OpcodeEnd, wasm.OpcodeI64Const, 0)
+	for i := range k {
+		body = append(body, wasm.OpcodeI64Const, 31, wasm.OpcodeI64Mul, wasm.OpcodeLocalGet, byte(1+k+i), wasm.OpcodeI64Add)
+	}
+	body = append(body, wasm.OpcodeEnd)
+	return SingleFunctionModule(wasm.FunctionType{Params: []wasm.ValueType{i32}, Results: []wasm.ValueType{i64}}, body, locals)
+}
+
+// LoopReadsStartResult is what LoopReadsStart returns for n trips.
+func LoopReadsStartResult(n uint32) uint64 {
+	const k = LoopReadsStartValues
+	var s, y [k]uint64
+	for i := range s {
+		s[i] = uint64(n) * uint64(i+1) * 5
+		y[i] = s[i]
+	}
+	for range n {
+		for i := range y {
+			y[i] = y[i]*3 + s[i]
+		}
+	}
+	var acc uint64
+	for _, v := range y {
+		acc = acc*31 + v
+	}
+	return acc
+}

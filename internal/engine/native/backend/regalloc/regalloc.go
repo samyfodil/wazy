@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"strings"
 
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
@@ -287,6 +288,12 @@ type (
 		// feedsReg is the fixed register this value is copied into, if any, such as a call's argument
 		// register.
 		feedsReg RealReg
+		// feedBlk is the block of the copy into feeds.
+		feedBlk B
+		// slotOf is the block parameter whose spill slot this value spills to, if any, and slotShared is
+		// whether a value spills to this block parameter's slot. See shareSpillSlots.
+		slotOf     *vrState[I, B, f]
+		slotShared bool
 		// homeReg is, for a block parameter, the register its block starts with it in, once known.
 		// A value feeding it is best defined there, which makes the copy into it a no-op.
 		homeReg RealReg
@@ -392,6 +399,10 @@ func resetVrState[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) {
 	if vs.feeds != nil {
 		vs.feeds, vs.feeds2 = nil, nil
 	}
+	if vs.slotOf != nil {
+		vs.slotOf = nil
+	}
+	vs.slotShared = false
 	vs.isPhi = false
 	vs.desiredLoc = desiredLocUnspecified
 	// The pointer fields are only set for VRegs the function actually defines, so on the states reused
@@ -406,6 +417,9 @@ func resetVrState[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) {
 	}
 	if vs.lca != nilBlk {
 		vs.lca = nilBlk
+	}
+	if vs.feedBlk != nilBlk {
+		vs.feedBlk = nilBlk
 	}
 	if vs.phiDefInstList != nil {
 		vs.phiDefInstList = nil
@@ -631,6 +645,7 @@ func (a *Allocator[I, B, F]) DoAllocation(f F) {
 	a.edges = a.edges[:0]
 	a.computeLoopDepths(f)
 	a.livenessAnalysis(f)
+	a.shareSpillSlots(f)
 	a.propagateCrossings()
 	a.computeLoopClobbers()
 	a.distPending = true
@@ -787,7 +802,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 				}
 			}
 			if isCopy {
-				a.recordFeed(rec.def, ndefs, uses)
+				a.recordFeed(blk, rec.def, ndefs, uses)
 			}
 			a.instrUses = append(a.instrUses, uses...)
 			rec.usesEnd = int32(len(a.instrUses))
@@ -1123,6 +1138,26 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 		rec := &recs[len(recs)-1-instrIndex]
 		useBegin = a.useEnds[instrIndex]
 		instrIndex++
+		// A copy into a phi whose slot already holds the value defines the phi without a store: the phi is
+		// passed to itself, or the value, reloaded for the copy, spills to the phi's slot. Nor does it need
+		// a register if the phi is to be on the stack, or may be and no register is free: the copy is then
+		// a no-op, rather than a reload whose register the next copy takes.
+		var inSlot bool
+		if rec.copy && len(uses) == 1 && !rec.def.IsRealReg() {
+			if p := s.getVRegState(rec.def.ID()); p.isPhi {
+				src := s.getVRegState(uses[0].ID())
+				inSlot = src == p || (src.slotOf == p && src.r == RealRegInvalid)
+				if inSlot && (p.desiredLoc.stack() || p.desiredLoc == desiredLocUnspecified && src != p &&
+					s.findAllocatable(a.allocatable[rec.def.RegType()], p.crosses) == RealRegInvalid) {
+					if src != p {
+						a.recordReload(f, src, blk)
+					}
+					a.passToStackSlot(instr, src, rec.def, uses[0], useBegin-1)
+					pc++
+					continue
+				}
+			}
+		}
 		for _, use := range uses {
 			if use.IsRealReg() {
 				r := use.RealReg()
@@ -1318,7 +1353,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 						f.StoreRegisterAfter(dr, instr)
 						// Release the real register as it's not used anymore.
 						s.releaseRealReg(r)
-					} else {
+					} else if !inSlot {
 						// Only the register based phis are necessary to track the defining instructions
 						// since the stack-based phis are already having stores inserted ^.
 						n := a.phiDefInstListPool.Allocate()
@@ -1359,6 +1394,22 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 		// If the successor is not visited yet, finalize the start state.
 		a.finalizeStartReg(f, e.blk)
 	}
+}
+
+// passToStackSlot makes a copy into a phi whose slot already holds the value a no-op that leaves the phi in
+// its slot. src is the state of use, the copied value, and useIndex is where the copy's use is in
+// nextUseAfter.
+func (a *Allocator[I, B, F]) passToStackSlot(instr I, src *vrState[I, B, F], def, use VReg, useIndex int32) {
+	r := src.r
+	if r == RealRegInvalid {
+		// Any register makes the copy a move of a register to itself, which finalization drops.
+		r = a.allocatable[use.RegType()][0]
+	} else {
+		a.state.releaseRealReg(r)
+	}
+	src.nextUse = a.nextUseAfter[useIndex]
+	instr.AssignUse(0, use.SetRealReg(r))
+	instr.AssignDef(def.SetRealReg(r))
 }
 
 func (a *Allocator[I, B, F]) releaseCallerSavedRegs(addrReg RealReg) {
@@ -2139,7 +2190,7 @@ func (a *Allocator[I, B, F]) recordArgCopy(instr I) {
 // to one (see lowerBlockArguments). Liveness walks blocks in post-order, which reaches a loop's back edge
 // before its header has marked its parameters, so the chain is only followed once allocation needs it:
 // see homeOf.
-func (a *Allocator[I, B, F]) recordFeed(def VReg, ndefs int, uses []VReg) {
+func (a *Allocator[I, B, F]) recordFeed(blk B, def VReg, ndefs int, uses []VReg) {
 	if ndefs != 1 {
 		return
 	}
@@ -2158,10 +2209,38 @@ func (a *Allocator[I, B, F]) recordFeed(def VReg, ndefs int, uses []VReg) {
 	src, dst := s.getOrAllocateVRegState(uses[0]), s.getOrAllocateVRegState(def)
 	switch {
 	case src.feeds == nil:
-		src.feeds = dst
+		src.feeds, src.feedBlk = dst, blk
 		a.feeders = append(a.feeders, src)
 	case src.feeds != dst && src.feeds2 == nil:
 		src.feeds2 = dst
+	}
+}
+
+// shareSpillSlots has a value copied into a block parameter on an edge from outside the block's dominance
+// region, and into nothing else, spill to the parameter's slot if it is not live into the block. The two
+// are then never live at once. The parameter is live only in the region and after a copy into it, at the
+// end of a predecessor whose one successor is the block. The value is defined outside the region, so it
+// is live in it only if live into the block, and live after a copy into the parameter only if live out of
+// that predecessor, into the block, or read by a later copy on the edge, into another parameter. So a
+// loop's parameters that the code before it loads are stored to their own slots, not each to a slot of
+// its own and then copied.
+func (a *Allocator[I, B, F]) shareSpillSlots(f F) {
+	for _, src := range a.feeders {
+		p := src.feeds
+		if src.isPhi || src.feeds2 != nil || !p.isPhi || p.slotShared {
+			continue
+		}
+		h := p.defBlk
+		if src.feedBlk == h || f.LowestCommonAncestor(src.feedBlk, h) == h {
+			continue // a back edge
+		}
+		hs := a.getOrAllocateBlockState(h.ID())
+		if slices.Contains(a.liveIns(hs), src) || slices.Contains(a.loopLiveIns(hs), src) {
+			continue
+		}
+		if f.ShareSpillSlot(src.v, p.v) {
+			src.slotOf, p.slotShared = p, true
+		}
 	}
 }
 
