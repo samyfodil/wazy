@@ -176,7 +176,7 @@ wazy run -mount=.:/:ro -env-inherit app.wasm arg1 arg2
 
 | | |
 | --- | --- |
-| **Full suite + spec corpora, every commit** | `linux/amd64`, `windows/amd64`, `darwin/arm64`, on two Go versions, plus a `-race -short` run and four fuzz targets — three differential against the interpreter, one for validation. |
+| **Full suite + spec corpora, every commit** | `linux/amd64`, `windows/amd64`, `darwin/arm64`, on two Go versions (Windows on three, so Go 1.27's mapping of cached code runs too), plus a `-race -short` run and four fuzz targets — three differential against the interpreter, one for validation. |
 | **Test binaries run, every commit** | `linux/arm64` and `linux/amd64` in a `scratch` container (one variant with `PROT_EXEC` denied); FreeBSD, OpenBSD, NetBSD, DragonFly and illumos on amd64. The scratch runs exclude the spectest packages; the BSD and illumos runs also exclude `imports/**`, `sysfs` and the generated 3.0 corpus. |
 | **Cross-compiled every commit** | `plan9`, `js/wasm`, `wasip1/wasm`, `aix/ppc64`, `linux/{s390x,ppc64le,arm,386}`, `freebsd/amd64` — they build and run the interpreter; CI does not execute their suites. `riscv64` runs locally under `qemu-riscv64-static`, because the hosted runner never completes. |
 

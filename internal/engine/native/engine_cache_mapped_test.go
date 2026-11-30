@@ -1,15 +1,13 @@
 package native
 
 import (
-	"fmt"
 	"io"
 	"os"
-	"strings"
 	"testing"
-	"unsafe"
 
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/platform"
+	"github.com/samyfodil/wazy/internal/testing/mapped"
 	"github.com/samyfodil/wazy/internal/testing/require"
 )
 
@@ -30,9 +28,9 @@ func TestDeserializeCompiledModule_mapsCodeFromFile(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, staleCache)
 	require.Equal(t, code, cm.executable)
-	defer func() { require.NoError(t, platform.MunmapCodeSegment(cm.executable)) }()
-
-	require.Equal(t, f.Name(), mappingPath(t, uintptr(unsafe.Pointer(&cm.executable[0]))))
+	require.True(t, isMapped(t, f.Name()), "code is not mapped from %s", f.Name())
+	require.NoError(t, platform.MunmapCodeSegment(cm.executable))
+	require.False(t, isMapped(t, f.Name()))
 }
 
 // The mapped code is released when the rest of the entry fails to decode, or
@@ -79,27 +77,9 @@ func requireExecutableMapping(t *testing.T, f *os.File) {
 }
 
 func isMapped(t *testing.T, path string) bool {
-	maps, err := os.ReadFile("/proc/self/maps")
-	require.NoError(t, err)
-	return strings.Contains(string(maps), path)
-}
-
-// mappingPath returns the file backing the mapping that contains addr, from
-// /proc/self/maps.
-func mappingPath(t *testing.T, addr uintptr) string {
-	maps, err := os.ReadFile("/proc/self/maps")
-	require.NoError(t, err)
-	for _, line := range strings.Split(string(maps), "\n") {
-		var start, end uintptr
-		if _, err := fmt.Sscanf(line, "%x-%x", &start, &end); err != nil || addr < start || addr >= end {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 6 {
-			return ""
-		}
-		return fields[5]
+	has, ok := mapped.Has(t, path)
+	if !ok {
+		t.Skip("cannot list this platform's mappings")
 	}
-	t.Fatalf("no mapping contains %#x", addr)
-	return ""
+	return has
 }

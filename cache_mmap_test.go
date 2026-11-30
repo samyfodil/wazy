@@ -6,12 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/samyfodil/wazy/internal/platform"
+	"github.com/samyfodil/wazy/internal/testing/mapped"
 	"github.com/samyfodil/wazy/internal/testing/require"
 )
 
@@ -58,10 +58,8 @@ func TestCompilationCache_mappedCodeOutlivesCompiledModule(t *testing.T) {
 	fac := mod.ExportedFunction("fac-ssa")
 	// Check the code really is mapped, where the directory allows mapping
 	// code at all: a noexec /tmp, as in some CI containers, falls back to the copy.
-	if goruntime.GOOS == "linux" && canMapCode(t, dir) {
-		maps, err := os.ReadFile("/proc/self/maps")
-		require.NoError(t, err)
-		require.True(t, strings.Contains(string(maps), dir), "code is not mapped from %s", dir)
+	if canMapCode(t, dir) {
+		requireMappedFrom(t, dir)
 	}
 
 	var stop atomic.Bool
@@ -127,6 +125,31 @@ func TestCompilationCache_mappedCodeOutlivesCompiledModule(t *testing.T) {
 	// Nothing references the code now; collecting it releases the mapping.
 	goruntime.GC()
 	goruntime.GC()
+}
+
+// A cache directory can be removed while code mapped from it is still alive:
+// applications and tests remove theirs without waiting for the garbage
+// collector to finalize every module, which on Windows is only possible
+// because the view does not hold the file in its directory.
+func TestCompilationCache_dirRemovableWhileMapped(t *testing.T) {
+	ctx := context.Background()
+	r, dir := warmCacheRuntime(t, ctx, NewRuntimeConfigCompiler())
+	compiled, err := r.CompileModule(ctx, facWasm)
+	require.NoError(t, err)
+	mod, err := r.InstantiateModule(ctx, compiled, NewModuleConfig())
+	require.NoError(t, err)
+	if canMapCode(t, dir) {
+		requireMappedFrom(t, dir)
+	}
+
+	require.NoError(t, os.RemoveAll(dir))
+	_, err = os.Stat(dir)
+	require.True(t, os.IsNotExist(err), "%s is still there: %v", dir, err)
+
+	res, err := mod.ExportedFunction("fac-ssa").Call(ctx, 20)
+	require.NoError(t, err)
+	require.Equal(t, fac20, res[0])
+	require.NoError(t, mod.Close(ctx))
 }
 
 // Two CompiledModules of the same binary share one compiled module, mapped
@@ -203,6 +226,28 @@ func TestCompileModule_releasesFunctionBodies(t *testing.T) {
 }
 
 // canMapCode reports whether a file in dir can be mapped executable.
+// requireMappedFrom fails unless some mapping is of a file under dir, where the
+// platform can list its mappings.
+func requireMappedFrom(t *testing.T, dir string) {
+	var entries []string
+	require.NoError(t, filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			entries = append(entries, p)
+		}
+		return err
+	}))
+	for _, p := range entries {
+		has, ok := mapped.Has(t, p)
+		if !ok {
+			return
+		}
+		if has {
+			return
+		}
+	}
+	t.Fatalf("code is not mapped from %s", dir)
+}
+
 func canMapCode(t *testing.T, dir string) bool {
 	p := filepath.Join(dir, "probe")
 	require.NoError(t, os.WriteFile(p, []byte{0}, 0o600))
