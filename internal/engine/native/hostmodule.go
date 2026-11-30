@@ -8,11 +8,14 @@ import (
 	"github.com/samyfodil/wazy/internal/wasm"
 )
 
-func buildHostModuleOpaque(m *wasm.Module, listeners []api.FunctionListener) moduleContextOpaque {
+func buildHostModuleOpaque(mi *wasm.ModuleInstance, listeners []api.FunctionListener) moduleContextOpaque {
+	m := mi.Source
 	size := len(m.CodeSection)*16 + 32
 	ret := newAlignedOpaque(size)
 
-	binary.LittleEndian.PutUint64(ret[0:], uint64(uintptr(unsafe.Pointer(m))))
+	// The instance, where a wasm module's context has it too, for a table entry that names a host function
+	// to lead back to it: see moduleEngine.LookupFunction.
+	binary.LittleEndian.PutUint64(ret[0:], uint64(uintptr(unsafe.Pointer(mi))))
 
 	if len(listeners) > 0 {
 		binary.LittleEndian.PutUint64(ret[8:], uint64(uintptr(unsafe.Pointer(unsafe.SliceData(listeners)))))
@@ -48,7 +51,7 @@ func hostModuleFromOpaque(opaqueBegin uintptr) *wasm.Module {
 	sh.Data = opaqueBegin
 	sh.Len = 32
 	sh.Cap = 32
-	return *(**wasm.Module)(unsafe.Pointer(&opaqueViewOverSlice[0]))
+	return (*(**wasm.ModuleInstance)(unsafe.Pointer(&opaqueViewOverSlice[0]))).Source
 }
 
 func hostModuleListenersSliceFromOpaque(opaqueBegin uintptr) []api.FunctionListener {
@@ -112,8 +115,8 @@ func hostModuleGoFuncFromOpaque[T any](index int, opaqueBegin uintptr) T {
 // GC note: as before this refactor, the opaque buffer is a plain []byte, so
 // the data pointer word written here is invisible to the garbage collector.
 // That's fine because the object it points to is kept alive independently:
-// the module pointer stored at offset 0 (see above) keeps *wasm.Module, and
-// hence its CodeSection[i].GoFunc field — a real interface value the GC does
+// the moduleEngine keeps its *wasm.ModuleInstance, whose Source holds each
+// CodeSection[i].GoFunc field — a real interface value the GC does
 // scan — alive for as long as this opaque buffer is reachable.
 //
 // Publication note: these words are written only here, from within

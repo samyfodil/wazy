@@ -742,7 +742,7 @@ func TestModule_buildTables(t *testing.T) {
 				TableSection:   []Table{{Type: RefTypeFuncref}},
 				ElementSection: []ElementSegment{},
 			},
-			expectedTables: []*TableInstance{{References: make([]Reference, 0), Min: 0, Type: RefTypeFuncref}},
+			expectedTables: []*TableInstance{{References: make([]Reference, 0), Min: 0, Type: RefTypeFuncref, HoldsFunctions: true}},
 		},
 		{
 			name: "min/max",

@@ -16,6 +16,7 @@ func (m *ModuleInstance) ExportedTable(name string) api.Table {
 	elem, types := m.tableType(exp.Index), m.Source.TypeSection
 	return &exportedTable{
 		m:         m,
+		idx:       exp.Index,
 		t:         m.Tables[exp.Index],
 		externs:   isRefSubtypeOf(elem, RefTypeExternref, types),
 		anyExtern: isRefSubtypeOf(RefTypeExternref, elem.AsNullable(), types),
@@ -42,8 +43,9 @@ func (m *ModuleInstance) tableType(idx Index) ValueType {
 type exportedTable struct {
 	internalapi.WazyOnlyType
 
-	m *ModuleInstance
-	t *TableInstance
+	m   *ModuleInstance
+	idx Index
+	t   *TableInstance
 
 	// externs is whether every entry is an externref, which Get may return. anyExtern is whether the table can
 	// hold any externref, which Set and Grow may store: not so for (ref null noextern), whose entries are all null.
@@ -85,6 +87,40 @@ func (e *exportedTable) Set(index uint32, v uint64) bool {
 	}
 	e.t.References[index] = Reference(v)
 	return true
+}
+
+// SetFunction implements api.Table.SetFunction.
+func (e *exportedTable) SetFunction(index uint32, f api.Function) bool {
+	if !e.funcs || uint64(index) >= uint64(len(e.t.References)) {
+		return false
+	}
+	if f == nil {
+		if !e.nullable {
+			return false
+		}
+		e.t.References[index] = 0
+		return true
+	}
+	o, ok := f.(FunctionReferencer)
+	if !ok {
+		return false
+	}
+	m, ref := o.FunctionReference()
+	if m == nil || m.s != e.m.s {
+		return false
+	}
+	if elem := e.m.tableType(e.idx); elem.IsConcreteRef() &&
+		!e.m.TypeIDIsSubtypeOf(e.m.Engine.TypeIDOfReference(ref), e.m.TypeIDs[elem.TypeIndex()]) {
+		return false
+	}
+	e.t.References[index] = ref
+	return true
+}
+
+// FunctionReferencer is an api.Function that can name the reference a table holds to it, and the module
+// instance it belongs to.
+type FunctionReferencer interface {
+	FunctionReference() (*ModuleInstance, Reference)
 }
 
 // Function implements api.Table.Function.

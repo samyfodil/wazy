@@ -222,6 +222,9 @@ type TableInstance struct {
 	// Type is either RefTypeFuncref or RefTypeExternRef.
 	Type RefType
 
+	// HoldsFunctions is whether every entry is a function reference: Type is funcref or a subtype of it.
+	HoldsFunctions bool
+
 	// The following is only used when the table is exported.
 
 	// involvingModuleInstances is a set of module instances which are involved in the table instance.
@@ -396,6 +399,7 @@ func (m *ModuleInstance) buildTables(module *Module, skipBoundCheck bool, limit 
 		t := &TableInstance{
 			References: make([]Reference, tsec.Min), Min: tsec.Min, Max: tsec.Max,
 			Type: tsec.Type, IsTable64: tsec.IsTable64, limit: limit,
+			HoldsFunctions: isRefSubtypeOf(tsec.Type, RefTypeFuncref, module.TypeSection),
 		}
 		if tsec.InitExpr != nil {
 			initVals := evaluateConstExprInModuleInstance(tsec.InitExpr, m)

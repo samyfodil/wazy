@@ -329,6 +329,11 @@ func (c *callEngine) unregisterGC() {
 	}
 }
 
+// FunctionReference implements wasm.FunctionReferencer.
+func (c *callEngine) FunctionReference() (*wasm.ModuleInstance, wasm.Reference) {
+	return c.parent.module, c.parent.FunctionInstanceReference(c.indexInModule)
+}
+
 // Definition implements api.Function.
 func (c *callEngine) Definition() api.FunctionDefinition {
 	return c.parent.module.Source.FunctionDefinition(c.indexInModule)

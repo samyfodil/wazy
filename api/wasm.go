@@ -592,7 +592,9 @@ type MutableGlobal interface {
 //   - This is an interface for decoupling, not third-party implementations.
 //     All implementations are in wazy.
 //   - Like a Memory, a Table must not be used while a call into a module that
-//     can reach it is running: table.grow can reallocate it.
+//     can reach it is running: table.grow can reallocate it. The exception is a
+//     host function such a call reached, which may Set and SetFunction entries
+//     as the guest's table.set would, on the goroutine the call runs on.
 type Table interface {
 	// Size returns the number of entries in the table.
 	Size() uint32
@@ -616,6 +618,15 @@ type Table interface {
 	// Function returns the function at index, or nil when index is out of range,
 	// the entry is null, or the table does not hold functions.
 	Function(index uint32) Function
+
+	// SetFunction stores a reference to f at index, or a null entry for a nil
+	// f, as table.set would. f is a function of a module instantiated in the
+	// same Runtime, such as an ExportedFunction or one Function returned, and
+	// its module must stay open while the entry can be called. It returns false
+	// when index is out of range, the table cannot hold f (its type is not the
+	// table's element type or a subtype of it, or f is nil and entries cannot
+	// be null), or f is of another Runtime.
+	SetFunction(index uint32, f Function) bool
 
 	internalapi.WazyOnly
 }
