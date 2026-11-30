@@ -38,7 +38,7 @@ func finalized(t *testing.T, m *wasm.Module) string {
 
 // TestStackPhiPassedToItself compiles a loop carrying more values than there are registers, each trip
 // passing all but one of them back to themselves, and checks that none is reloaded from its stack slot
-// only to be stored straight back, nor, on entering the loop, copied from one slot to another.
+// only to be stored straight back, nor copied from one slot to another on entering or leaving the loop.
 func TestStackPhiPassedToItself(t *testing.T) {
 	// Each pattern captures the register, then the slot.
 	var load, store *regexp.Regexp
@@ -61,13 +61,8 @@ func TestStackPhiPassedToItself(t *testing.T) {
 	}
 	code := finalized(t, testcases.DispatchLoop.Module)
 	lines := strings.Split(code, "\n")
-	label := regexp.MustCompile(`^L\d+ \(SSA Block: blk(\d+)\):$`)
 	var stores, roundTrips, slotToSlot int
-	inEntry := false
 	for i := 1; i < len(lines); i++ {
-		if m := label.FindStringSubmatch(strings.TrimSpace(lines[i])); m != nil {
-			inEntry = m[1] == "0"
-		}
 		s := regSlot(store, lines[i])
 		if s == "" {
 			continue
@@ -77,13 +72,14 @@ func TestStackPhiPassedToItself(t *testing.T) {
 		switch {
 		case l == s:
 			roundTrips++
-		case inEntry && l != "" && strings.Fields(l)[0] == strings.Fields(s)[0]:
+		case l != "" && strings.Fields(l)[0] == strings.Fields(s)[0]:
 			slotToSlot++
 		}
 	}
 	require.True(t, stores > 0, "the values should not all fit in registers:\n%s", code)
 	require.Equal(t, 0, roundTrips, "%s", code)
-	// The values computed before the loop spill to the slots of the loop's parameters they start, so the
-	// entry block copies none from a slot of its own into one of those.
-	require.Equal(t, 0, slotToSlot, "%s", code)
+	// The values computed before the loop spill to the slots of the parameters they start, and an exit
+	// leaves the parameters it passes on unchanged where they are, so of the slot-to-slot copies there is
+	// at most the one of the value each exit has just changed.
+	require.True(t, slotToSlot <= testcases.DispatchLoopValues, "%d slot-to-slot copies:\n%s", slotToSlot, code)
 }

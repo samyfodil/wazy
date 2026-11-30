@@ -80,7 +80,8 @@ type (
 
 		spillSlotSize int64
 		spillSlots    map[regalloc.VRegID]int64
-		// spillSlotOwners maps a value spilling to another's slot to that other; see ShareSpillSlot.
+		// spillSlotOwners maps a value spilling to another's slot to that other, which may spill to a
+		// third's; see ShareSpillSlot.
 		spillSlotOwners map[regalloc.VRegID]regalloc.VRegID
 		// hasEHContext is set (via SetHasEHContext) for functions containing
 		// a try_table with catch clauses. When true, RegAlloc reserves the
@@ -3026,7 +3027,7 @@ func (m *machine) allocateLabel() (label, *labelPosition) {
 }
 
 func (m *machine) getVRegSpillSlotOffsetFromSP(id regalloc.VRegID, size byte) int64 {
-	if owner, ok := m.spillSlotOwners[id]; ok {
+	for owner, ok := m.spillSlotOwners[id]; ok; owner, ok = m.spillSlotOwners[id] {
 		id = owner
 	}
 	offset, ok := m.spillSlots[id]

@@ -290,10 +290,11 @@ type (
 		feedsReg RealReg
 		// feedBlk is the block of the copy into feeds.
 		feedBlk B
-		// slotOf is the block parameter whose spill slot this value spills to, if any, and slotShared is
-		// whether a value spills to this block parameter's slot. See shareSpillSlots.
-		slotOf     *vrState[I, B, f]
-		slotShared bool
+		// feedsMany is whether this value is copied into more values than feeds and feeds2.
+		feedsMany bool
+		// slotOf is the block parameter whose spill slot this value spills to, if any, and sharer the
+		// value that spills to this block parameter's. See shareSpillSlots.
+		slotOf, sharer *vrState[I, B, f]
 		// homeReg is, for a block parameter, the register its block starts with it in, once known.
 		// A value feeding it is best defined there, which makes the copy into it a no-op.
 		homeReg RealReg
@@ -399,10 +400,13 @@ func resetVrState[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) {
 	if vs.feeds != nil {
 		vs.feeds, vs.feeds2 = nil, nil
 	}
+	vs.feedsMany = false
 	if vs.slotOf != nil {
 		vs.slotOf = nil
 	}
-	vs.slotShared = false
+	if vs.sharer != nil {
+		vs.sharer = nil
+	}
 	vs.isPhi = false
 	vs.desiredLoc = desiredLocUnspecified
 	// The pointer fields are only set for VRegs the function actually defines, so on the states reused
@@ -1140,15 +1144,17 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 		instrIndex++
 		// A copy into a phi whose slot already holds the value defines the phi without a store: the phi is
 		// passed to itself, or the value, reloaded for the copy, spills to the phi's slot. Nor does it need
-		// a register if the phi is to be on the stack, or may be and no register is free: the copy is then
-		// a no-op, rather than a reload whose register the next copy takes.
+		// a register if the phi is to be on the stack, or may be and either no register is free, which
+		// makes the reload one the next copy wastes, or its block is no loop's: there a reload where the
+		// phi is used costs what one here does. Then the copy is a no-op. A loop's phi is worth a register
+		// on entry, or each trip around the loop stores it.
 		var inSlot bool
 		if rec.copy && len(uses) == 1 && !rec.def.IsRealReg() {
 			if p := s.getVRegState(rec.def.ID()); p.isPhi {
 				src := s.getVRegState(uses[0].ID())
-				inSlot = src == p || (src.slotOf == p && src.r == RealRegInvalid)
+				inSlot = src == p || (src.r == RealRegInvalid && src.slotOf != nil && slotRoot(src) == slotRoot(p))
 				if inSlot && (p.desiredLoc.stack() || p.desiredLoc == desiredLocUnspecified && src != p &&
-					s.findAllocatable(a.allocatable[rec.def.RegType()], p.crosses) == RealRegInvalid) {
+					(!p.defBlk.LoopHeader() || s.findAllocatable(a.allocatable[rec.def.RegType()], p.crosses) == RealRegInvalid)) {
 					if src != p {
 						a.recordReload(f, src, blk)
 					}
@@ -2211,37 +2217,90 @@ func (a *Allocator[I, B, F]) recordFeed(blk B, def VReg, ndefs int, uses []VReg)
 	case src.feeds == nil:
 		src.feeds, src.feedBlk = dst, blk
 		a.feeders = append(a.feeders, src)
-	case src.feeds != dst && src.feeds2 == nil:
+	case src.feeds == dst || src.feeds2 == dst:
+	case src.feeds2 == nil:
 		src.feeds2 = dst
+	default:
+		src.feedsMany = true
 	}
 }
 
-// shareSpillSlots has a value copied into a block parameter on an edge from outside the block's dominance
-// region, and into nothing else, spill to the parameter's slot if it is not live into the block. The two
-// are then never live at once. The parameter is live only in the region and after a copy into it, at the
-// end of a predecessor whose one successor is the block. The value is defined outside the region, so it
-// is live in it only if live into the block, and live after a copy into the parameter only if live out of
-// that predecessor, into the block, or read by a later copy on the edge, into another parameter. So a
-// loop's parameters that the code before it loads are stored to their own slots, not each to a slot of
-// its own and then copied.
+// shareSpillSlots has a value copied into a block parameter, and into nothing else, spill to the
+// parameter's slot if no value already does and the two are never live at once, nor any of the values
+// already spilling to either's. A loop's parameters that the code before it loads are then stored to their
+// slots, not each to a slot of its own and copied, and those its exits pass on to the code after it are
+// left there, not copied to the slots of the parameters of the block the exits go to.
 func (a *Allocator[I, B, F]) shareSpillSlots(f F) {
 	for _, src := range a.feeders {
-		p := src.feeds
-		if src.isPhi || src.feeds2 != nil || !p.isPhi || p.slotShared {
+		p := feedTarget(src)
+		if p == nil || !p.isPhi || src.slotOf != nil || p.sharer != nil || slotRoot(p) == src {
 			continue
 		}
-		h := p.defBlk
-		if src.feedBlk == h || f.LowestCommonAncestor(src.feedBlk, h) == h {
-			continue // a back edge
-		}
-		hs := a.getOrAllocateBlockState(h.ID())
-		if slices.Contains(a.liveIns(hs), src) || slices.Contains(a.loopLiveIns(hs), src) {
+		if a.slotsInterfere(f, src, p) || !f.ShareSpillSlot(src.v, p.v) {
 			continue
 		}
-		if f.ShareSpillSlot(src.v, p.v) {
-			src.slotOf, p.slotShared = p, true
+		src.slotOf, p.sharer = p, src
+	}
+}
+
+// slotsInterfere reports whether a value spilling to src's slot, src included, may be live at once with
+// one spilling to p's.
+func (a *Allocator[I, B, F]) slotsInterfere(f F, src, p *vrState[I, B, F]) bool {
+	for u := src; u != nil; u = u.sharer {
+		for w := p; w != nil; w = w.slotOf {
+			if a.liveWhereDefined(f, u, w) || u.isPhi && a.liveWhereDefined(f, w, u) {
+				return true
+			}
 		}
 	}
+	return false
+}
+
+// liveWhereDefined reports whether v may be live where the block parameter q is defined, or q where v is
+// if v is not a block parameter. Two values that are never live where the other is defined are never live
+// at once. q is defined by copies on the edges into its block, at the end of predecessors whose one
+// successor is the block, so v is live there only if live into the block, or copied, after, into another
+// of its parameters: if it is one of them, it is defined there too. q is live only in its block's
+// dominance region, and in the predecessors after the copies, which define no value but parameters.
+func (a *Allocator[I, B, F]) liveWhereDefined(f F, v, q *vrState[I, B, F]) bool {
+	bq := q.defBlk
+	if v.isPhi && v.defBlk == bq || v.feedsMany {
+		return true
+	}
+	for _, t := range [2]*vrState[I, B, F]{v.feeds, v.feeds2} {
+		if t != nil && t != v && t != q && t.isPhi && t.defBlk == bq {
+			return true
+		}
+	}
+	// A copy of v is somewhere its definition dominates.
+	if !v.isPhi && (v.feedBlk == bq || f.LowestCommonAncestor(v.feedBlk, bq) == bq) {
+		return true
+	}
+	st := a.getOrAllocateBlockState(bq.ID())
+	return slices.Contains(a.liveIns(st), v) || slices.Contains(a.loopLiveIns(st), v)
+}
+
+// feedTarget returns the one value other than itself that vs is copied into, or nil if there is not
+// exactly one.
+func feedTarget[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) *vrState[I, B, F] {
+	t, t2 := vs.feeds, vs.feeds2
+	if t == vs {
+		t, t2 = t2, nil
+	} else if t2 == vs {
+		t2 = nil
+	}
+	if vs.feedsMany || t2 != nil {
+		return nil
+	}
+	return t
+}
+
+// slotRoot returns the value whose spill slot vs spills to.
+func slotRoot[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) *vrState[I, B, F] {
+	for vs.slotOf != nil {
+		vs = vs.slotOf
+	}
+	return vs
 }
 
 // propagateCrossings has a value copied into another, a block parameter say, share the fixed registers it

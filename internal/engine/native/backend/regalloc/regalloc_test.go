@@ -676,3 +676,64 @@ func TestAllocator_determineCalleeSavedRealRegs(t *testing.T) {
 	a.determineCalleeSavedRealRegs(f)
 	require.Equal(t, []VReg{realRegToVReg[2], realRegToVReg[3]}, f.clobbered)
 }
+
+func Test_feedTarget(t *testing.T) {
+	v, p, q := &_vrState{v: VReg(10)}, &_vrState{v: VReg(11)}, &_vrState{v: VReg(12)}
+	for _, tc := range []struct {
+		name               string
+		feeds, feeds2, exp *_vrState
+		many               bool
+	}{
+		{name: "none"},
+		{name: "itself", feeds: v},
+		{name: "one", feeds: p, exp: p},
+		{name: "itself first", feeds: v, feeds2: p, exp: p},
+		{name: "itself second", feeds: p, feeds2: v, exp: p},
+		{name: "two", feeds: p, feeds2: q},
+		{name: "more", feeds: v, feeds2: p, many: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v.feeds, v.feeds2, v.feedsMany = tc.feeds, tc.feeds2, tc.many
+			require.Equal(t, tc.exp, feedTarget(v))
+		})
+	}
+}
+
+func TestAllocator_recordFeed_many(t *testing.T) {
+	a := _newAllocator(&RegisterInfo{})
+	blk := newMockBlock(0)
+	src := VReg(10).SetRegType(RegTypeInt)
+	for i, dst := range []VReg{11, 12, 11, 13} {
+		a.recordFeed(blk, dst.SetRegType(RegTypeInt), 1, []VReg{src})
+		vs := a.state.getVRegState(src.ID())
+		require.Equal(t, i == 3, vs.feedsMany, "after the copy into v%d", dst)
+	}
+	require.Equal(t, 1, len(a.feeders))
+}
+
+// Test_liveWhereDefined_sameBlock covers what rules two values out of one slot before any dominance
+// question: two parameters of one block are both defined on each edge into it, and a value copied into
+// another of a parameter's block's parameters is live where the copy into the parameter defines it.
+func Test_liveWhereDefined_sameBlock(t *testing.T) {
+	a := _newAllocator(&RegisterInfo{})
+	f, h, k := newMockFunction(), newMockBlock(1), newMockBlock(2)
+	p := &_vrState{v: VReg(10), isPhi: true, defBlk: h}
+	q := &_vrState{v: VReg(11), isPhi: true, defBlk: h}
+	d := &_vrState{v: VReg(12), isPhi: true, defBlk: k}
+	other := &_vrState{v: VReg(13), isPhi: true, defBlk: k}
+	require.True(t, a.liveWhereDefined(f, p, q), "parameters of one block")
+
+	p.feeds, p.feeds2 = p, other
+	require.True(t, a.liveWhereDefined(f, p, d), "copied into another parameter of d's block")
+
+	p.feeds2, p.feedsMany = d, true
+	require.True(t, a.liveWhereDefined(f, p, d), "copied into more values than are recorded")
+}
+
+func Test_slotRoot(t *testing.T) {
+	a, p, d := &_vrState{v: VReg(10)}, &_vrState{v: VReg(11)}, &_vrState{v: VReg(12)}
+	require.Equal(t, d, slotRoot(d))
+	a.slotOf, p.slotOf = p, d
+	require.Equal(t, d, slotRoot(a))
+	require.Equal(t, d, slotRoot(p))
+}

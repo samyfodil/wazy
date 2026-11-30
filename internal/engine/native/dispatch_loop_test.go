@@ -22,6 +22,12 @@ func TestLoopReadsStart(t *testing.T) {
 	runLoop(t, testcases.LoopReadsStart, testcases.LoopReadsStartResult)
 }
 
+// TestLoopExitReadsParams runs, optimized, a loop whose exits pass on its values or others, after which
+// both are read, so what an exit passes may not share a stack slot with the loop's value.
+func TestLoopExitReadsParams(t *testing.T) {
+	runLoop(t, testcases.LoopExitReadsParams, testcases.LoopExitReadsParamsResult)
+}
+
 func runLoop(t *testing.T, tc testcases.TestCase, want func(uint32) uint64) {
 	ctx := context.Background()
 	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler().WithTiering(false))
@@ -29,7 +35,7 @@ func runLoop(t *testing.T, tc testcases.TestCase, want func(uint32) uint64) {
 	mod, err := r.Instantiate(ctx, binaryencoding.EncodeModule(tc.Module))
 	require.NoError(t, err)
 	f := mod.ExportedFunction(testcases.ExportedFunctionName)
-	for _, n := range []uint32{1, 2, 47, 48, 49, 1000, 100_003} {
+	for _, n := range []uint32{1, 2, 6, 7, 8, 47, 48, 49, 1000, 100_003} {
 		res, err := f.Call(ctx, uint64(n))
 		require.NoError(t, err)
 		require.Equal(t, want(n), res[0], n)

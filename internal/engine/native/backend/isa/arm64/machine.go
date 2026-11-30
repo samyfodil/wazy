@@ -126,7 +126,8 @@ type (
 		// Also note that this is only known after register allocation.
 		spillSlotSize int64
 		spillSlots    map[regalloc.VRegID]int64 // regalloc.VRegID to offset.
-		// spillSlotOwners maps a value spilling to another's slot to that other; see ShareSpillSlot.
+		// spillSlotOwners maps a value spilling to another's slot to that other, which may spill to a
+		// third's; see ShareSpillSlot.
 		spillSlotOwners map[regalloc.VRegID]regalloc.VRegID
 		// remat holds the bits of each constant LICM pinned, by its VReg: spilling one stores
 		// nothing and reloading it loads the constant again. See insertReloadRegisterAt.
@@ -832,7 +833,7 @@ func (m *machine) InsertReturn() {
 }
 
 func (m *machine) getVRegSpillSlotOffsetFromSP(id regalloc.VRegID, size byte) int64 {
-	if owner, ok := m.spillSlotOwners[id]; ok {
+	for owner, ok := m.spillSlotOwners[id]; ok; owner, ok = m.spillSlotOwners[id] {
 		id = owner
 	}
 	offset, ok := m.spillSlots[id]
