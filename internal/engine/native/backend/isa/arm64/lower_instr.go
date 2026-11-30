@@ -1662,20 +1662,19 @@ func (m *machine) lowerVMinMaxPseudo(instr *ssa.Instruction, max bool) {
 }
 
 func (m *machine) lowerIRem(execCtxVReg regalloc.VReg, rd, rn regalloc.VReg, rm operand, _64bit, signed bool) {
+	typ := ssa.TypeI32
+	if _64bit {
+		typ = ssa.TypeI64
+	}
+	// The quotient has a register of its own, so that rd is defined once, by the msub.
+	quotient := m.compiler.AllocateVReg(typ)
 	div := m.allocateInstr()
-
 	if signed {
-		div.asALU(aluOpSDiv, rd, operandNR(rn), rm, _64bit)
+		div.asALU(aluOpSDiv, quotient, operandNR(rn), rm, _64bit)
 	} else {
-		div.asALU(aluOpUDiv, rd, operandNR(rn), rm, _64bit)
+		div.asALU(aluOpUDiv, quotient, operandNR(rn), rm, _64bit)
 	}
 	m.insert(div)
-
-	// Copy rd to a temp register to keep it after an inline exit sequence.
-	quotient := rd
-	if execCtxVReg.Valid() {
-		quotient = m.copyToTmp(rd)
-	}
 
 	// Check if rm is zero:
 	m.exitIfNot(execCtxVReg, registerAsRegNotZeroCond(rm.nr()), _64bit, nativeapi.ExitCodeIntegerDivisionByZero)
