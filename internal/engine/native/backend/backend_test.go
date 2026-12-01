@@ -475,8 +475,8 @@ L9 (SSA Block: blk9):
 	udiv w10, w3, w9
 	cbz w9, #0x64 L17
 	msub w10, w10, w9, w3
-	mov x3, x10
 	mov x0, x9
+	mov x3, x10
 	b #-0x30 (L2)
 L10 (SSA Block: blk10):
 	ldr x8, [x21]
@@ -544,7 +544,7 @@ L18:
 	jz L7
 L8 (SSA Block: blk8):
 L9 (SSA Block: blk9):
-	movq %rax, %rbx
+	movl %eax, %ebx
 	movq %rdi, %rax
 	defineUninitializedReg %rdx
 	defineUninitializedReg %rsi

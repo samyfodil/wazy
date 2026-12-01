@@ -10,6 +10,7 @@
 package regalloc
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/bits"
@@ -147,6 +148,11 @@ type (
 		// nextUseAfter is parallel to useBuf: for each use, the program counter of the same value's next
 		// use in the block, programCounterLiveOut if it has none but stays live, or -1 if it dies there.
 		nextUseAfter []programCounter
+		// edgeDefs, edgeMoves and edgeStores are resolveEdge's: the values it marked, the moves into the
+		// registers the successor starts with, and the stores into the slots of parameters it starts
+		// without.
+		edgeDefs              []*vrState[I, B, F]
+		edgeMoves, edgeStores []edgeMove[I, B, F]
 		// spills collects the vrStates that recordReload marked spilled, so that scheduleSpills does not
 		// have to rescan every VRegID the function allocated to find the few percent that were.
 		spills []*vrState[I, B, F]
@@ -170,7 +176,18 @@ type (
 	instrRecord struct {
 		usesEnd              int32
 		call, indirect, copy bool
-		def                  VReg
+		// multiDef is set for an instruction defining more than one register, and def is the one an
+		// instruction of a single definition defines.
+		multiDef bool
+		def      VReg
+	}
+
+	// edgeMove is a value an edge out of a block moves into the register to, or a parameter's slot: val
+	// from the register from, or from the stack if from is RealRegInvalid. dst is what to holds then: val,
+	// or the parameter val is passed to.
+	edgeMove[I Instr, B Block[I], F Function[I, B]] struct {
+		val, dst *vrState[I, B, F]
+		from, to RealReg
 	}
 
 	// edge is a block at the other end of an edge, nil for the return block, and its blockState.
@@ -304,7 +321,14 @@ type (
 		// phiDefInstList is a list of instructions that defines this phi value.
 		// This is used to determine the spill location, and only valid if isPhi=true.
 		*phiDefInstList[I]
+		// edgeSrc is, while resolveEdge resolves the edge out of the block being allocated, the value the
+		// copies on it pass to this one, and edge what else it knows of the value there.
+		edgeSrc *vrState[I, B, f]
+		edge    edgeMark
 	}
+
+	// edgeMark is what resolveEdge marks a value it moves with.
+	edgeMark uint8
 
 	// phiDefInstList is a linked list of instructions that defines a phi value.
 	phiDefInstList[I Instr] struct {
@@ -328,6 +352,13 @@ const (
 	desiredLocKindReg
 	desiredLocUnspecified = desiredLoc(desiredLocKindUnspecified)
 	desiredLocStack       = desiredLoc(desiredLocKindStack)
+)
+
+const (
+	// edgeConst marks a parameter a constant is loaded into after the edge's moves.
+	edgeConst edgeMark = iota + 1
+	// edgeInSlot marks a parameter whose slot holds what it is passed already, so that it is not stored.
+	edgeInSlot
 )
 
 func newDesiredLocReg(r RealReg) desiredLoc {
@@ -423,6 +454,10 @@ func resetVrState[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) {
 	if vs.phiDefInstList != nil {
 		vs.phiDefInstList = nil
 	}
+	if vs.edgeSrc != nil {
+		vs.edgeSrc = nil
+	}
+	vs.edge = 0
 }
 
 func (s *state[I, B, F]) getOrAllocateVRegState(v VReg) *vrState[I, B, F] {
@@ -762,8 +797,8 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 			calls = calls || call || instr.ClobbersAllRegisters()
 			var fixed RegSet
 			defs := instr.Defs(&a.vs)
-			rec := instrRecord{call: call, indirect: indirect, copy: isCopy}
-			if isCopy {
+			rec := instrRecord{call: call, indirect: indirect, copy: isCopy, multiDef: len(defs) > 1}
+			if len(defs) == 1 {
 				rec.def = defs[0]
 			}
 			ndefs := len(defs)
@@ -1121,6 +1156,11 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 		}
 	}
 
+	edgeAt, runEnd := -1, -1
+	if len(succs) == 1 {
+		edgeAt, runEnd = a.edgeRun(bID, succs[0], recs)
+	}
+
 	pc = 0
 	useBegin, instrIndex := int32(0), 0
 	for instr := blk.InstrIteratorBegin(); instr != nilInstr; instr = blk.InstrIteratorNext() {
@@ -1137,6 +1177,15 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 		rec := &recs[len(recs)-1-instrIndex]
 		useBegin = a.useEnds[instrIndex]
 		instrIndex++
+		if k := instrIndex - 1; edgeAt >= 0 && k >= edgeAt {
+			if k == edgeAt && !a.resolveEdge(f, blk, succs[0], instr, edgeAt, runEnd, recs) {
+				edgeAt = -1
+			} else if k < runEnd {
+				a.passOnEdge(succs[0].blk, instr, rec, uses)
+				pc++
+				continue
+			}
+		}
 		// A copy into a phi whose slot already holds the value defines the phi without a store: the phi is
 		// passed to itself, or the value, reloaded for the copy, spills to the phi's slot. Nor does it need
 		// a register if the phi is to be on the stack, or may be and either no register is free, which
@@ -1376,6 +1425,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 	}
 
 	s.regsInUse.range_(func(allocated RealReg, v *vrState[I, B, F]) { currentBlkState.endRegs.add(allocated, v) })
+	a.clearEdgeMarks()
 
 	currentBlkState.visited = true
 	if nativeapi.RegAllocLoggingEnabled {
@@ -1395,6 +1445,324 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 		// If the successor is not visited yet, finalize the start state.
 		a.finalizeStartReg(f, e.blk)
 	}
+}
+
+// edgeRun finds where the edge out of a block is to be resolved as one parallel move: when the block
+// jumps to e, whose start is already allocated, at the first of its last instructions, which are a run
+// of copies into e's parameters, or into values only later copies in the run read, then the constants
+// loaded into the rest of the parameters, then the jump. It returns that instruction and the first one
+// after the run of copies, counting from the block's first instruction, or -1 when the copies and
+// fixMergeState are left to resolve the edge.
+func (a *Allocator[I, B, F]) edgeRun(bID int32, e edge[I, B, F], recs []instrRecord) (at, end int) {
+	var nilBlk B
+	if e.blk == nilBlk || e.st.startFromPredIndex < 0 {
+		return -1, -1
+	}
+	s := &a.state
+	n := len(recs)
+	// The block's first instruction stays out of it: anything inserted before that would be before the
+	// block's label.
+	i := n - 1
+	for ; i >= 1; i-- {
+		rec := &recs[n-1-i]
+		if rec.call || rec.copy || rec.multiDef || len(a.usesAt(i)) != 0 {
+			break
+		}
+		if d := rec.def; d.Valid() {
+			if p := s.getVRegState(d.ID()); !p.isPhi || p.defBlk != e.blk {
+				break
+			}
+		}
+	}
+	end = i + 1
+	for ; i >= 1; i-- {
+		rec := &recs[n-1-i]
+		uses := a.usesAt(i)
+		if !rec.copy || len(uses) != 1 || uses[0].IsRealReg() {
+			break
+		}
+		d := s.getVRegState(rec.def.ID())
+		if d.isPhi {
+			if d.defBlk != e.blk {
+				break
+			}
+		} else if d.lastUseUpdatedAtBlockID != bID || d.lastUse == programCounterLiveOut || int(d.lastUse) <= i {
+			break
+		}
+	}
+	if i+1 == n {
+		return -1, -1
+	}
+	return i + 1, end
+}
+
+// usesAt returns the uses of the i-th instruction of the block being allocated.
+func (a *Allocator[I, B, F]) usesAt(i int) []VReg {
+	begin := int32(0)
+	if i > 0 {
+		begin = a.useEnds[i-1]
+	}
+	return a.useBuf[begin:a.useEnds[i]]
+}
+
+// resolveEdge puts what e starts with where it starts with it, ahead of instr, the first instruction
+// edgeRun found of the edge from blk to e, with the copies from there to end doing nothing: one
+// parallel move of every value e starts with in a register, and of every value passed to a parameter e
+// starts with on the stack, from wherever it is. It stores the parameters first, then moves values
+// between registers, a swap breaking each cycle, then reloads the rest: those are the moves the copies
+// and fixMergeState make, without moving a value out of the way of one only to move it again for the
+// next, nor storing one e has no use for. It reports false, having changed nothing, where a value would
+// need a register when none is free.
+func (a *Allocator[I, B, F]) resolveEdge(f F, blk B, e edge[I, B, F], instr I, at, end int, recs []instrRecord) bool {
+	s := &a.state
+	succ, n := e.blk, len(recs)
+	for i := at; i < end; i++ {
+		src := s.getVRegState(a.usesAt(i)[0].ID())
+		if src.edgeSrc != nil {
+			src = src.edgeSrc
+		}
+		d := s.getVRegState(recs[n-1-i].def.ID())
+		d.edgeSrc = src
+		a.edgeDefs = append(a.edgeDefs, d)
+	}
+	for i := end; i < n; i++ {
+		if d := recs[n-1-i].def; d.Valid() {
+			p := s.getVRegState(d.ID())
+			p.edge = edgeConst
+			a.edgeDefs = append(a.edgeDefs, p)
+		}
+	}
+
+	ok := true
+	s.regsInUse.range_(func(_ RealReg, v *vrState[I, B, F]) { ok = ok && !v.v.IsRealReg() })
+	moves, stores := a.edgeMoves[:0], a.edgeStores[:0]
+	var final RegSet
+	e.st.startRegs.range_(func(r RealReg, t *vrState[I, B, F]) {
+		if t.edge == edgeConst {
+			return
+		}
+		v := t
+		if t.edgeSrc != nil {
+			v = t.edgeSrc
+			if v == t || v.r == RealRegInvalid && v.slotOf != nil && slotRoot(v) == slotRoot(t) {
+				t.edge = edgeInSlot
+			}
+		}
+		final = final.add(r)
+		moves = append(moves, edgeMove[I, B, F]{val: v, dst: t, from: v.r, to: r})
+	})
+	var spare [NumRegType]RealReg
+	for typ := range spare {
+		spare[typ] = RealRegInvalid
+		for _, r := range a.allocatable[typ] {
+			if !final.has(r) {
+				spare[typ] = r
+				break
+			}
+		}
+	}
+	for _, p := range a.edgeDefs {
+		if p.edge == edgeConst || !p.isPhi || p.defBlk != succ || !p.desiredLoc.stack() {
+			continue
+		}
+		v := p.edgeSrc
+		if v == p {
+			continue
+		}
+		if v.r == RealRegInvalid {
+			if v.slotOf != nil && slotRoot(v) == slotRoot(p) {
+				a.recordReload(f, v, blk)
+				continue
+			}
+			if spare[v.v.RegType()] == RealRegInvalid {
+				ok = false
+			}
+		}
+		stores = append(stores, edgeMove[I, B, F]{val: v, dst: p, from: v.r})
+	}
+	a.edgeMoves, a.edgeStores = moves, stores
+	ok = ok && a.edgeSafe(moves, stores, final)
+	if !ok {
+		a.clearEdgeMarks()
+		return false
+	}
+
+	// Stores and reloads go in the order of the values, which is the order their slots are laid out in
+	// wherever the same values spill together, as a block's parameters do: then neighbouring slots pair
+	// up into one access.
+	slices.SortFunc(stores, func(x, y edgeMove[I, B, F]) int { return cmp.Compare(x.dst.v.ID(), y.dst.v.ID()) })
+	for _, m := range stores {
+		if m.from != RealRegInvalid {
+			f.StoreRegisterBefore(m.dst.v.SetRealReg(m.from), instr)
+		}
+	}
+	a.moveRegisters(f, moves, final, instr)
+	for _, m := range stores {
+		if m.from == RealRegInvalid {
+			r := spare[m.val.v.RegType()]
+			a.recordReload(f, m.val, blk)
+			f.ReloadRegisterBefore(m.val.v.SetRealReg(r), instr)
+			f.StoreRegisterBefore(m.dst.v.SetRealReg(r), instr)
+			s.allocatedRegSet = s.allocatedRegSet.add(r)
+			s.writtenRegSet = s.writtenRegSet.add(r)
+		}
+	}
+	slices.SortFunc(moves, func(x, y edgeMove[I, B, F]) int { return cmp.Compare(x.val.v.ID(), y.val.v.ID()) })
+	for _, m := range moves {
+		if m.from == RealRegInvalid {
+			a.recordReload(f, m.val, blk)
+			f.ReloadRegisterBefore(m.val.v.SetRealReg(m.to), instr)
+		}
+	}
+	s.regsInUse.clearVRegs()
+	for _, m := range moves {
+		s.useRealReg(m.to, m.dst)
+	}
+	return true
+}
+
+// edgeSafe reports whether resolveEdge can make moves and stores in the order it does: no value is read
+// from a slot a store writes, which the copies would read before that store but resolveEdge after it,
+// and a cycle of float moves always has a register to break it with, as a swap of two vector registers
+// with none goes through the slot of one of them.
+func (a *Allocator[I, B, F]) edgeSafe(moves, stores []edgeMove[I, B, F], final RegSet) bool {
+	written := func(v *vrState[I, B, F]) bool {
+		for _, st := range stores {
+			if slotRoot(st.dst) == slotRoot(v) {
+				return true
+			}
+		}
+		return false
+	}
+	var sources RegSet
+	floats := false
+	for _, m := range moves {
+		if m.from == RealRegInvalid {
+			if written(m.val) {
+				return false
+			}
+		} else if m.from != m.to && m.val.v.RegType() == RegTypeFloat {
+			floats = true
+			sources = sources.add(m.from)
+		}
+	}
+	for _, m := range stores {
+		if m.from == RealRegInvalid && written(m.val) {
+			return false
+		}
+	}
+	if !floats {
+		return true
+	}
+	for _, r := range a.allocatable[RegTypeFloat] {
+		if !final.has(r) && !sources.has(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// moveRegisters makes the moves between registers among moves, ahead of instr: each once no move still
+// to come reads the register it writes. Where every move left writes a register another reads, a cycle
+// of them, the value in one move's register goes to a register nothing is moved into or out of, or,
+// with none, the move swaps its two registers, which completes it and leaves the value it displaced where
+// the moved value was. final is the registers the moves write.
+func (a *Allocator[I, B, F]) moveRegisters(f F, moves []edgeMove[I, B, F], final RegSet, instr I) {
+	s := &a.state
+	var readers [64]int16
+	var todo uint64
+	for i := range moves {
+		if m := &moves[i]; m.from != RealRegInvalid && m.from != m.to {
+			readers[m.from]++
+			todo |= 1 << i
+		}
+	}
+	for todo != 0 {
+		progress := false
+		for t := todo; t != 0; t &= t - 1 {
+			i := bits.TrailingZeros64(t)
+			m := &moves[i]
+			if readers[m.to] != 0 {
+				continue
+			}
+			f.InsertMoveBefore(FromRealReg(m.to, m.val.v.RegType()), m.val.v.SetRealReg(m.from), instr)
+			readers[m.from]--
+			todo &^= 1 << i
+			progress = true
+		}
+		if progress {
+			continue
+		}
+		// What is left is cycles, as no two moves write one register: the move reading y, which m writes,
+		// is the next one in m's.
+		mi := bits.TrailingZeros64(todo)
+		m := &moves[mi]
+		x, y := m.from, m.to
+		typ := m.val.v.RegType()
+		ni := 0
+		busy := final
+		for t := todo; t != 0; t &= t - 1 {
+			i := bits.TrailingZeros64(t)
+			busy = busy.add(moves[i].from)
+			if moves[i].from == y {
+				ni = i
+			}
+		}
+		next := &moves[ni]
+		tmp := RealRegInvalid
+		for _, r := range a.allocatable[typ] {
+			if !busy.has(r) {
+				tmp = r
+				break
+			}
+		}
+		if tmp != RealRegInvalid {
+			f.InsertMoveBefore(FromRealReg(tmp, typ), next.val.v.SetRealReg(y), instr)
+			s.allocatedRegSet = s.allocatedRegSet.add(tmp)
+			s.writtenRegSet = s.writtenRegSet.add(tmp)
+			next.from, readers[tmp], readers[y] = tmp, 1, 0
+			continue
+		}
+		f.SwapBefore(next.val.v.SetRealReg(y), m.val.v.SetRealReg(x), VRegInvalid, instr)
+		s.allocatedRegSet = s.allocatedRegSet.add(x).add(y)
+		s.writtenRegSet = s.writtenRegSet.add(x).add(y)
+		todo &^= 1 << mi
+		next.from, readers[y] = x, 0
+		if next.to == x {
+			todo &^= 1 << ni
+			readers[x] = 0
+		}
+	}
+}
+
+// passOnEdge makes instr, a copy in the run resolveEdge resolved, the no-op of moving a register to
+// itself. A parameter of succ in a register is defined there, and stored after it if it spills, unless
+// the slot holds the value already.
+func (a *Allocator[I, B, F]) passOnEdge(succ B, instr I, rec *instrRecord, uses []VReg) {
+	p := a.state.getVRegState(rec.def.ID())
+	r := p.r
+	inReg := p.isPhi && p.defBlk == succ && r != RealRegInvalid
+	if !inReg {
+		r = a.allocatable[rec.def.RegType()][0]
+	}
+	instr.AssignUse(0, uses[0].SetRealReg(r))
+	dr := rec.def.SetRealReg(r)
+	instr.AssignDef(dr)
+	if inReg && p.edge != edgeInSlot {
+		d := a.phiDefInstListPool.Allocate()
+		d.instr = instr
+		d.next = p.phiDefInstList
+		d.v = dr
+		p.phiDefInstList = d
+	}
+}
+
+// clearEdgeMarks forgets what resolveEdge marked.
+func (a *Allocator[I, B, F]) clearEdgeMarks() {
+	for _, v := range a.edgeDefs {
+		v.edgeSrc, v.edge = nil, 0
+	}
+	a.edgeDefs = a.edgeDefs[:0]
 }
 
 // passToStackSlot makes a copy into a phi whose slot already holds the value a no-op that leaves the phi in

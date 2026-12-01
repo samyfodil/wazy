@@ -14,6 +14,16 @@ type (
 		befores, afters []storeOrReloadInfo
 		lnfRoots        []*mockBlock
 		clobbered       []VReg
+		// inserted logs what is inserted before an instruction, in order.
+		inserted []mockOp
+	}
+
+	// mockOp is a move, a swap, a store or a reload inserted before instr: of b to a, of a and b, of a
+	// to its slot, or of a from its slot.
+	mockOp struct {
+		kind  byte
+		a, b  VReg
+		instr *mockInstr
 	}
 
 	storeOrReloadInfo struct {
@@ -55,9 +65,13 @@ func (m *mockFunction) Idom(blk *mockBlock) *mockBlock {
 	return blk.idom
 }
 
-func (m *mockFunction) SwapBefore(x1, x2, tmp VReg, instr *mockInstr) { panic("TODO") }
+func (m *mockFunction) SwapBefore(x1, x2, tmp VReg, instr *mockInstr) {
+	m.inserted = append(m.inserted, mockOp{kind: 'x', a: x1, b: x2, instr: instr})
+}
 
-func (m *mockFunction) InsertMoveBefore(dst, src VReg, instr *mockInstr) { panic("TODO") }
+func (m *mockFunction) InsertMoveBefore(dst, src VReg, instr *mockInstr) {
+	m.inserted = append(m.inserted, mockOp{kind: 'm', a: dst, b: src, instr: instr})
+}
 
 func (m *mockFunction) ShareSpillSlot(v, owner VReg) bool { return false }
 
@@ -159,11 +173,13 @@ func (m *mockFunction) StoreRegisterAfter(v VReg, instr *mockInstr) {
 // ReloadRegisterBefore implements Function.ReloadRegisterBefore.
 func (m *mockFunction) ReloadRegisterBefore(v VReg, instr *mockInstr) {
 	m.befores = append(m.befores, storeOrReloadInfo{true, v, instr})
+	m.inserted = append(m.inserted, mockOp{kind: 'r', a: v, instr: instr})
 }
 
 // StoreRegisterBefore implements Function.StoreRegisterBefore.
 func (m *mockFunction) StoreRegisterBefore(v VReg, instr *mockInstr) {
 	m.befores = append(m.befores, storeOrReloadInfo{false, v, instr})
+	m.inserted = append(m.inserted, mockOp{kind: 's', a: v, instr: instr})
 }
 
 // ReloadRegisterAfter implements Function.ReloadRegisterAfter.

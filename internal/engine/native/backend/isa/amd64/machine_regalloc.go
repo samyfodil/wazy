@@ -244,7 +244,8 @@ func (m *machine) insertMoveBefore(dst, src regalloc.VReg, instr *instruction) {
 
 	mov := m.allocateInstr()
 	if typ == regalloc.RegTypeInt {
-		mov.asMovRR(src, dst, true)
+		// An i32 has the upper half of its register zero, which the shorter 32-bit move keeps.
+		mov.asMovRR(src, dst, m.c.TypeOf(src) != ssa.TypeI32)
 	} else {
 		mov.asXmmUnaryRmR(sseOpcodeMovdqu, newOperandReg(src), dst)
 	}

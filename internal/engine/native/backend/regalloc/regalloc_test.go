@@ -423,7 +423,7 @@ func TestAllocator_livenessAnalysis_records(t *testing.T) {
 	}, recorded(1))
 	require.Equal(t, []rec{
 		{uses: []VReg{v(1)}, copy: true, def: v(2)},
-		{uses: []VReg{}},
+		{uses: []VReg{}, def: v(1)},
 	}, recorded(0))
 }
 
