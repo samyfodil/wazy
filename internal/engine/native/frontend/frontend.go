@@ -677,6 +677,7 @@ func (c *Compiler) lowerOSREntry() {
 		builder.DefineVariable(c.localVariable(wasm.Index(i)), v, entry)
 		builder.DefineVariable(c.localVariable(wasm.Index(i)), v, start)
 	}
+	c.loadMemories()
 	builder.Seal(entry)
 	c.osrEntry = entry
 

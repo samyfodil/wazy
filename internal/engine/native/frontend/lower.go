@@ -247,6 +247,7 @@ func (c *Compiler) lowerBody(entryBlk ssa.BasicBlock) {
 	if c.needListener {
 		c.callListenerBefore()
 	}
+	c.loadMemories()
 
 	// Pushes the empty control frame which corresponds to the function return.
 	c.loweringState.ctrlPush(controlFrame{
@@ -6001,6 +6002,25 @@ func (c *Compiler) reloadAfterCall() {
 	}
 }
 
+// loadMemories defines each imported memory's base and length where the body starts, past the listener,
+// which can grow a memory, for any block of the body to find: they are loaded again only where a call or
+// a memory.grow may have moved them (see reloadAfterCall), not in each block that reads them. Reaching
+// an imported memory's takes two loads, one after the other, through its instance; a module's own
+// memory's are each one load from the module context, no dearer than a reload of a spilled copy, so
+// those stay loaded where they are read. A shared memory's base never moves, and its length is read
+// each time.
+func (c *Compiler) loadMemories() {
+	if !c.needMemory {
+		return
+	}
+	for i := range min(int(c.m.ImportMemoryCount), len(c.memoryShared)) {
+		c.getMemoryBaseValue(wasm.Index(i), true)
+		if !c.memoryShared[i] {
+			c.getMemoryLenValue(wasm.Index(i), true)
+		}
+	}
+}
+
 // reloadAllMemories re-defines the cached base/length of every non-shared
 // memory. If a memory is shared, we don't need to reload its base and length
 // as the base will never change. (c.memoryShared is empty when the module has
@@ -6189,6 +6209,9 @@ func (c *Compiler) getMemoryBaseValue(memIndex wasm.Index, forceReload bool) ssa
 		if v := builder.FindValueInLinearPath(variable); v.Valid() {
 			return v
 		}
+		if memIndex < c.m.ImportMemoryCount {
+			return builder.MustFindValue(variable)
+		}
 	}
 
 	opaqueOffset := c.offset.MemoryOffset(int(memIndex))
@@ -6222,6 +6245,9 @@ func (c *Compiler) getMemoryLenValue(memIndex wasm.Index, forceReload bool) ssa.
 	if !forceReload && !shared {
 		if v := builder.FindValueInLinearPath(variable); v.Valid() {
 			return v
+		}
+		if memIndex < c.m.ImportMemoryCount {
+			return builder.MustFindValue(variable)
 		}
 	}
 

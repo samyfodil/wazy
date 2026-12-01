@@ -2309,8 +2309,12 @@ signatures:
 	sig2: i64i32i64_i64
 
 blk0: (v0:i64, v1:i64)
-	v2:i32 = PreemptRequested
-	Brnz v2, blk1
+	v2:i64 = Load v1, 0x8
+	v3:i64 = Load v2, 0x8
+	v4:i64 = Load v1, 0x8
+	v5:i64 = Load v4, 0x0
+	v6:i32 = PreemptRequested
+	Brnz v6, blk1
 	Jump blk2
 
 blk1: () <-- (blk0)
@@ -2319,29 +2323,29 @@ blk1: () <-- (blk0)
 
 blk2: () <-- (blk0,blk1)
 	Store v1, v0, 0x8
-	v3:i64 = Load v1, 0x20
-	v4:i64 = Load v1, 0x28
-	v5:i32 = CallIndirect v3:sig0, v0, v4
-	v6:i64 = Load v1, 0x8
-	v7:i64 = Load v6, 0x8
-	v8:i64 = Load v1, 0x8
-	v9:i64 = Load v8, 0x0
-	v10:i64 = Iconst_64 0x10
-	v11:i64 = Ushr v9, v10
-	v12:i32 = Ireduce v11
-	v13:i32 = Iconst_32 0xa
-	v14:i64 = UExtend v13, 32->64
+	v7:i64 = Load v1, 0x20
+	v8:i64 = Load v1, 0x28
+	v9:i32 = CallIndirect v7:sig0, v0, v8
+	v10:i64 = Load v1, 0x8
+	v11:i64 = Load v10, 0x8
+	v12:i64 = Load v1, 0x8
+	v13:i64 = Load v12, 0x0
+	v14:i64 = Iconst_64 0x10
+	v15:i64 = Ushr v13, v14
+	v16:i32 = Ireduce v15
+	v17:i32 = Iconst_32 0xa
+	v18:i64 = UExtend v17, 32->64
 	Store v1, v0, 0x8
-	v15:i64 = Load v0, 0x48
-	v16:i32 = Iconst_32 0x0
-	v17:i64 = CallIndirect v15:sig2, v0, v16, v14
-	v18:i32 = Ireduce v17
-	v19:i64 = Load v1, 0x8
-	v20:i64 = Load v19, 0x8
-	v21:i64 = Load v1, 0x8
-	v22:i64 = Load v21, 0x0
-	v23:i32 = PreemptRequested
-	Brnz v23, blk3
+	v19:i64 = Load v0, 0x48
+	v20:i32 = Iconst_32 0x0
+	v21:i64 = CallIndirect v19:sig2, v0, v20, v18
+	v22:i32 = Ireduce v21
+	v23:i64 = Load v1, 0x8
+	v24:i64 = Load v23, 0x8
+	v25:i64 = Load v1, 0x8
+	v26:i64 = Load v25, 0x0
+	v27:i32 = PreemptRequested
+	Brnz v27, blk3
 	Jump blk4
 
 blk3: () <-- (blk2)
@@ -2350,17 +2354,17 @@ blk3: () <-- (blk2)
 
 blk4: () <-- (blk2,blk3)
 	Store v1, v0, 0x8
-	v24:i64 = Load v1, 0x20
-	v25:i64 = Load v1, 0x28
-	v26:i32 = CallIndirect v24:sig0, v0, v25
-	v27:i64 = Load v1, 0x8
-	v28:i64 = Load v27, 0x8
-	v29:i64 = Load v1, 0x8
-	v30:i64 = Load v29, 0x0
-	v31:i64 = Iconst_64 0x10
-	v32:i64 = Ushr v30, v31
-	v33:i32 = Ireduce v32
-	Jump blk_ret, v5, v12, v26, v33
+	v28:i64 = Load v1, 0x20
+	v29:i64 = Load v1, 0x28
+	v30:i32 = CallIndirect v28:sig0, v0, v29
+	v31:i64 = Load v1, 0x8
+	v32:i64 = Load v31, 0x8
+	v33:i64 = Load v1, 0x8
+	v34:i64 = Load v33, 0x0
+	v35:i64 = Iconst_64 0x10
+	v36:i64 = Ushr v34, v35
+	v37:i32 = Ireduce v36
+	Jump blk_ret, v9, v16, v30, v37
 `,
 			expAfterPasses: `
 signatures:
@@ -2368,8 +2372,8 @@ signatures:
 	sig2: i64i32i64_i64
 
 blk0: (v0:i64, v1:i64)
-	v2:i32 = PreemptRequested
-	Brnz v2, blk1
+	v6:i32 = PreemptRequested
+	Brnz v6, blk1
 	Jump fallthrough
 
 blk5: () <-- (blk0)
@@ -2377,22 +2381,22 @@ blk5: () <-- (blk0)
 
 blk2: () <-- (blk5,blk1)
 	Store v1, v0, 0x8
-	v3:i64 = Load v1, 0x20
-	v4:i64 = Load v1, 0x28
-	v5:i32 = CallIndirect v3:sig0, v0, v4
-	v8:i64 = Load v1, 0x8
-	v9:i64 = Load v8, 0x0
-	v10:i64 = Iconst_64 0x10
-	v11:i64 = Ushr v9, v10
-	v12:i32 = Ireduce v11
-	v13:i32 = Iconst_32 0xa
-	v14:i64 = UExtend v13, 32->64
+	v7:i64 = Load v1, 0x20
+	v8:i64 = Load v1, 0x28
+	v9:i32 = CallIndirect v7:sig0, v0, v8
+	v12:i64 = Load v1, 0x8
+	v13:i64 = Load v12, 0x0
+	v14:i64 = Iconst_64 0x10
+	v15:i64 = Ushr v13, v14
+	v16:i32 = Ireduce v15
+	v17:i32 = Iconst_32 0xa
+	v18:i64 = UExtend v17, 32->64
 	Store v1, v0, 0x8
-	v15:i64 = Load v0, 0x48
-	v16:i32 = Iconst_32 0x0
-	v17:i64 = CallIndirect v15:sig2, v0, v16, v14
-	v23:i32 = PreemptRequested
-	Brnz v23, blk3
+	v19:i64 = Load v0, 0x48
+	v20:i32 = Iconst_32 0x0
+	v21:i64 = CallIndirect v19:sig2, v0, v20, v18
+	v27:i32 = PreemptRequested
+	Brnz v27, blk3
 	Jump fallthrough
 
 blk6: () <-- (blk2)
@@ -2400,15 +2404,15 @@ blk6: () <-- (blk2)
 
 blk4: () <-- (blk6,blk3)
 	Store v1, v0, 0x8
-	v24:i64 = Load v1, 0x20
-	v25:i64 = Load v1, 0x28
-	v26:i32 = CallIndirect v24:sig0, v0, v25
-	v29:i64 = Load v1, 0x8
-	v30:i64 = Load v29, 0x0
-	v31:i64 = Iconst_64 0x10
-	v32:i64 = Ushr v30, v31
-	v33:i32 = Ireduce v32
-	Jump blk_ret, v5, v12, v26, v33
+	v28:i64 = Load v1, 0x20
+	v29:i64 = Load v1, 0x28
+	v30:i32 = CallIndirect v28:sig0, v0, v29
+	v33:i64 = Load v1, 0x8
+	v34:i64 = Load v33, 0x0
+	v35:i64 = Iconst_64 0x10
+	v36:i64 = Ushr v34, v35
+	v37:i32 = Ireduce v36
+	Jump blk_ret, v9, v16, v30, v37
 
 blk3: () <-- (blk2)
 	Yield v0
