@@ -2,6 +2,8 @@ package ssa
 
 import (
 	"fmt"
+	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
@@ -87,8 +89,8 @@ func passDominatedMemoryBoundsEliminationOpt(b *builder) {
 	for _, blk := range b.reversePostOrderedBasicBlocks {
 		for cur := blk.rootInstr; cur != nil; {
 			next := cur.next
-			base, memLen, ceil, ok := memoryBoundsCheckData(b, cur)
-			if ok && b.hasDominatingMemoryBound(blk, base, memLen, ceil) {
+			base, memLen, ceil, ext, _, ok := memoryBoundsCheckParts(b, cur)
+			if ok && b.boundedByDominator(blk, b.InstructionOfValue(b.resolveAlias(ext)).v, memLen, ceil, 2) {
 				blk.removeInstruction(cur)
 			} else if ok {
 				b.recordDominatingMemoryBound(blk, base, memLen, ceil)
@@ -354,6 +356,68 @@ func (b *builder) hasDominatingMemoryBound(blk *basicBlock, base ValueID, memLen
 		}
 		blk = idom
 	}
+}
+
+// boundedByDominator reports whether a check dominating blk shows the 32-bit address addr in bounds for
+// ceil bytes: a check of addr itself or, where addr is x + y for a y of at most m, one of x for ceil + m.
+// That one found zext(x) + m + ceil within the memory, which is at most 2^32 bytes, so the add did not
+// wrap. A check of a struct's pointer for the struct's size then covers each element of a table in it
+// read at an index masked to the table's.
+func (b *builder) boundedByDominator(blk *basicBlock, addr Value, memLen memoryID, ceil uint64, depth int) bool {
+	if b.hasDominatingMemoryBound(blk, b.addressBase(addr), memLen, ceil) {
+		return true
+	}
+	addr = b.resolveAlias(addr)
+	if def := b.InstructionOfValue(addr); def != nil && def.opcode == OpcodeIreduce {
+		addr = b.resolveAlias(def.v)
+	}
+	add := b.InstructionOfValue(addr)
+	if depth == 0 || add == nil || add.opcode != OpcodeIadd {
+		return false
+	}
+	for _, xy := range [2][2]Value{{add.v, add.v2}, {add.v2, add.v}} {
+		if m := b.upperBound(xy[1], 0); m <= math.MaxUint32 && b.boundedByDominator(blk, xy[0], memLen, ceil+m, depth-1) {
+			return true
+		}
+	}
+	return false
+}
+
+// upperBound returns a bound, inclusive, on v as an unsigned integer of its type, from the shape of what
+// computes it: all ones where it knows none better.
+func (b *builder) upperBound(v Value, depth int) uint64 {
+	v = b.resolveAlias(v)
+	all := ^uint64(0) >> (64 - v.Type().Bits())
+	def := b.InstructionOfValue(v)
+	if def == nil || depth > 4 {
+		return all
+	}
+	switch def.opcode {
+	case OpcodeIconst:
+		return def.ConstantVal() & all
+	case OpcodeBand:
+		return min(b.upperBound(def.v, depth+1), b.upperBound(def.v2, depth+1))
+	case OpcodeUshr:
+		if k := b.InstructionOfValue(b.resolveAlias(def.v2)); k != nil && k.opcode == OpcodeIconst {
+			return b.upperBound(def.v, depth+1) >> (k.ConstantVal() & uint64(v.Type().Bits()-1))
+		}
+	case OpcodeIadd:
+		if sum, carry := bits.Add64(b.upperBound(def.v, depth+1), b.upperBound(def.v2, depth+1), 0); carry == 0 && sum <= all {
+			return sum
+		}
+	case OpcodeUExtend:
+		from, _, _ := def.ExtendData()
+		return min(b.upperBound(def.v, depth+1), ^uint64(0)>>(64-from))
+	case OpcodeIreduce:
+		return min(b.upperBound(def.v, depth+1), all)
+	case OpcodeUload8:
+		return math.MaxUint8
+	case OpcodeUload16:
+		return math.MaxUint16
+	case OpcodeUload32:
+		return math.MaxUint32
+	}
+	return all
 }
 
 func (b *builder) recordDominatingMemoryBound(blk *basicBlock, base ValueID, memLen memoryID, ceil uint64) {

@@ -192,6 +192,94 @@ func TestPassDominatedMemoryBoundsElimination(t *testing.T) {
 			return wrap(b, y)
 		}, localLen(16)))
 	})
+
+	// indexed checks wrap(x) for 0x8000 bytes in entry and then, in a block entry dominates, the address
+	// at(x, index(v)) for ceil, and returns how many checks are left.
+	indexed := func(at func(b *builder, x, i Value) Value, index func(b *builder, v Value) Value, ceil uint64) int {
+		b := NewBuilder().(*builder)
+		entry, child := b.AllocateBasicBlock(), b.AllocateBasicBlock()
+		ctx, x, v := entry.AddParam(b, TypeI64), entry.AddParam(b, TypeI64), entry.AddParam(b, TypeI64)
+		b.SetCurrentBlock(entry)
+		memLen := load(b, ctx, 16)
+		insertMemoryBoundsCheck(b, ctx, memLen, wrap(b, x), 0x8000)
+		b.AllocateInstruction().AsJump(ValuesNil, child).Insert(b)
+		b.Seal(entry)
+		b.SetCurrentBlock(child)
+		insertMemoryBoundsCheck(b, ctx, memLen, at(b, x, index(b, v)), ceil)
+		b.AllocateInstruction().AsReturn(ValuesNil).Insert(b)
+		b.Seal(child)
+		passCalculateImmediateDominators(b)
+		passDominatedMemoryBoundsEliminationOpt(b)
+		return countMemoryBoundsChecks(b)
+	}
+	wrapOfSum := func(b *builder, x, i Value) Value {
+		return wrap(b, b.AllocateInstruction().AsIadd(x, i).Insert(b).Return())
+	}
+	sumOfWraps := func(b *builder, x, i Value) Value {
+		return b.AllocateInstruction().AsIadd(wrap(b, x), wrap(b, i)).Insert(b).Return()
+	}
+	masked := func(b *builder, v Value) Value {
+		shifted := b.AllocateInstruction().AsUshr(v, b.AllocateInstruction().AsIconst64(8).Insert(b).Return()).Insert(b).Return()
+		return b.AllocateInstruction().AsBand(shifted, b.AllocateInstruction().AsIconst64(0x3ff0).Insert(b).Return()).Insert(b).Return()
+	}
+
+	t.Run("masked index into a checked struct", func(t *testing.T) {
+		require.Equal(t, 1, indexed(wrapOfSum, masked, 0x8000-0x3ff0))
+		require.Equal(t, 1, indexed(sumOfWraps, masked, 0x8000-0x3ff0))
+	})
+
+	t.Run("masked index past a checked struct", func(t *testing.T) {
+		require.Equal(t, 2, indexed(wrapOfSum, masked, 0x8000-0x3ff0+1))
+		require.Equal(t, 2, indexed(sumOfWraps, masked, 0x8000-0x3ff0+1))
+	})
+
+	t.Run("unbounded index", func(t *testing.T) {
+		require.Equal(t, 2, indexed(wrapOfSum, func(_ *builder, v Value) Value { return v }, 1))
+		require.Equal(t, 2, indexed(sumOfWraps, func(_ *builder, v Value) Value { return v }, 1))
+	})
+
+	t.Run("loaded byte index", func(t *testing.T) {
+		require.Equal(t, 1, indexed(wrapOfSum, func(b *builder, v Value) Value {
+			return b.AllocateInstruction().AsExtLoad(OpcodeUload8, v, 0, true).Insert(b).Return()
+		}, 0x8000-0xff))
+	})
+}
+
+func TestBuilder_upperBound(t *testing.T) {
+	b := NewBuilder().(*builder)
+	blk := b.AllocateBasicBlock()
+	x32, x64 := blk.AddParam(b, TypeI32), blk.AddParam(b, TypeI64)
+	b.SetCurrentBlock(blk)
+	c32 := func(v uint32) Value { return b.AllocateInstruction().AsIconst32(v).Insert(b).Return() }
+	c64 := func(v uint64) Value { return b.AllocateInstruction().AsIconst64(v).Insert(b).Return() }
+	ins := func(i *Instruction) Value { return i.Insert(b).Return() }
+	for _, tc := range []struct {
+		name string
+		v    Value
+		exp  uint64
+	}{
+		{"i32 param", x32, 0xffff_ffff},
+		{"i64 param", x64, ^uint64(0)},
+		{"negative i32 constant", c32(0xffff_fff0), 0xffff_fff0},
+		{"and", ins(b.AllocateInstruction().AsBand(x32, c32(0xff0))), 0xff0},
+		{"and of constant first", ins(b.AllocateInstruction().AsBand(c64(0x70), x64)), 0x70},
+		{"i32 shift", ins(b.AllocateInstruction().AsUshr(x32, c32(12))), 0xf_ffff},
+		{"i32 shift count masked", ins(b.AllocateInstruction().AsUshr(x32, c32(33))), 0x7fff_ffff},
+		{"i64 shift", ins(b.AllocateInstruction().AsUshr(x64, c64(40))), 0xff_ffff},
+		{"shift by a variable", ins(b.AllocateInstruction().AsUshr(x64, x64)), ^uint64(0)},
+		{"sum", ins(b.AllocateInstruction().AsIadd(ins(b.AllocateInstruction().AsBand(x32, c32(0xff))), c32(1))), 0x100},
+		{"sum that can wrap", ins(b.AllocateInstruction().AsIadd(x32, c32(1))), 0xffff_ffff},
+		{"zero-extension", ins(b.AllocateInstruction().AsUExtend(x32, 32, 64)), 0xffff_ffff},
+		{"zero-extension of a byte", ins(b.AllocateInstruction().AsUExtend(x32, 8, 64)), 0xff},
+		{"wrap", ins(b.AllocateInstruction().AsIreduce(x64, TypeI32)), 0xffff_ffff},
+		{"wrap of a small value", ins(b.AllocateInstruction().AsIreduce(ins(b.AllocateInstruction().AsUshr(x64, c64(60))), TypeI32)), 0xf},
+		{"16-bit load", ins(b.AllocateInstruction().AsExtLoad(OpcodeUload16, x64, 0, false)), 0xffff},
+		{"32-bit load", ins(b.AllocateInstruction().AsExtLoad(OpcodeUload32, x64, 0, true)), 0xffff_ffff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.exp, b.upperBound(tc.v, 0))
+		})
+	}
 }
 
 func TestBuilder_passes(t *testing.T) {
