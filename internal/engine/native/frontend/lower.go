@@ -1708,6 +1708,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 			// If this is the end of Then block, we have to emit the empty Else block.
 			elseBlk := ctrl.blk
 			builder.SetCurrentBlock(elseBlk)
+			c.syncKnownSafeBounds()
 			c.insertJumpToBlock(ctrl.clonedArgs, followingBlk)
 		case controlFrameKindTryTableWithCatch:
 			// Finalize the pending EH entry's body block-ID range
