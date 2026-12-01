@@ -439,10 +439,10 @@ func TestMachine_insertStackBoundsCheck(t *testing.T) {
 		{
 			requiredStackSize: 0x1000,
 			exp: `
-	sub $3840, %rsp
+	sub $3072, %rsp
 	cmpq 40(%rax), %rsp
 	jnbe L1
-	add $3840, %rsp
+	add $3072, %rsp
 	pushq %r15
 	movabsq $4096, %r15
 	mov.q %r15, 64(%rax)
@@ -450,7 +450,7 @@ func TestMachine_insertStackBoundsCheck(t *testing.T) {
 	callq *80(%rax)
 	jmp L2
 L1:
-	add $3840, %rsp
+	add $3072, %rsp
 L2:
 `,
 		},
