@@ -31,6 +31,7 @@ func (b *builder) runPreBlockLayoutPasses() {
 	passRedundantPhiEliminationOpt(b)
 	passWidenMemoryBoundsOpt(b)
 	passDominatedMemoryBoundsEliminationOpt(b)
+	passLimitBoundsChecksOpt(b)
 	passMergeBoundsChecksOpt(b)
 
 	// Note: wazy intentionally does NOT run middle-end "language compiler"

@@ -257,6 +257,8 @@ type builder struct {
 
 	// boundsMoves is passMergeBoundsChecksOpt's scratch.
 	boundsMoves []*Instruction
+	// limitScratch is passLimitBoundsChecksOpt's.
+	limitScratch limitScratch
 	// imuls counts the multiplications the function was built with. See passLinearFormOpt.
 	imuls int
 	// linearMark, linearStamp, linearBlockStamp and linearTerms are passLinearFormOpt's.
