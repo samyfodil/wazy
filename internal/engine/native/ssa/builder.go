@@ -64,6 +64,10 @@ type Builder interface {
 	// If it cannot find the definition, or it's not sealed yet, it returns ValueInvalid.
 	FindValueInLinearPath(variable Variable) Value
 
+	// OnLinearPath reports whether blk is the current block or one it is reached from alone, through sealed
+	// blocks of a single predecessor: whatever blk defines is defined in the current block too.
+	OnLinearPath(blk BasicBlockID) bool
+
 	// MoveToCurrentBlock takes instr, a pure instruction of the block from, out of it and appends it to the
 	// current block.
 	MoveToCurrentBlock(instr *Instruction, from BasicBlock)
@@ -620,6 +624,16 @@ func (b *builder) allocateValue(typ Type) (v Value) {
 // FindValueInLinearPath implements Builder.FindValueInLinearPath.
 func (b *builder) FindValueInLinearPath(variable Variable) Value {
 	return b.findValueInLinearPath(variable, b.currentBB)
+}
+
+// OnLinearPath implements Builder.OnLinearPath.
+func (b *builder) OnLinearPath(blk BasicBlockID) bool {
+	for cur := b.currentBB; cur != nil; cur = cur.singlePred {
+		if cur.id == blk {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *builder) findValueInLinearPath(variable Variable, blk *basicBlock) Value {

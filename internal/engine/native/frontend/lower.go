@@ -5242,7 +5242,8 @@ func (c *Compiler) sharesAddress(disp uint64) bool {
 	return c.sharesDisplacedAddress && disp != 0
 }
 
-// wrap returns x wrapped to 32 bits, reusing the current block's earlier wrap of x.
+// wrap returns x wrapped to 32 bits, reusing an earlier wrap of x made in the current block or on its
+// linear path.
 func (c *Compiler) wrap(x ssa.Value) ssa.Value {
 	builder := c.ssaBuilder
 	if def := builder.InstructionOfValue(x); def != nil {
@@ -5254,7 +5255,7 @@ func (c *Compiler) wrap(x ssa.Value) ssa.Value {
 	}
 	id, blk := x.ID(), builder.CurrentBlock().ID()
 	if int(id) < len(c.wraps) {
-		if w := c.wraps[id]; w.gen == c.wrapGen && w.blk == blk {
+		if w := c.wraps[id]; w.gen == c.wrapGen && builder.OnLinearPath(w.blk) {
 			return w.v
 		}
 	} else {

@@ -60,3 +60,22 @@ func TestCompiler_wrapOfExtend(t *testing.T) {
 		require.Equal(t, 1, strings.Count(text, "= Ireduce "), text)
 	}
 }
+
+// A wrap serves the blocks its own dominates through single predecessors, such as what follows a br_if,
+// and not a block it reaches on one path of several, such as where an if's arms join.
+func TestCompiler_wrapReusedOnLinearPath(t *testing.T) {
+	load := func(off byte) []byte {
+		return []byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeI32WrapI64, wasm.OpcodeI64Load, 3, off, wasm.OpcodeDrop}
+	}
+	cond := []byte{wasm.OpcodeLocalGet, 1}
+	var afterBrIf []byte
+	afterBrIf = append(append(append(afterBrIf, load(0)...), cond...), wasm.OpcodeBrIf, 0)
+	afterBrIf = append(append(afterBrIf, load(8)...), wasm.OpcodeEnd)
+	require.Equal(t, 1, strings.Count(lowerI64I32(t, afterBrIf, false), "= Ireduce "))
+
+	var afterIf []byte
+	afterIf = append(append(afterIf, cond...), wasm.OpcodeIf, 0x40)
+	afterIf = append(append(afterIf, load(0)...), wasm.OpcodeEnd)
+	afterIf = append(append(afterIf, load(8)...), wasm.OpcodeEnd)
+	require.Equal(t, 2, strings.Count(lowerI64I32(t, afterIf, false), "= Ireduce "))
+}

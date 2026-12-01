@@ -125,9 +125,9 @@ type Compiler struct {
 
 	knownSafeBounds    [] /* ssa.ValueID to */ knownSafeBound
 	knownSafeBoundsSet []ssa.ValueID
-	// wraps is each value's i32.wrap_i64 in the block that computed it, so that addresses wrapped from one
-	// value are one value, which the bounds checks' caches and passes are keyed by. Entries of another
-	// function have another wrapGen.
+	// wraps is each value's latest i32.wrap_i64 and the block that computed it, so that addresses wrapped
+	// from one value are one value wherever that block dominates, which the bounds checks' caches and
+	// passes are keyed by. Entries of another function have another wrapGen.
 	wraps   [] /* ssa.ValueID to */ wrapOf
 	wrapGen uint32
 	// boundsBlk is the block knownSafeBounds describe; see syncKnownSafeBounds.
