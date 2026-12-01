@@ -5243,6 +5243,13 @@ func (c *Compiler) sharesAddress(disp uint64) bool {
 // wrap returns x wrapped to 32 bits, reusing the current block's earlier wrap of x.
 func (c *Compiler) wrap(x ssa.Value) ssa.Value {
 	builder := c.ssaBuilder
+	if def := builder.InstructionOfValue(x); def != nil {
+		if op := def.Opcode(); op == ssa.OpcodeUExtend || op == ssa.OpcodeSExtend {
+			if from, _, _ := def.ExtendData(); from == 32 {
+				return def.Arg()
+			}
+		}
+	}
 	id, blk := x.ID(), builder.CurrentBlock().ID()
 	if int(id) < len(c.wraps) {
 		if w := c.wraps[id]; w.gen == c.wrapGen && w.blk == blk {
