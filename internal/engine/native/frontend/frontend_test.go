@@ -569,8 +569,8 @@ blk0: (v0:i64, v1:i64, v2:i32)
 	v19:i32 = Iconst_32 0xba3
 	v25:i32 = PreemptRequested
 	v7:i64 = Load v1, 0x10
-	v27:i64 = Iconst_64 0x4
-	v8:i64 = Isub v7, v27
+	v29:i64 = Iconst_64 0x4
+	v28:i64 = Isub v7, v29
 	v10:i64 = Load v1, 0x8
 	Brnz v25, blk10
 	Jump fallthrough
@@ -586,7 +586,7 @@ blk1: (v4:i32,v20:i32) <-- (blk11,blk12,blk13,blk9,blk10)
 
 blk4: () <-- (blk1)
 	v6:i64 = UExtend v4, 32->64
-	v9:i32 = Icmp gt_u, v6, v8
+	v9:i32 = Icmp gt_u, v6, v28
 	ExitIfTrue v9, v0, memory_out_of_bounds
 	v11:i64 = Iadd v10, v6
 	v12:i32 = Load v11, 0x0
@@ -595,7 +595,7 @@ blk4: () <-- (blk1)
 
 blk5: () <-- (blk4)
 	v14:i64 = UExtend v12, 32->64
-	v16:i32 = Icmp gt_u, v14, v8
+	v16:i32 = Icmp gt_u, v14, v28
 	ExitIfTrue v16, v0, memory_out_of_bounds
 	v17:i64 = Iadd v10, v14
 	v18:i32 = Load v17, 0x0

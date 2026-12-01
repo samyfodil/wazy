@@ -11,7 +11,7 @@ import (
 func TestPassLimitBoundsChecks(t *testing.T) {
 	// build checks one address per ceiling against a memory length loaded in the entry block, after
 	// extra, which may use the length, and returns the checks' exits and the length.
-	build := func(ceils []uint64, extra func(b *builder, memLen Value)) (*builder, []*Instruction, Value) {
+	build := func(ceils []uint64, extra func(b *builder, memLen Value), limitForm ...bool) (*builder, []*Instruction, Value) {
 		b := NewBuilder().(*builder)
 		entry := b.AllocateBasicBlock()
 		ctx := entry.AddParam(b, TypeI64)
@@ -26,7 +26,11 @@ func TestPassLimitBoundsChecks(t *testing.T) {
 		}
 		var exits []*Instruction
 		for i, ceil := range ceils {
-			exits = append(exits, insertMemoryBoundsCheck(b, ctx, memLen, bases[i], ceil))
+			if i < len(limitForm) && limitForm[i] {
+				exits = append(exits, insertLimitFormBoundsCheck(b, ctx, memLen, bases[i], ceil))
+			} else {
+				exits = append(exits, insertMemoryBoundsCheck(b, ctx, memLen, bases[i], ceil))
+			}
 		}
 		b.AllocateInstruction().AsReturn(ValuesNil).Insert(b)
 		b.Seal(entry)
@@ -73,13 +77,32 @@ func TestPassLimitBoundsChecks(t *testing.T) {
 			return xv < yv
 		case IntegerCmpCondSignedLessThan:
 			return int64(xv) < int64(yv)
+		case IntegerCmpCondUnsignedGreaterThan:
+			return xv > yv
 		}
 		panic(c)
 	}
+	// limited reports whether exit compares with a limit the pass made: in the first form, or in the
+	// frontend's other, with the limit or the limit less a constant.
 	limited := func(b *builder, exit *Instruction) bool {
+		isLimit := func(v Value) bool {
+			for _, l := range b.limitScratch.limits {
+				if l.limit.Valid() && l.limit == b.resolveAlias(v) {
+					return true
+				}
+			}
+			return false
+		}
 		_, cond, _ := exit.ExitIfTrueWithCodeData()
-		_, _, c := b.InstructionOfValue(b.resolveAlias(cond)).IcmpData()
-		return c == IntegerCmpCondSignedLessThan
+		x, y, c := b.InstructionOfValue(b.resolveAlias(cond)).IcmpData()
+		switch c {
+		case IntegerCmpCondSignedLessThan:
+			return isLimit(x)
+		case IntegerCmpCondUnsignedGreaterThan:
+			sub := b.InstructionOfValue(b.resolveAlias(y))
+			return isLimit(y) || sub != nil && sub.opcode == OpcodeIsub && isLimit(sub.v)
+		}
+		return false
 	}
 
 	t.Run("exact at and around every length and address", func(t *testing.T) {
@@ -101,6 +124,114 @@ func TestPassLimitBoundsChecks(t *testing.T) {
 				}
 			}
 		}
+	})
+
+	t.Run("the frontend's other form too, exact at and around every length and address", func(t *testing.T) {
+		ceils := []uint64{8, 0x8e0730, 8, 4, 0x8e0760, 1}
+		limitForm := []bool{true, false, false, true, false, true}
+		b, exits, memLen := build(ceils, nil, limitForm...)
+		passLimitBoundsChecksOpt(b)
+		for i, exit := range exits {
+			require.True(t, limited(b, exit))
+			// That form stays, so that a loop keeps its subtraction hoisted.
+			_, cond, _ := exit.ExitIfTrueWithCodeData()
+			_, _, c := b.InstructionOfValue(cond).IcmpData()
+			require.Equal(t, limitForm[i], c == IntegerCmpCondUnsignedGreaterThan)
+		}
+		// The length's only live use left is the limit.
+		uses := map[Value]int{}
+		for cur := b.entryBlk().rootInstr; cur != nil; cur = cur.next {
+			b.forArgs(cur, func(v Value) { uses[v]++ })
+		}
+		var takers []Opcode
+		for cur := b.entryBlk().rootInstr; cur != nil; cur = cur.next {
+			if cur.sideEffect() == sideEffectNone && uses[cur.rValue] == 0 {
+				continue
+			}
+			b.forArgs(cur, func(v Value) {
+				if v == memLen {
+					takers = append(takers, cur.opcode)
+				}
+			})
+		}
+		require.Equal(t, []Opcode{OpcodeIsub}, takers)
+		for _, mem := range []uint64{0, 1, 3, 7, 8, 9, 65536, 0x8e0730, 0x8e0760, 1 << 32} {
+			for _, base := range []uint64{0, 1, 7, 8, 9, 65528, 65532, 65535, 65536, 1<<32 - 8, 1<<32 - 1} {
+				bases := make([]uint32, len(ceils))
+				for i := range bases {
+					bases[i] = uint32(base)
+				}
+				for i, exit := range exits {
+					if limitForm[i] && mem < ceils[i] {
+						continue // The minimum size covers the access where the frontend makes this form.
+					}
+					require.Equal(t, base+ceils[i] > mem, outOfBounds(b, exit, mem, bases),
+						"memLen %d base %d ceil %d", mem, base, ceils[i])
+				}
+			}
+		}
+	})
+
+	t.Run("a subtraction two checks share", func(t *testing.T) {
+		var sub Value
+		b, exits, _ := build([]uint64{8}, func(b *builder, memLen Value) {
+			entry := b.entryBlk()
+			ctx := entry.Param(0)
+			k := b.AllocateInstruction().AsIconst64(8).Insert(b).Return()
+			sub = b.AllocateInstruction().AsIsub(memLen, k).Insert(b).Return()
+			for range 2 {
+				ext := b.AllocateInstruction().AsUExtend(entry.AddParam(b, TypeI32), 32, 64).Insert(b).Return()
+				cond := b.AllocateInstruction().AsIcmp(ext, sub, IntegerCmpCondUnsignedGreaterThan).Insert(b).Return()
+				b.AllocateInstruction().AsExitIfTrueWithCode(ctx, cond, nativeapi.ExitCodeMemoryOutOfBounds).Insert(b)
+			}
+		})
+		passLimitBoundsChecksOpt(b)
+		require.True(t, limited(b, exits[0]))
+		n := 0
+		for cur := b.entryBlk().rootInstr; cur != nil; cur = cur.next {
+			if isBoundsCheck(cur) {
+				require.True(t, limited(b, cur))
+				n++
+			}
+			b.forArgs(cur, func(v Value) { require.NotEqual(t, sub, v) })
+		}
+		require.Equal(t, 3, n)
+	})
+
+	t.Run("not where one subtraction is all that takes the length", func(t *testing.T) {
+		var exits []*Instruction
+		b, _, _ := build(nil, func(b *builder, memLen Value) {
+			entry := b.entryBlk()
+			k := b.AllocateInstruction().AsIconst64(8).Insert(b).Return()
+			sub := b.AllocateInstruction().AsIsub(memLen, k).Insert(b).Return()
+			for range 2 {
+				ext := b.AllocateInstruction().AsUExtend(entry.AddParam(b, TypeI32), 32, 64).Insert(b).Return()
+				cond := b.AllocateInstruction().AsIcmp(ext, sub, IntegerCmpCondUnsignedGreaterThan).Insert(b).Return()
+				exits = append(exits, b.AllocateInstruction().AsExitIfTrueWithCode(entry.Param(0), cond, nativeapi.ExitCodeMemoryOutOfBounds).Insert(b))
+			}
+		})
+		passLimitBoundsChecksOpt(b)
+		for _, exit := range exits {
+			require.False(t, limited(b, exit))
+		}
+	})
+
+	t.Run("not where the subtraction has another use", func(t *testing.T) {
+		b, exits, memLen := build([]uint64{8, 8}, nil, true, true)
+		var sub Value
+		for cur := b.entryBlk().rootInstr; cur != nil; cur = cur.next {
+			if cur.opcode == OpcodeIsub {
+				sub = cur.Return()
+				break
+			}
+		}
+		require.True(t, sub.Valid())
+		b.AllocateInstruction().AsStore(OpcodeStore, sub, b.entryBlk().Param(0), 16).Insert(b)
+		passLimitBoundsChecksOpt(b)
+		for _, exit := range exits {
+			require.False(t, limited(b, exit))
+		}
+		require.True(t, memLen.Valid())
 	})
 
 	t.Run("the most common ceiling compares with the limit alone", func(t *testing.T) {
@@ -194,4 +325,14 @@ func TestPassLimitBoundsChecks(t *testing.T) {
 		passLimitBoundsChecksOpt(b)
 		require.Equal(t, 0, len(b.limitScratch.checks))
 	})
+}
+
+// insertLimitFormBoundsCheck inserts the frontend's check of an access the memory's minimum size covers:
+// `zext(base) > memoryLen - ceil`.
+func insertLimitFormBoundsCheck(b *builder, ctx, memoryLen, base Value, ceil uint64) *Instruction {
+	ceilValue := b.AllocateInstruction().AsIconst64(ceil).Insert(b).Return()
+	limit := b.AllocateInstruction().AsIsub(memoryLen, ceilValue).Insert(b).Return()
+	extended := b.AllocateInstruction().AsUExtend(base, 32, 64).Insert(b).Return()
+	condition := b.AllocateInstruction().AsIcmp(extended, limit, IntegerCmpCondUnsignedGreaterThan).Insert(b).Return()
+	return b.AllocateInstruction().AsExitIfTrueWithCode(ctx, condition, nativeapi.ExitCodeMemoryOutOfBounds).Insert(b)
 }
