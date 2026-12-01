@@ -652,7 +652,8 @@ func TestBuilder_LayoutBlocks(t *testing.T) {
 		},
 		{
 			name: "loop with output",
-			exp:  []BasicBlockID{0x0, 0x2, 0x4, 0x1, 0x3, 0x6, 0x5},
+			// The loop, 2 and 3 and the trampoline back to 2, comes whole, and its ways out to 1 after it.
+			exp: []BasicBlockID{0x0, 0x2, 0x3, 0x6, 0x4, 0x5, 0x1},
 			setup: func(b *builder) {
 				b.currentSignature = &Signature{Results: []Type{TypeI32}}
 				b0, b1, b2, b3 := b.allocateBasicBlock(), b.allocateBasicBlock(), b.allocateBasicBlock(), b.allocateBasicBlock()
@@ -884,6 +885,116 @@ func TestBuilder_predInfoOf(t *testing.T) {
 				require.Equal(t, pred, info.blk)
 			}
 			require.Nil(t, b.predInfoOf(succ, stranger))
+		})
+	}
+}
+
+func TestBuilder_markLoopExitsUnlikely(t *testing.T) {
+	jump := func(b *builder, src, dst *basicBlock) {
+		b.SetCurrentBlock(src)
+		j := b.AllocateInstruction()
+		j.AsJump(ValuesNil, dst)
+		b.InsertInstruction(j)
+	}
+	brz := func(b *builder, src, dst *basicBlock) {
+		b.SetCurrentBlock(src)
+		c := b.AllocateInstruction().AsIconst32(0).Insert(b)
+		br := b.AllocateInstruction()
+		br.AsBrz(c.Return(), ValuesNil, dst)
+		b.InsertInstruction(br)
+	}
+	for _, tc := range []struct {
+		name string
+		// edges are the blocks' branches in order, each a conditional one but the last of its block.
+		edges  [][]int
+		hint   [2]int
+		marked map[int]int
+	}{
+		{
+			// 1 is the loop's header, 3 its latch, and 4 and 5 the ways out to 6.
+			name:   "a loop of two exits",
+			edges:  [][]int{{1}, {4, 2}, {5, 3}, {1}, {6}, {6}, {-1}},
+			marked: map[int]int{1: 4, 2: 5},
+		},
+		{
+			// The inner loop, 2 and 3, leaves to 4, in the outer one, which leaves to 5.
+			name:   "nested loops",
+			edges:  [][]int{{1}, {2}, {3}, {2, 4}, {5, 1}, {-1}},
+			marked: map[int]int{4: 5},
+		},
+		{
+			name:   "a branch hint is kept",
+			edges:  [][]int{{1}, {4, 2}, {5, 3}, {1}, {6}, {6}, {-1}},
+			hint:   [2]int{1, 2},
+			marked: map[int]int{1: 2, 2: 5},
+		},
+		{
+			// 0 branches past the loop, 1 and 2, to 4, which is no way out of it.
+			name:   "a branch before the loop",
+			edges:  [][]int{{4, 1}, {3, 2}, {1}, {4}, {-1}},
+			marked: map[int]int{1: 3},
+		},
+		{
+			// 1 and 2 are a loop that leaves to 3, which goes on to the loop of 4 and 5.
+			name:  "a way on to another loop",
+			edges: [][]int{{1}, {3, 2}, {1}, {4}, {6, 5}, {4}, {-1}},
+			// 4 leaves to 6 for the return.
+			marked: map[int]int{4: 6},
+		},
+		{
+			name:  "a way out to the return",
+			edges: [][]int{{1}, {-1, 2}, {1}},
+		},
+		{
+			name:  "no loop",
+			edges: [][]int{{2, 1}, {2}, {-1}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewBuilder().(*builder)
+			b.currentSignature = &Signature{}
+			blks := make([]*basicBlock, len(tc.edges))
+			for i := range blks {
+				blks[i] = b.allocateBasicBlock()
+			}
+			target := func(i int) *basicBlock {
+				if i < 0 {
+					return b.returnBlk
+				}
+				return blks[i]
+			}
+			for i, out := range tc.edges {
+				for j, dst := range out {
+					if j < len(out)-1 {
+						brz(b, blks[i], target(dst))
+					} else {
+						jump(b, blks[i], target(dst))
+					}
+				}
+			}
+			if tc.hint != [2]int{} {
+				b.MarkUnlikelyEdge(blks[tc.hint[0]], blks[tc.hint[1]])
+			}
+			for _, blk := range blks {
+				b.Seal(blk)
+			}
+			b.runPreBlockLayoutPasses()
+
+			marked := 0
+			for i := range tc.marked {
+				if i != tc.hint[0] || tc.hint == [2]int{} {
+					marked++
+				}
+			}
+			require.Equal(t, marked > 0, b.markLoopExitsUnlikely())
+			for i, blk := range blks {
+				want, ok := tc.marked[i]
+				if !ok {
+					require.Nil(t, blk.unlikelySucc, "blk%d", i)
+					continue
+				}
+				require.Equal(t, blks[want], blk.unlikelySucc, "blk%d", i)
+			}
 		})
 	}
 }

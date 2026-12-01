@@ -220,6 +220,10 @@ type builder struct {
 	// for the layout that then follows. See moveColdBlocksLast.
 	unlikelyEdges bool
 	layoutSeen    []bool
+	inLoop        []bool
+	toLoop        []bool
+	layoutParted  []*basicBlock
+	layoutPlaced  []bool
 	layoutStack   []layoutFrame
 	blkStack3     []*basicBlock
 

@@ -605,15 +605,6 @@ blk5: () <-- (blk4)
 blk12: () <-- (blk5)
 	Jump blk1, v18, v22
 
-blk7: () <-- (blk5)
-	Jump blk2, v18
-
-blk6: () <-- (blk4)
-	Jump fallthrough, v12
-
-blk2: (v26:i32) <-- (blk6,blk7)
-	Jump blk_ret, v26
-
 blk8: () <-- (blk1)
 	v23:i32 = Iconst_32 0xba3
 	v24:i32 = PreemptRequested
@@ -630,6 +621,15 @@ blk9: () <-- (blk8)
 blk10: () <-- (blk0)
 	Yield v0
 	Jump blk1, v2, v19
+
+blk7: () <-- (blk5)
+	Jump blk2, v18
+
+blk6: () <-- (blk4)
+	Jump fallthrough, v12
+
+blk2: (v26:i32) <-- (blk6,blk7)
+	Jump blk_ret, v26
 `,
 		},
 		{
@@ -883,9 +883,6 @@ blk4: () <-- (blk1)
 blk10: () <-- (blk4)
 	Jump blk1, v7
 
-blk5: () <-- (blk4)
-	Return
-
 blk6: () <-- (blk1)
 	v8:i32 = Iconst_32 0x2493
 	v9:i32 = PreemptRequested
@@ -902,6 +899,9 @@ blk7: () <-- (blk6)
 blk8: () <-- (blk0)
 	Yield v0
 	Jump blk1, v4
+
+blk5: () <-- (blk4)
+	Return
 `,
 		},
 		{
@@ -1201,10 +1201,6 @@ blk4: () <-- (blk1)
 blk11: () <-- (blk4)
 	Jump blk1, v8
 
-blk6: () <-- (blk4)
-	v12:i32 = Iconst_32 0x0
-	Jump blk_ret, v12
-
 blk7: () <-- (blk1)
 	v9:i32 = Iconst_32 0x1c72
 	v10:i32 = PreemptRequested
@@ -1221,6 +1217,10 @@ blk8: () <-- (blk7)
 blk9: () <-- (blk0)
 	Yield v0
 	Jump blk1, v5
+
+blk6: () <-- (blk4)
+	v12:i32 = Iconst_32 0x0
+	Jump blk_ret, v12
 `,
 		},
 		{
@@ -1605,9 +1605,6 @@ blk4: () <-- (blk1)
 blk10: () <-- (blk4)
 	Jump blk1, v12
 
-blk5: () <-- (blk4)
-	Jump blk_ret, v2
-
 blk6: () <-- (blk1)
 	v13:i32 = Iconst_32 0x2493
 	v14:i32 = PreemptRequested
@@ -1624,6 +1621,9 @@ blk7: () <-- (blk6)
 blk8: () <-- (blk0)
 	Yield v0
 	Jump blk1, v9
+
+blk5: () <-- (blk4)
+	Jump blk_ret, v2
 `,
 		},
 		{
