@@ -6218,15 +6218,12 @@ func (c *Compiler) getMemoryBaseValue(memIndex wasm.Index, forceReload bool) ssa
 
 	var ret ssa.Value
 	if memIndex < c.m.ImportMemoryCount {
-		loadMemInstPtr := builder.AllocateInstruction()
-		loadMemInstPtr.AsLoad(c.moduleCtxPtrValue, opaqueOffset.U32(), ssa.TypeI64).MarkContextLoad()
-		builder.InsertInstruction(loadMemInstPtr)
-		memInstPtr := loadMemInstPtr.Return()
-
+		memInstPtr := c.memoryInstance(memIndex)
 		loadBufPtr := builder.AllocateInstruction()
 		loadBufPtr.AsLoad(memInstPtr, memoryInstanceBufOffset, ssa.TypeI64).MarkContextLoad()
 		builder.InsertInstruction(loadBufPtr)
 		ret = loadBufPtr.Return()
+		c.memoryInstanceAt = memoryInstanceAt{memIndex: memIndex, ptr: memInstPtr, at: loadBufPtr}
 	} else {
 		load := builder.AllocateInstruction()
 		load.AsLoad(c.moduleCtxPtrValue, opaqueOffset.U32(), ssa.TypeI64).MarkContextLoad()
@@ -6236,6 +6233,20 @@ func (c *Compiler) getMemoryBaseValue(memIndex wasm.Index, forceReload bool) ssa
 
 	builder.DefineVariableInCurrentBB(variable, ret)
 	return ret
+}
+
+// memoryInstance loads the instance of the imported memory memIndex, which holds its base and length, or
+// returns the one the base was just loaded through: an instance never changes, so the length loaded right
+// after the base takes no load of its own to reach it.
+func (c *Compiler) memoryInstance(memIndex wasm.Index) ssa.Value {
+	builder := c.ssaBuilder
+	if last := c.memoryInstanceAt; last.memIndex == memIndex && last.at != nil && last.at == builder.CurrentBlock().Tail() {
+		return last.ptr
+	}
+	load := builder.AllocateInstruction()
+	load.AsLoad(c.moduleCtxPtrValue, c.offset.MemoryOffset(int(memIndex)).U32(), ssa.TypeI64).MarkContextLoad()
+	builder.InsertInstruction(load)
+	return load.Return()
 }
 
 func (c *Compiler) getMemoryLenValue(memIndex wasm.Index, forceReload bool) ssa.Value {
@@ -6255,11 +6266,7 @@ func (c *Compiler) getMemoryLenValue(memIndex wasm.Index, forceReload bool) ssa.
 
 	var ret ssa.Value
 	if memIndex < c.m.ImportMemoryCount {
-		loadMemInstPtr := builder.AllocateInstruction()
-		loadMemInstPtr.AsLoad(c.moduleCtxPtrValue, opaqueOffset.U32(), ssa.TypeI64).MarkContextLoad()
-		builder.InsertInstruction(loadMemInstPtr)
-		memInstPtr := loadMemInstPtr.Return()
-
+		memInstPtr := c.memoryInstance(memIndex)
 		loadBufSizePtr := builder.AllocateInstruction()
 		if shared {
 			sizeOffset := builder.AllocateInstruction().AsIconst64(uint64(memoryInstanceSizeOffset)).Insert(builder).Return()
