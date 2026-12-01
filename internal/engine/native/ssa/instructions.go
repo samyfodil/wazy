@@ -112,7 +112,7 @@ func (i *Instruction) MarkMayThrow() {
 // MarkDisplacedBase marks this add, of a memory's base and a constant, as the base of accesses that far
 // into the memory, which their own displacement could not reach as cheaply. Unlike other address
 // arithmetic, passLoopInvariantCodeMotionOpt moves it out of a loop, and one copy before the loop serves
-// all the loop's.
+// all the loop's, unless only some of a large loop's cases take it.
 func (i *Instruction) MarkDisplacedBase() *Instruction {
 	i.displacedBase = true
 	return i

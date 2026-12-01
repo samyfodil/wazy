@@ -10,6 +10,15 @@ import (
 // bounds-check limit, a length defined before the loop less the case's constant. It returns the
 // preheader and the cases.
 func limitDispatchLoop(b *builder, ks []uint64) (pre *basicBlock, cases []*basicBlock) {
+	return dispatchLoop(b, func(i int, length Value) {
+		k := b.AllocateInstruction().AsIconst64(ks[i%len(ks)]).Insert(b).Return()
+		b.AllocateInstruction().AsIsub(length, k).Insert(b)
+	})
+}
+
+// dispatchLoop builds a dispatch loop of more than smallLoopBlocks blocks, each of whose cases body
+// fills given its index and a value defined before the loop. It returns the preheader and the cases.
+func dispatchLoop(b *builder, body func(i int, v Value)) (pre *basicBlock, cases []*basicBlock) {
 	pre = b.allocateBasicBlock()
 	b.SetCurrentBlock(pre)
 	length, x := pre.AddParam(b, TypeI64), pre.AddParam(b, TypeI32)
@@ -36,8 +45,7 @@ func limitDispatchLoop(b *builder, ks []uint64) (pre *basicBlock, cases []*basic
 			b.AllocateInstruction().AsJump(ValuesNil, c).Insert(b)
 		}
 		b.SetCurrentBlock(c)
-		k := b.AllocateInstruction().AsIconst64(ks[i%len(ks)]).Insert(b).Return()
-		b.AllocateInstruction().AsIsub(length, k).Insert(b)
+		body(i, length)
 		b.AllocateInstruction().AsJump(ValuesNil, h).Insert(b)
 	}
 	b.SetCurrentBlock(exit)
@@ -78,4 +86,50 @@ func TestLimitsOfDispatchLoopCases(t *testing.T) {
 	for _, c := range cases {
 		require.Equal(t, 1, countIsubs(c))
 	}
+}
+
+// A dispatch loop's case takes a base far into a memory where it is used, rather than hold a register
+// across the loop for it; a loop that takes it every iteration takes it before.
+func TestDisplacedBasesOfDispatchLoopCases(t *testing.T) {
+	countDisplaced := func(blk *basicBlock) (n int) {
+		for cur := blk.rootInstr; cur != nil; cur = cur.next {
+			if cur.displacedBase {
+				n++
+			}
+		}
+		return
+	}
+	b := NewBuilder().(*builder)
+	pre, cases := dispatchLoop(b, func(i int, base Value) {
+		k := b.AllocateInstruction().AsIconst64(uint64(i+1) << 16).Insert(b).Return()
+		b.AllocateInstruction().AsIadd(base, k).MarkDisplacedBase().Insert(b)
+	})
+	passLoopInvariantCodeMotionOpt(b)
+	require.Equal(t, 0, countDisplaced(pre))
+	for _, c := range cases {
+		require.Equal(t, 1, countDisplaced(c))
+	}
+
+	b = NewBuilder().(*builder)
+	pre = b.allocateBasicBlock()
+	b.SetCurrentBlock(pre)
+	base, x := pre.AddParam(b, TypeI64), pre.AddParam(b, TypeI32)
+	loop, exit := b.allocateBasicBlock(), b.allocateBasicBlock()
+	b.AllocateInstruction().AsJump(ValuesNil, loop).Insert(b)
+	b.SetCurrentBlock(loop)
+	k := b.AllocateInstruction().AsIconst64(1 << 16).Insert(b).Return()
+	b.AllocateInstruction().AsIadd(base, k).MarkDisplacedBase().Insert(b)
+	b.AllocateInstruction().AsBrnz(x, ValuesNil, loop).Insert(b)
+	b.AllocateInstruction().AsJump(ValuesNil, exit).Insert(b)
+	b.SetCurrentBlock(exit)
+	b.AllocateInstruction().AsReturn(ValuesNil).Insert(b)
+	for _, blk := range []*basicBlock{pre, loop, exit} {
+		b.Seal(blk)
+	}
+	passSortSuccessors(b)
+	passDeadBlockEliminationOpt(b)
+	passCalculateImmediateDominators(b)
+	passLoopInvariantCodeMotionOpt(b)
+	require.Equal(t, 1, countDisplaced(pre))
+	require.Equal(t, 0, countDisplaced(loop))
 }

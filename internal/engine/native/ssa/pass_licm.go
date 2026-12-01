@@ -95,6 +95,11 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 				// registers are what it spills: their limits stay where they are taken.
 				target = nil
 			}
+			if target != nil && cur.displacedBase && loopBlocks[loopOf[blk.id]] > smallLoopBlocks && !b.everyIteration(blk, loopOf[blk.id]) {
+				// So does a base far into a memory that only some of a large loop's cases take: one add
+				// where it is used, where before the loop it holds a register or a slot across the loop.
+				target = nil
+			}
 			if target != nil {
 				blk.removeInstruction(cur)
 				b.resolveArgumentAlias(cur)
