@@ -611,10 +611,42 @@ func TestBuildLoopNestingForest(t *testing.T) {
 				10: {9},
 			},
 			expLNF: expLoopNestingForest{
+				roots: []BasicBlockID{1, 6},
+				children: map[BasicBlockID][]BasicBlockID{
+					1: {2, 3, 4, 5},
+					6: {7, 8, 9, 10},
+				},
+			},
+		},
+		{
+			// A loop of one block holds nothing but its header.
+			name:  "self loop",
+			edges: map[BasicBlockID][]BasicBlockID{0: {1}, 1: {1, 2}},
+			expLNF: expLoopNestingForest{
+				roots: []BasicBlockID{1},
+			},
+		},
+		{
+			// The inner loop's exit, 4, is in the outer loop only, and the outer loop's exit, 5, in none,
+			// though the inner header dominates both.
+			//
+			//    0 -> 1 -> 2 -> 3 -> 4 -> 5
+			//         ^    ^    |    |
+			//         |    +----+    |
+			//         +--------------+
+			name: "blocks after a loop",
+			edges: map[BasicBlockID][]BasicBlockID{
+				0: {1},
+				1: {2},
+				2: {3},
+				3: {2, 4},
+				4: {1, 5},
+			},
+			expLNF: expLoopNestingForest{
 				roots: []BasicBlockID{1},
 				children: map[BasicBlockID][]BasicBlockID{
-					1: {2, 3, 4, 5, 6},
-					6: {7, 8, 9, 10},
+					1: {2, 4},
+					2: {3},
 				},
 			},
 		},
@@ -639,7 +671,7 @@ func TestBuildLoopNestingForest(t *testing.T) {
 				roots: []BasicBlockID{1},
 				children: map[BasicBlockID][]BasicBlockID{
 					1: {2},
-					2: {3, 4},
+					2: {3},
 				},
 			},
 		},

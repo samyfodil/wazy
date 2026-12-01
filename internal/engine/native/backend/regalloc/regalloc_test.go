@@ -2,6 +2,7 @@ package regalloc
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"testing"
 
@@ -477,6 +478,35 @@ func TestAllocator_loopTreeDFS_leavesOutOwnLiveIns(t *testing.T) {
 	require.Equal(t, []*_vrState{v, w}, a.loopLiveIns(a.blockStates.Get(3)))
 	require.Equal(t, len(a.liveInsBuf), len(a.firstUseBuf))
 	require.False(t, v.spilled)
+}
+
+func TestAllocator_computeLoopDepths(t *testing.T) {
+	// 1 is a loop's header, holding 2, the header of a loop holding 3, and 4, after that loop; 5 is after
+	// both and 6 heads a loop of its own: 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7.
+	b := make([]*mockBlock, 8)
+	for i := range b {
+		b[i] = newMockBlock(int32(i))
+	}
+	b[2].loop(b[3])
+	b[1].loop(b[2], b[4])
+	b[6].loop(b[7])
+	f := newMockFunction(b...)
+	f.loopNestingForestRoots(b[1], b[6])
+
+	a := _newAllocator(&RegisterInfo{})
+	a.computeLoopDepths(f)
+
+	require.Equal(t, []uint8{0, 1, 2, 2, 1, 0, 1, 1}, a.loopDepth)
+	blocksOf := func(h int32) []int32 {
+		r := a.loopBlocksOf[h]
+		ret := slices.Clone(a.loopBlocks[r[0]:r[1]])
+		slices.Sort(ret)
+		return ret
+	}
+	require.Equal(t, []int32{1, 2, 3, 4}, blocksOf(1))
+	require.Equal(t, []int32{2, 3}, blocksOf(2))
+	require.Equal(t, []int32{6, 7}, blocksOf(6))
+	require.Equal(t, 3, len(a.loopBlocksOf))
 }
 
 func Test_regInUseSet_reset(t *testing.T) {

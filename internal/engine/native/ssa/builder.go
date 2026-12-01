@@ -226,6 +226,8 @@ type builder struct {
 	layoutPlaced  []bool
 	layoutStack   []layoutFrame
 	blkStack3     []*basicBlock
+	// loopParent is passBuildLoopNestingForest's innermost loop header of each block.
+	loopParent []*basicBlock
 
 	// nextValueID is used by builder.AllocateValue.
 	nextValueID ValueID

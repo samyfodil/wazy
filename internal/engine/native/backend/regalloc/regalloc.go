@@ -117,10 +117,6 @@ type (
 		curPC   programCounter
 		// loopDepth is indexed by block ID: how many loops each block is nested in. See computeLoopDepths.
 		loopDepth []uint8
-		// forestParent and inLoop are computeLoopDepths' scratch: each block's parent in the loop nesting
-		// forest, and which loop it last found the block in, numbered from one.
-		forestParent []int32
-		inLoop       []int32
 		// loopBlocks lists the blocks of every loop, the range of each header's in loopBlocksOf, so that
 		// loopClobbers, indexed by header, can gather the fixed registers anything in the loop overwrites
 		// from blockClobbers, indexed by block. A value live across the loop is better elsewhere.
@@ -157,8 +153,7 @@ type (
 		// edges holds, for each block edgesOf was asked about, its successors as f.Succ gives them and then
 		// its predecessors as f.Pred does, each with its blockState: both go through the backend's block
 		// wrappers on every call, and the passes over the CFG ask for the same edges over and over.
-		edges     []edge[I, B, F]
-		edgeStack []edge[I, B, F]
+		edges []edge[I, B, F]
 		// instrs records, for each block from instrsBegin, what livenessAnalysis found of its instructions,
 		// from the last: what allocBlock's first walk needs, without asking the instructions again. Each
 		// one's uses end at usesEnd in instrUses.
@@ -2071,11 +2066,9 @@ func (a *Allocator[I, B, F]) offerDistance(st *vrState[I, B, F], d int32) {
 	}
 }
 
-// computeLoopDepths fills loopDepth with how many loops each block is in. A loop is a header and the
-// blocks that reach one of its back edges without going through it: not every block the header
-// dominates, which is what the loop nesting forest takes, since code after a loop that only the loop
-// leads to is not in it. Eviction asks whether a value is used in the loop at hand, and a value used
-// only after an inner loop is not.
+// computeLoopDepths fills loopDepth with how many loops each block is in, and loopBlocksOf with the blocks
+// of each loop: its header and the header's descendants in the loop nesting forest. Eviction asks whether a
+// value is used in the loop at hand, and a value used only after an inner loop is not.
 func (a *Allocator[I, B, F]) computeLoopDepths(f F) {
 	var nilBlk B
 	a.loopBlocks = a.loopBlocks[:0]
@@ -2087,74 +2080,26 @@ func (a *Allocator[I, B, F]) computeLoopDepths(f F) {
 	for blk := f.ReversePostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.ReversePostOrderBlockIteratorNext() {
 		n = max(n, int(blk.ID())+1)
 	}
-	depths := append(a.loopDepth[:0], make([]uint8, n)...)
-	// A block's parent in the forest is the nearest loop header that dominates it, so a header dominates
-	// a block exactly when it is among the block's forest ancestors.
-	parent := append(a.forestParent[:0], make([]int32, n)...)
-	inLoop := append(a.inLoop[:0], make([]int32, n)...)
-	for i := range parent {
-		parent[i] = -1
-	}
-	blks := a.blks[:0]
+	a.loopDepth = append(a.loopDepth[:0], make([]uint8, n)...)
 	for i := 0; i < f.LoopNestingForestRoots(); i++ {
-		if root := f.LoopNestingForestRoot(i); root.LoopHeader() {
-			blks = append(blks, root)
+		a.addLoopBlocks(f, f.LoopNestingForestRoot(i), 1)
+	}
+}
+
+// addLoopBlocks gives the loop headed by h, at depth, and the loops inside it, their blocks.
+func (a *Allocator[I, B, F]) addLoopBlocks(f F, h B, depth int) {
+	begin := int32(len(a.loopBlocks))
+	a.loopDepth[h.ID()] = uint8(min(depth, 255))
+	a.loopBlocks = append(a.loopBlocks, h.ID())
+	for i := 0; i < h.LoopNestingForestChildren(); i++ {
+		if child := f.LoopNestingForestChild(h, i); child.LoopHeader() {
+			a.addLoopBlocks(f, child, depth+1)
+		} else {
+			a.loopDepth[child.ID()] = uint8(min(depth, 255))
+			a.loopBlocks = append(a.loopBlocks, child.ID())
 		}
 	}
-	for len(blks) > 0 {
-		header := blks[len(blks)-1]
-		blks = blks[:len(blks)-1]
-		for i := 0; i < header.LoopNestingForestChildren(); i++ {
-			if child := f.LoopNestingForestChild(header, i); child != header {
-				parent[child.ID()] = header.ID()
-				if child.LoopHeader() {
-					blks = append(blks, child)
-				}
-			}
-		}
-	}
-	dominates := func(h, b int32) bool {
-		for ; b >= 0; b = parent[b] {
-			if b == h {
-				return true
-			}
-		}
-		return false
-	}
-	var loop int32
-	stack := a.edgeStack[:0]
-	for blk := f.ReversePostOrderBlockIteratorBegin(); blk != nilBlk; blk = f.ReversePostOrderBlockIteratorNext() {
-		if !blk.LoopHeader() {
-			continue
-		}
-		h := blk.ID()
-		loop++
-		inLoop[h] = loop
-		depths[h] = min(depths[h]+1, 255)
-		begin := int32(len(a.loopBlocks))
-		a.loopBlocks = append(a.loopBlocks, h)
-		_, preds := a.edgesOf(f, blk, a.getOrAllocateBlockState(h))
-		for _, p := range preds {
-			if id := p.blk.ID(); id != h && dominates(h, id) {
-				stack = append(stack, p)
-			}
-		}
-		for len(stack) > 0 {
-			e := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			id := e.blk.ID()
-			if inLoop[id] == loop {
-				continue
-			}
-			inLoop[id] = loop
-			depths[id] = min(depths[id]+1, 255)
-			a.loopBlocks = append(a.loopBlocks, id)
-			_, preds := a.edgesOf(f, e.blk, e.st)
-			stack = append(stack, preds...)
-		}
-		a.loopBlocksOf[h] = [2]int32{begin, int32(len(a.loopBlocks))}
-	}
-	a.loopDepth, a.forestParent, a.inLoop, a.blks, a.edgeStack = depths, parent, inLoop, blks, stack
+	a.loopBlocksOf[h.ID()] = [2]int32{begin, int32(len(a.loopBlocks))}
 }
 
 // computeLoopClobbers gathers, for each loop, the registers the blocks in it overwrite at fixed places.
