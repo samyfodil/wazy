@@ -75,7 +75,7 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 				target = b.floatConstTarget(loopOf[blk.id], floatConsts)
 			}
 			if cur.opcode == OpcodeIconst && hoistIntConsts && multiInstructionConst(cur) &&
-				(constInstructions(cur) > 2 || loopBlocks[loopOf[blk.id]] <= smallLoopBlocks || b.everyIteration(blk, loopOf[blk.id])) {
+				(constInstructions(cur) > 2 && !manyBackEdges(loopOf[blk.id]) || loopBlocks[loopOf[blk.id]] <= smallLoopBlocks || b.everyIteration(blk, loopOf[blk.id])) {
 				// One register serves every use of a value: a copy already before the loop takes the rest.
 				if pre := b.dominators[loopOf[blk.id].id]; pre != nil {
 					if same := pre.pinnedConstLike(cur); same != nil {
@@ -627,8 +627,9 @@ var hoistIntConsts = runtime.GOARCH == "arm64"
 // yield, and yield, after a countdown or strip-mined stretch of iterations (see Countdown). A dispatch
 // loop's cases that each check on their way back are not those: only one of them runs an iteration. A
 // constant used only in some of a dispatch loop's cases, kept in a register across the whole loop, costs
-// the other cases a register; one taking three instructions or more to make goes before the loop anyway,
-// and so does any constant of a loop of at most smallLoopBlocks blocks, which has no many cases.
+// the other cases a register; one taking three instructions or more to make goes before the loop anyway
+// unless the loop has manyBackEdges, and so does any constant of a loop of at most smallLoopBlocks
+// blocks, which has no many cases.
 func (b *builder) everyIteration(blk, header *basicBlock) bool {
 	for _, p := range header.preds {
 		pred := p.blk
@@ -639,6 +640,11 @@ func (b *builder) everyIteration(blk, header *basicBlock) bool {
 	}
 	return true
 }
+
+// manyBackEdges reports whether more than one block of header's loop branches back to it, as each case
+// of a dispatch loop does. A constant pinned across such a loop is made again on the back edge of each
+// case that needed its register, every time that case runs, however many instructions it takes to make.
+func manyBackEdges(header *basicBlock) bool { return len(header.preds) > 2 }
 
 // multiInstructionConst reports whether the integer constant instr takes more than one instruction to
 // make on arm64: more than one of its 16-bit halfwords is neither all zeros nor, all at once, all ones.
