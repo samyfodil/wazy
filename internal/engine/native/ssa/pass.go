@@ -615,8 +615,18 @@ func passRedundantPhiEliminationOpt(b *builder) {
 	b.redundantParams = redundantParams
 }
 
+// dceParam is, in passDeadCodeEliminationOpt, what it knows of a Value that is the parameter of a block
+// other than the entry: which block, which parameter, and whether a live instruction needs it.
+type dceParam struct {
+	blk   *basicBlock
+	index int32
+	live  bool
+}
+
 // passDeadCodeEliminationOpt traverses all the instructions, and calculates the reference count of each Value, and
-// eliminates all the unnecessary instructions whose ref count is zero.
+// eliminates all the unnecessary instructions whose ref count is zero. A block parameter goes too, with
+// what each predecessor passes it, unless a live instruction uses it other than to pass it on to a
+// parameter that goes: a loop's parameter that only its exits read, say, if none of them does.
 // The results are stored at builder.valueRefCounts. This also assigns a InstructionGroupID to each Instruction
 // during the process. This is the last SSA-level optimization pass and after this,
 // the SSA function is ready to be used by backends.
@@ -632,6 +642,24 @@ func passDeadCodeEliminationOpt(b *builder) {
 			view[i].alias = ValueInvalid
 		}
 	}
+
+	params := b.dceParams
+	if cap(params) < nvid {
+		params = make([]dceParam, nvid)
+	} else {
+		params = params[:nvid]
+		clear(params)
+	}
+	entry := b.entryBlk()
+	for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {
+		if blk == entry {
+			continue
+		}
+		for i, p := range blk.params.View() {
+			params[p.ID()] = dceParam{blk: blk, index: int32(i)}
+		}
+	}
+	liveParams := b.dceLiveParams[:0]
 
 	// First, we gather all the instructions with side effects.
 	liveInstructions := b.instStack[:0]
@@ -653,8 +681,28 @@ func passDeadCodeEliminationOpt(b *builder) {
 		}
 	}
 
+	// use has whatever defines v live: its instruction, or, for a parameter, what each predecessor
+	// passes it.
+	use := func(v Value) {
+		if producingInst := b.InstructionOfValue(v); producingInst != nil {
+			liveInstructions = append(liveInstructions, producingInst)
+		} else if p := &params[v.ID()]; p.blk != nil && !p.live {
+			p.live = true
+			liveParams = append(liveParams, v)
+		}
+	}
+
 	// Find all the instructions referenced by live instructions transitively.
-	for len(liveInstructions) > 0 {
+	for len(liveInstructions) > 0 || len(liveParams) > 0 {
+		if tail := len(liveParams) - 1; tail >= 0 {
+			p := params[liveParams[tail].ID()]
+			liveParams = liveParams[:tail]
+			for _, pred := range p.blk.preds {
+				b.resolveArgumentAlias(pred.branch)
+				use(pred.branch.vs.View()[p.index])
+			}
+			continue
+		}
 		tail := len(liveInstructions) - 1
 		live := liveInstructions[tail]
 		liveInstructions = liveInstructions[:tail]
@@ -670,33 +718,64 @@ func passDeadCodeEliminationOpt(b *builder) {
 
 		v1, v2, v3, vs := live.Args()
 		if v1.Valid() {
-			producingInst := b.InstructionOfValue(v1)
-			if producingInst != nil {
-				liveInstructions = append(liveInstructions, producingInst)
-			}
+			use(v1)
 		}
-
 		if v2.Valid() {
-			producingInst := b.InstructionOfValue(v2)
-			if producingInst != nil {
-				liveInstructions = append(liveInstructions, producingInst)
-			}
+			use(v2)
 		}
-
 		if v3.Valid() {
-			producingInst := b.InstructionOfValue(v3)
-			if producingInst != nil {
-				liveInstructions = append(liveInstructions, producingInst)
-			}
+			use(v3)
 		}
-
-		for _, v := range vs {
-			producingInst := b.InstructionOfValue(v)
-			if producingInst != nil {
-				liveInstructions = append(liveInstructions, producingInst)
+		// A branch's arguments are its target's parameters': each is needed once its parameter is. The
+		// return block's are the function's results.
+		switch live.opcode {
+		case OpcodeJump, OpcodeBrz, OpcodeBrnz:
+			if BasicBlockID(live.rValue) != basicBlockIDReturnBlock {
+				break
+			}
+			fallthrough
+		default:
+			for _, v := range vs {
+				use(v)
 			}
 		}
 	}
+
+	for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {
+		if blk == entry {
+			continue
+		}
+		ps := blk.params.View()
+		n := 0
+		for _, p := range ps {
+			if params[p.ID()].live {
+				n++
+			}
+		}
+		if n == len(ps) {
+			continue
+		}
+		for _, pred := range blk.preds {
+			args := pred.branch.vs.View()
+			k := 0
+			for i, a := range args {
+				if params[ps[i].ID()].live {
+					args[k] = a
+					k++
+				}
+			}
+			pred.branch.vs.Cut(k)
+		}
+		k := 0
+		for _, p := range ps {
+			if params[p.ID()].live {
+				ps[k] = p
+				k++
+			}
+		}
+		blk.params.Cut(k)
+	}
+	b.dceParams, b.dceLiveParams = params, liveParams
 
 	// Now that all the live instructions are flagged as live=true, we eliminate all dead instructions.
 	for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {

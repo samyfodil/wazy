@@ -481,6 +481,93 @@ blk1: () <-- (blk0)
 	Return v4
 `,
 		},
+		{
+			name: "dead block parameters",
+			pass: passDeadCodeEliminationOpt,
+			setup: func(b *builder) func(*testing.T) {
+				entry, loop, exit := b.AllocateBasicBlock(), b.AllocateBasicBlock(), b.AllocateBasicBlock()
+				// x only goes around the loop and out to q, which nothing reads; n and y are read.
+				x, n, y := loop.AddParam(b, TypeI64), loop.AddParam(b, TypeI32), loop.AddParam(b, TypeI64)
+				exit.AddParam(b, TypeI64)
+				iconst := func(c uint64, typ Type) Value {
+					i := b.AllocateInstruction()
+					if typ == TypeI64 {
+						i.AsIconst64(c)
+					} else {
+						i.AsIconst32(uint32(c))
+					}
+					b.InsertInstruction(i)
+					return i.Return()
+				}
+				jump := func(target BasicBlock, vs ...Value) {
+					args := b.varLengthPool.Allocate(len(vs))
+					for _, v := range vs {
+						args = args.Append(&b.varLengthPool, v)
+					}
+					j := b.AllocateInstruction()
+					j.AsJump(args, target)
+					b.InsertInstruction(j)
+				}
+
+				b.SetCurrentBlock(entry)
+				one, ten := iconst(1, TypeI64), iconst(10, TypeI32)
+				jump(loop, one, ten, one)
+
+				b.SetCurrentBlock(loop)
+				x2 := iconst(0xffff8bcaee88, TypeI64)
+				sub := b.AllocateInstruction()
+				sub.AsIsub(n, iconst(1, TypeI32))
+				b.InsertInstruction(sub)
+				n2 := sub.Return()
+				args := b.varLengthPool.Allocate(3)
+				args = args.Append(&b.varLengthPool, x2)
+				args = args.Append(&b.varLengthPool, n2)
+				args = args.Append(&b.varLengthPool, y)
+				brnz := b.AllocateInstruction()
+				brnz.AsBrnz(n2, args, loop)
+				b.InsertInstruction(brnz)
+				jump(exit, x)
+
+				b.SetCurrentBlock(exit)
+				ret := b.AllocateInstruction()
+				rets := b.varLengthPool.Allocate(1)
+				rets = rets.Append(&b.varLengthPool, y)
+				ret.AsReturn(rets)
+				b.InsertInstruction(ret)
+				return nil
+			},
+			before: `
+blk0: ()
+	v4:i64 = Iconst_64 0x1
+	v5:i32 = Iconst_32 0xa
+	Jump blk1, v4, v5, v4
+
+blk1: (v0:i64,v1:i32,v2:i64) <-- (blk0,blk1)
+	v6:i64 = Iconst_64 0xffff8bcaee88
+	v7:i32 = Iconst_32 0x1
+	v8:i32 = Isub v1, v7
+	Brnz v8, blk1, v6, v8, v2
+	Jump blk2, v0
+
+blk2: (v3:i64) <-- (blk1)
+	Return v2
+`,
+			after: `
+blk0: ()
+	v4:i64 = Iconst_64 0x1
+	v5:i32 = Iconst_32 0xa
+	Jump blk1, v5, v4
+
+blk1: (v1:i32,v2:i64) <-- (blk0,blk1)
+	v7:i32 = Iconst_32 0x1
+	v8:i32 = Isub v1, v7
+	Brnz v8, blk1, v8, v2
+	Jump blk2
+
+blk2: () <-- (blk1)
+	Return v2
+`,
+		},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {

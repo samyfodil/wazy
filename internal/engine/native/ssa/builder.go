@@ -275,6 +275,8 @@ type builder struct {
 	// predIndex is passLayoutBlocks' index of long predecessor lists; see predInfoOf.
 	predIndex                 map[*basicBlock]map[*basicBlock]int
 	redundantParams           []redundantParam
+	dceParams                 []dceParam
+	dceLiveParams             []Value
 	dominatedMemoryBounds     []dominatedMemoryBound
 	dominatedMemoryBoundHeads []int
 
