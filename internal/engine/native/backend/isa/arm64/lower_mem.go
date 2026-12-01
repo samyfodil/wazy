@@ -286,7 +286,14 @@ func (m *machine) lowerStore(si *ssa.Instruction) {
 	value, ptr, offset, storeSizeInBits := si.StoreData()
 	amode := m.lowerToAddressMode(ptr, offset, storeSizeInBits)
 
-	valueOp := m.getOperand_NR(m.compiler.ValueDefinition(value), extModeNone)
+	var valueOp operand
+	if def := m.compiler.ValueDefinition(value); storeSizeInBits <= 64 && def.IsFromInstr() && def.Instr.Constant() && def.Instr.ConstantVal() == 0 {
+		// Zero, of any type, is the zero register's bits.
+		def.Instr.MarkLowered()
+		valueOp = operandNR(xzrVReg)
+	} else {
+		valueOp = m.getOperand_NR(def, extModeNone)
+	}
 	store := m.allocateInstr()
 	store.asStore(valueOp, amode, storeSizeInBits)
 	m.insert(store)

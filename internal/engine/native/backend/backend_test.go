@@ -2679,8 +2679,7 @@ L5 (SSA Block: blk5):
 	str x9, [x8, #0x30]
 	exit_sequence x8
 L3 (SSA Block: blk3):
-	mov x9, xzr
-	str x9, [x8, #0x2c0]
+	str xzr, [x8, #0x2c0]
 L6 (SSA Block: blk6):
 L1 (SSA Block: blk1):
 	movz w0, #0x2a, lsl 0
@@ -2767,8 +2766,7 @@ L5 (SSA Block: blk5):
 	str x9, [x8, #0x30]
 	exit_sequence x8
 L3 (SSA Block: blk3):
-	mov x9, xzr
-	str x9, [x8, #0x2c0]
+	str xzr, [x8, #0x2c0]
 	ldr x9, [sp, #0x30]
 	ldr x10, [x9, #0x8]
 	ldr x11, [x8, #0x2c8]
@@ -2858,8 +2856,7 @@ L5 (SSA Block: blk5):
 	str x9, [x8, #0x30]
 	exit_sequence x8
 L3 (SSA Block: blk3):
-	mov x9, xzr
-	str x9, [x8, #0x2c0]
+	str xzr, [x8, #0x2c0]
 	ldr x9, [sp, #0x18]
 	ldr x10, [x9, #0x8]
 	ldr x11, [x8, #0x2c8]

@@ -970,3 +970,37 @@ func Test_extLoadSizeSign(t *testing.T) {
 		require.Equal(t, tc.signed, signed)
 	}
 }
+
+// A store of zero, of any type up to 64 bits, stores the zero register: there is no
+// constant to make. -0.0 is not zero bits.
+func TestMachine_lowerStore_zero(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		val  func(b ssa.Builder) *ssa.Instruction
+		ty   ssa.Type
+		want string
+	}{
+		{name: "i32", val: func(b ssa.Builder) *ssa.Instruction { return b.AllocateInstruction().AsIconst32(0) }, want: "str wzr, [x1?]"},
+		{name: "i64", val: func(b ssa.Builder) *ssa.Instruction { return b.AllocateInstruction().AsIconst64(0) }, want: "str xzr, [x1?]"},
+		{name: "f32", val: func(b ssa.Builder) *ssa.Instruction { return b.AllocateInstruction().AsF32const(0) }, want: "str wzr, [x1?]"},
+		{name: "f64", val: func(b ssa.Builder) *ssa.Instruction { return b.AllocateInstruction().AsF64const(0) }, want: "str xzr, [x1?]"},
+		{name: "f64 -0", val: func(b ssa.Builder) *ssa.Instruction { return b.AllocateInstruction().AsF64const(math.Copysign(0, -1)) }, want: "str d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, b, m := newSetupWithMockContext()
+			ptr := b.CurrentBlock().AddParam(b, ssa.TypeI64)
+			ctx.vRegMap[ptr] = intToVReg(1)
+			ctx.definitions[ptr] = backend.SSAValueDefinition{V: ptr}
+			c := tc.val(b)
+			b.InsertInstruction(c)
+			ctx.definitions[c.Return()] = backend.SSAValueDefinition{Instr: c, V: c.Return()}
+			ctx.vRegMap[c.Return()] = intToVReg(2)
+			ctx.vRegCounter = 10
+			st := b.AllocateInstruction().AsStore(ssa.OpcodeStore, c.Return(), ptr, 0)
+			b.InsertInstruction(st)
+			m.StartBlock(b.CurrentBlock())
+			m.lowerStore(st)
+			require.Contains(t, formatEmittedInstructionsInCurrentBlock(m), tc.want)
+		})
+	}
+}
