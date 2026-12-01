@@ -685,11 +685,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 			builder.InsertInstruction(loadTableInstancePtr)
 			tableInstancePtr := loadTableInstancePtr.Return()
 
-			// Load the table's length.
-			loadTableLen := builder.AllocateInstruction().
-				AsLoad(tableInstancePtr, tableInstanceLenOffset, ssa.TypeI32).
-				Insert(builder)
-			tableLen := loadTableLen.Return()
+			tableLen := c.tableLen(tableIndex, tableInstancePtr)
 			if c.tableIsIndex64(tableIndex) {
 				// table.size on a 64-bit table yields an i64.
 				tableLen = builder.AllocateInstruction().AsUExtend(tableLen, 32, 64).Insert(builder).Return()
@@ -4234,11 +4230,7 @@ func (c *Compiler) lowerAccessTableWithBoundsCheck(tableIndex uint32, elementOff
 	builder.InsertInstruction(loadTableInstancePtr)
 	tableInstancePtr := loadTableInstancePtr.Return()
 
-	// Load the table's length.
-	loadTableLen := builder.AllocateInstruction()
-	loadTableLen.AsLoad(tableInstancePtr, tableInstanceLenOffset, ssa.TypeI32)
-	builder.InsertInstruction(loadTableLen)
-	tableLen := loadTableLen.Return()
+	tableLen := c.tableLen(tableIndex, tableInstancePtr)
 
 	// A 64-bit table's index operand is i64, so the comparison has to happen at
 	// that width. A table never holds more than 2^32-1 entries whatever its
@@ -6776,6 +6768,16 @@ func (c *Compiler) tableIsIndex64(tableIndex uint32) bool {
 	return c.anyTable64 && int(tableIndex) < len(c.tableIndex64) && c.tableIndex64[tableIndex]
 }
 
+// tableLen is the i32 length of the table tableInstancePtr points to: a constant for a table of a fixed
+// length, else loaded.
+func (c *Compiler) tableLen(tableIndex uint32, tableInstancePtr ssa.Value) ssa.Value {
+	builder := c.ssaBuilder
+	if int(tableIndex) < len(c.tableFixedLen) && c.tableFixedLen[tableIndex] >= 0 {
+		return builder.AllocateInstruction().AsIconst32(uint32(c.tableFixedLen[tableIndex])).Insert(builder).Return()
+	}
+	return builder.AllocateInstruction().AsLoad(tableInstancePtr, tableInstanceLenOffset, ssa.TypeI32).Insert(builder).Return()
+}
+
 // insertJumpToBlock inserts a jump instruction to the given block in the current block.
 func (c *Compiler) insertJumpToBlock(args ssa.Values, targetBlk ssa.BasicBlock) {
 	if targetBlk.ReturnBlock() {
@@ -7067,9 +7069,7 @@ func (c *Compiler) boundsCheckInTable(tableIndex uint32, offset, size ssa.Value,
 		AsLoad(c.moduleCtxPtrValue, c.offset.TableOffset(int(tableIndex)).U32(), ssa.TypeI64).
 		Insert(builder).Return()
 
-	// Load the table's length.
-	tableLen := builder.AllocateInstruction().
-		AsLoad(tableInstancePtr, tableInstanceLenOffset, ssa.TypeI32).Insert(builder).Return()
+	tableLen := c.tableLen(tableIndex, tableInstancePtr)
 	tableLenExt := builder.AllocateInstruction().AsUExtend(tableLen, 32, 64).Insert(builder).Return()
 
 	// Compare the length and the target, and trap if out of bounds.

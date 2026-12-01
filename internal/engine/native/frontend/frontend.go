@@ -107,6 +107,10 @@ type Compiler struct {
 	// tableIndex64 is memoryIndex64's counterpart for the module's tables.
 	tableIndex64 []bool
 	anyTable64   bool
+	// tableFixedLen is, per table, the length of one whose minimum is its maximum, which never changes:
+	// growing past the maximum fails, and an import of such a type takes only a table of that very
+	// length. It is -1 for any other table.
+	tableFixedLen []int64
 	// memoryMinSizeInBytes is the static minimum size of each memory in bytes.
 	// Since memories never shrink, any access whose end is a constant within
 	// this bound can never be out of bounds.
@@ -754,6 +758,11 @@ func (c *Compiler) declareModuleInvariants() {
 	addTable := func(t *wasm.Table) {
 		c.tableIndex64 = append(c.tableIndex64, t.IsTable64)
 		c.anyTable64 = c.anyTable64 || t.IsTable64
+		fixed := int64(-1)
+		if t.Max != nil && *t.Max == t.Min && t.Min <= math.MaxUint32 {
+			fixed = int64(t.Min)
+		}
+		c.tableFixedLen = append(c.tableFixedLen, fixed)
 	}
 	for i := range c.m.ImportSection {
 		if imp := &c.m.ImportSection[i]; imp.Type == wasm.ExternTypeTable {

@@ -2643,6 +2643,46 @@ blk2: () <-- (blk0,blk1)
 `,
 		},
 		{
+			name: "call_indirect through a table of a fixed length", m: fixedTableCallIndirect(),
+			exp: `
+signatures:
+	sig2: i64i64_i32
+
+blk0: (v0:i64, v1:i64, v2:i32)
+	v3:i32 = PreemptRequested
+	Brnz v3, blk1
+	Jump blk2
+
+blk1: () <-- (blk0)
+	Yield v0
+	Jump blk2
+
+blk2: () <-- (blk0,blk1)
+	v4:i64 = Load v1, 0x10
+	v5:i32 = Iconst_32 0x3e8
+	v6:i32 = Icmp ge_u, v2, v5
+	ExitIfTrue v6, v0, table_out_of_bounds
+	v7:i64 = Load v4, 0x0
+	v8:i64 = Iconst_64 0x3
+	v9:i32 = Ishl v2, v8
+	v10:i64 = Iadd v7, v9
+	v11:i64 = Load v10, 0x0
+	v12:i64 = Iconst_64 0x0
+	v13:i32 = Icmp eq, v11, v12
+	ExitIfTrue v13, v0, indirect_call_null_pointer
+	v14:i32 = Load v11, 0x10
+	v15:i64 = Load v1, 0x8
+	v16:i32 = Load v15, 0x8
+	v17:i32 = Icmp neq, v14, v16
+	ExitIfTrue v17, v0, indirect_call_type_mismatch
+	v18:i64 = Load v11, 0x0
+	v19:i64 = Load v11, 0x8
+	Store v1, v0, 0x8
+	v20:i32 = CallIndirect v18:sig2, v0, v19
+	Jump blk_ret, v20
+`,
+		},
+		{
 			name: "br_table", m: testcases.BrTable.Module,
 			exp: `
 blk0: (v0:i64, v1:i64, v2:i32)
@@ -4566,5 +4606,16 @@ func TestCompiler_Release(t *testing.T) {
 	require.Equal(t, int64(0), fc.br.Size())
 	for i := range frames {
 		require.Nil(t, frames[i].blockType)
+	}
+}
+
+// fixedTableCallIndirect is testcases.CallIndirect's module, with a table whose maximum is its minimum.
+func fixedTableCallIndirect() *wasm.Module {
+	m := testcases.CallIndirect.Module
+	n := m.TableSection[0].Min
+	return &wasm.Module{
+		TypeSection: m.TypeSection, ExportSection: m.ExportSection, FunctionSection: m.FunctionSection,
+		TableSection:   []wasm.Table{{Type: wasm.RefTypeFuncref, Min: n, Max: &n}},
+		ElementSection: m.ElementSection, CodeSection: m.CodeSection,
 	}
 }
