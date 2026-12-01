@@ -110,6 +110,8 @@ type (
 		threadJumpsBuf, threadCondJumpsBuf []*instruction
 		// foldRegs is foldReloads' scratch.
 		foldRegs []regalloc.VReg
+		// constBlockArgs holds each instruction InsertLoadConstantBlockArg emitted; see dropDeadConstants.
+		constBlockArgs []*instruction
 		// onePass is Compile's state, kept to reuse its slices.
 		onePass onePass
 
@@ -265,6 +267,7 @@ func (m *machine) newTrapIsland(code nativeapi.ExitCode, src ssa.SourceOffset) l
 // Reset implements backend.Machine.
 func (m *machine) Reset() {
 	clear(m.remat)
+	m.constBlockArgs = m.constBlockArgs[:0]
 	m.consts = m.consts[:0]
 	m.trapIslands = m.trapIslands[:0]
 	m.preemptIslands = m.preemptIslands[:0]

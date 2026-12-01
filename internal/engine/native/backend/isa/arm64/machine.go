@@ -132,6 +132,8 @@ type (
 		// remat holds the bits of each constant LICM pinned, by its VReg: spilling one stores
 		// nothing and reloading it loads the constant again. See insertReloadRegisterAt.
 		remat map[regalloc.VRegID]uint64
+		// deadRegs is deadAfter's scratch.
+		deadRegs []regalloc.VReg
 		// clobberedRegs holds real-register backed VRegs saved at the function prologue, and restored at the epilogue.
 		clobberedRegs []regalloc.VReg
 

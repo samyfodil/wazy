@@ -18,6 +18,7 @@ func (m *machine) lowerConstant(instr *ssa.Instruction) (vr regalloc.VReg) {
 // InsertLoadConstantBlockArg implements backend.Machine.
 func (m *machine) InsertLoadConstantBlockArg(instr *ssa.Instruction, vr regalloc.VReg) {
 	m.insertLoadConstant(instr, vr)
+	m.constBlockArgs = append(m.constBlockArgs, m.pendingInstructions[len(m.pendingInstructions)-1])
 }
 
 func (m *machine) insertLoadConstant(instr *ssa.Instruction, vr regalloc.VReg) {
