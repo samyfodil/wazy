@@ -86,7 +86,7 @@ func TestCallEngine_requiredInitialStackSize(t *testing.T) {
 	c.sizeOfParamResultSlice = 10
 	require.Equal(t, 10240, c.requiredInitialStackSize())
 	c.sizeOfParamResultSlice = 1000
-	require.Equal(t, 1000*16+32+16, c.requiredInitialStackSize())
+	require.Equal(t, 1000*16+32+16+backend.StackBoundsCheckMarginBytes+backend.StackCheckBiasBytes, c.requiredInitialStackSize())
 }
 
 // RetainedStackLenForTest reports the length of the wasm stack f is holding on to between calls, or
