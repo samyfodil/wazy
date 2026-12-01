@@ -321,6 +321,16 @@ func TestMachine_collectAddends(t *testing.T) {
 		m.definitions[inst.Return()] = backend.SSAValueDefinition{Instr: inst, V: inst.Return()}
 		return inst
 	}
+	v3000 := regalloc.VReg(3000).SetRegType(regalloc.RegTypeInt)
+	// wrapOf inserts a wrap of a 64-bit value held in r that refs instructions read.
+	wrapOf := func(m *mockCompiler, b ssa.Builder, r regalloc.VReg, refs uint32) *ssa.Instruction {
+		x := b.CurrentBlock().AddParam(b, ssa.TypeI64)
+		m.vRegMap[x] = r
+		m.definitions[x] = backend.SSAValueDefinition{V: x}
+		inst := b.AllocateInstruction().AsIreduce(x, ssa.TypeI32).Insert(b)
+		m.definitions[inst.Return()] = backend.SSAValueDefinition{Instr: inst, V: inst.Return(), RefCount: refs}
+		return inst
+	}
 	insertExt := func(m *mockCompiler, b ssa.Builder, v ssa.Value, from, to byte, signed bool) *ssa.Instruction {
 		inst := b.AllocateInstruction()
 		if signed {
@@ -452,6 +462,40 @@ func TestMachine_collectAddends(t *testing.T) {
 			},
 			exp64s: []regalloc.VReg{v1000 /* == param */},
 			offset: math.MaxUint32, // zero-extended -1
+		},
+		{
+			name: "one 64 value + zero-extended wrap of a 64 value read nowhere else",
+			setup: func(ctx *mockCompiler, b ssa.Builder, m *machine) (ptr ssa.Value, verify func(t *testing.T)) {
+				wrap := wrapOf(ctx, b, v2000, 1)
+				ext := insertExt(ctx, b, wrap.Return(), 32, 64, false)
+				iadd := insertIadd(ctx, b, addParam(ctx, b, ssa.TypeI64), ext.Return())
+				return iadd.Return(), func(t *testing.T) { require.True(t, wrap.Lowered()) }
+			},
+			exp64s: []regalloc.VReg{v1000},
+			exp32s: []addend32{{v2000 /* the wrapped value */, extendOpUXTW}},
+		},
+		{
+			name: "one 64 value + sign-extended wrap of a 64 value read nowhere else",
+			setup: func(ctx *mockCompiler, b ssa.Builder, m *machine) (ptr ssa.Value, verify func(t *testing.T)) {
+				wrap := wrapOf(ctx, b, v2000, 1)
+				ext := insertExt(ctx, b, wrap.Return(), 32, 64, true)
+				iadd := insertIadd(ctx, b, addParam(ctx, b, ssa.TypeI64), ext.Return())
+				return iadd.Return(), func(t *testing.T) { require.True(t, wrap.Lowered()) }
+			},
+			exp64s: []regalloc.VReg{v1000},
+			exp32s: []addend32{{v2000 /* the wrapped value */, extendOpSXTW}},
+		},
+		{
+			name: "one 64 value + zero-extended wrap read elsewhere too",
+			setup: func(ctx *mockCompiler, b ssa.Builder, m *machine) (ptr ssa.Value, verify func(t *testing.T)) {
+				wrap := wrapOf(ctx, b, v2000, 2)
+				ctx.vRegMap[wrap.Return()] = v3000
+				ext := insertExt(ctx, b, wrap.Return(), 32, 64, false)
+				iadd := insertIadd(ctx, b, addParam(ctx, b, ssa.TypeI64), ext.Return())
+				return iadd.Return(), func(t *testing.T) { require.False(t, wrap.Lowered()) }
+			},
+			exp64s: []regalloc.VReg{v1000},
+			exp32s: []addend32{{v3000 /* the wrap's own */, extendOpUXTW}},
 		},
 	} {
 		tc := tc

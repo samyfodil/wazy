@@ -504,7 +504,7 @@ func (m *machine) collectAddends(ptr ssa.Value, size byte) (addends32 *nativeapi
 				// Sign-extension of a 32-bit constant can be merged into the offset.
 				offset += int64(int32(inputDef.Instr.ConstantVal())) // sign-extend!
 			default:
-				m.addends32.Enqueue(addend32{r: m.getOperand_NR(inputDef, extModeNone).nr(), ext: ext})
+				m.addends32.Enqueue(addend32{r: m.index32(input), ext: ext})
 			}
 			def.Instr.MarkLowered()
 			continue
@@ -524,8 +524,7 @@ func (m *machine) collectAddends(ptr ssa.Value, size byte) (addends32 *nativeapi
 					if ext == ssa.OpcodeSExtend {
 						eop = extendOpSXTW
 					}
-					in := targetDef.Instr.Arg()
-					m.shiftedIndex = addend32{r: m.getOperand_NR(m.compiler.ValueDefinition(in), extModeNone).nr(), ext: eop}
+					m.shiftedIndex = addend32{r: m.index32(targetDef.Instr.Arg()), ext: eop}
 					targetDef.Instr.MarkLowered()
 				} else {
 					// A 64-bit index scaled: [base, x_index, lsl #n].
@@ -545,6 +544,18 @@ func (m *machine) collectAddends(ptr ssa.Value, size byte) (addends32 *nativeapi
 		}
 	}
 	return &m.addends32, &m.addends64, offset
+}
+
+// index32 returns the register an extended-register address mode reads the 32-bit index v from. The mode
+// reads the register's low 32 bits alone, which a wrap of a 64-bit value leaves as they are: a wrap that
+// nothing else reads is not made, the mode reading the wrapped value's register instead.
+func (m *machine) index32(v ssa.Value) regalloc.VReg {
+	def := m.compiler.ValueDefinition(v)
+	if m.compiler.MatchInstr(def, ssa.OpcodeIreduce) {
+		def.Instr.MarkLowered()
+		def = m.compiler.ValueDefinition(def.Instr.Arg())
+	}
+	return m.getOperand_NR(def, extModeNone).nr()
 }
 
 func (m *machine) addConstToReg64(r regalloc.VReg, c int64) (rd regalloc.VReg) {
