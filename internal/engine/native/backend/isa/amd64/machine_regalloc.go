@@ -118,6 +118,11 @@ func (f *regAllocFn) ShareSpillSlot(v, owner regalloc.VReg) bool {
 	if _, ok := m.remat[v.ID()]; ok {
 		return false
 	}
+	// A slot is as wide as the first value stored to it, and an i32, the operand of a zero extension
+	// aliased to it, may be copied into an i64.
+	if m.c.TypeOf(v).Size() != m.c.TypeOf(owner).Size() {
+		return false
+	}
 	m.spillSlotOwners[v.ID()] = owner.ID()
 	return true
 }
