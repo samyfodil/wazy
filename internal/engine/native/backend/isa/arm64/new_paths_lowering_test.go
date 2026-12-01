@@ -839,6 +839,17 @@ func Test_aliasZeroExtended32(t *testing.T) {
 			"load": func(b ssa.Builder, arg ssa.Value) *ssa.Instruction {
 				return b.AllocateInstruction().AsLoad(arg, 0, ssa.TypeI32)
 			},
+			"ireduce": func(b ssa.Builder, arg ssa.Value) *ssa.Instruction {
+				return b.AllocateInstruction().AsIreduce(arg, ssa.TypeI32)
+			},
+			"icmp": func(b ssa.Builder, arg ssa.Value) *ssa.Instruction {
+				return b.AllocateInstruction().AsIcmp(arg, arg, ssa.IntegerCmpCondEqual)
+			},
+			"fcmp": func(b ssa.Builder, arg ssa.Value) *ssa.Instruction {
+				i := b.AllocateInstruction()
+				i.AsFcmp(arg, arg, ssa.FloatCmpCondEqual)
+				return i
+			},
 		} {
 			t.Run(name, func(t *testing.T) {
 				ctx, m, ext := setup(t, producer, false, 32, 64)

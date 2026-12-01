@@ -2497,6 +2497,7 @@ func (m *machine) lowerRotr(si *ssa.Instruction) {
 // zeroExtends32 reports whether instr, producing a 32-bit result, leaves bits [63:32] of the X
 // register holding it set to zero, which every write to a W register does:
 // https://developer.arm.com/documentation/den0024/a/An-Introduction-to-the-ARMv8-Instruction-Sets/The-ARMv8-instruction-sets/Distinguishing-between-32-bit-and-64-bit-A64-instructions
+// A truncation is a mov32, and a comparison a cset of 0 or 1.
 // An unsigned 32->64 extend of such a result is the identity, so aliasZeroExtended32 hands the
 // extend its operand's register and lowerExtend emits nothing at all for it.
 func zeroExtends32(instr *ssa.Instruction) bool {
@@ -2511,7 +2512,8 @@ func zeroExtends32(instr *ssa.Instruction) bool {
 		ssa.OpcodeRotl, ssa.OpcodeRotr,
 		ssa.OpcodeImul, ssa.OpcodeUdiv, ssa.OpcodeSdiv, ssa.OpcodeUrem, ssa.OpcodeSrem,
 		ssa.OpcodeClz, ssa.OpcodeCtz, ssa.OpcodeSelect,
-		ssa.OpcodeUload8, ssa.OpcodeUload16, ssa.OpcodeUload32:
+		ssa.OpcodeUload8, ssa.OpcodeUload16, ssa.OpcodeUload32,
+		ssa.OpcodeIreduce, ssa.OpcodeIcmp, ssa.OpcodeFcmp:
 		return true
 	default:
 		return false
