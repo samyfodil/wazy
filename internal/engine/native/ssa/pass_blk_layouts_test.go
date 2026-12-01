@@ -798,6 +798,18 @@ func TestBuilder_LayoutBlocks_unlikelyEdges(t *testing.T) {
 				}
 				require.True(t, earlier, "blk%d comes before all of its predecessors", blk.id)
 			}
+			// The post-order liveness walks lists a block after every successor but a loop's header.
+			post := map[BasicBlock]int{}
+			for blk := b.BlockIteratorPostOrderBegin(); blk != nil; blk = b.BlockIteratorPostOrderNext() {
+				post[blk] = len(post)
+			}
+			for _, blk := range order {
+				for _, succ := range blk.success {
+					if !b.isDominatedBy(blk, succ) {
+						require.True(t, post[succ] < post[blk], "blk%d listed before its successor blk%d", blk.id, succ.id)
+					}
+				}
+			}
 			// Every hot block the case built comes before every cold one; split edge trampolines, which the
 			// layout adds, go wherever their edge needs them.
 			for _, c := range tc.cold {
