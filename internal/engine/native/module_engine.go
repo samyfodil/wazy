@@ -79,13 +79,10 @@ type (
 	// 	}
 	//
 	//  // memoryRecord is one per entry in the module's memory index space
-	//  // (imports first, then module-defined). For an imported memory it holds
-	//  // {*wasm.MemoryInstance, owner's opaque module context ptr, _ padding};
-	//  // for a local memory it holds {buffer base pointer, byte length,
-	//  // *wasm.MemoryInstance}. See nativeapi.MemoryOffset /
-	//  // LocalMemoryInstancePtrOffset.
+	//  // (imports first, then module-defined). See nativeapi.MemoryOffset.
 	//  type memoryRecord struct {
-	// 		a, b, c uint64
+	// 		base, len uint64
+	// 		*wasm.MemoryInstance
 	//  }
 	//
 	//  type ImportedGlobal struct {
@@ -127,7 +124,7 @@ func (m *moduleEngine) setupOpaque() {
 	if offsets.MemoriesBegin >= 0 {
 		for i := range inst.Memories {
 			if wasm.Index(i) >= inst.Source.ImportMemoryCount {
-				m.putLocalMemory(wasm.Index(i))
+				m.putMemory(wasm.Index(i))
 			}
 			// Note: imported memories are resolved in ResolveImportedMemory.
 		}
@@ -289,11 +286,12 @@ func (m *moduleEngine) OwnsGlobals() bool { return true }
 
 // MemoryGrown implements wasm.ModuleEngine.
 func (m *moduleEngine) MemoryGrown(index wasm.Index) {
-	m.putLocalMemory(index)
+	m.putMemory(index)
 }
 
-// putLocalMemory writes the index-th local memory's buffer pointer and length to the opaque buffer.
-func (m *moduleEngine) putLocalMemory(index wasm.Index) {
+// putMemory writes the index-th memory's buffer pointer, length and instance to the opaque buffer, whether
+// the module defines the memory or imports it: see wasm.MemoryInstance's importedBy.
+func (m *moduleEngine) putMemory(index wasm.Index) {
 	mem := m.module.Memories[index]
 	offset := m.parent.offsets.MemoryOffset(int(index))
 
@@ -304,11 +302,6 @@ func (m *moduleEngine) putLocalMemory(index wasm.Index) {
 	}
 	binary.LittleEndian.PutUint64(m.opaque[offset:], b)
 	binary.LittleEndian.PutUint64(m.opaque[offset+8:], s)
-	// The *wasm.MemoryInstance itself never changes across a Grow, but is
-	// cheap to rewrite here rather than special-cased to instantiation-time
-	// only; lowerLocalMemoryGrow's fast path reads it directly off this
-	// offset to reach nativeGrowCap/sizeBytes without chasing the
-	// ModuleInstance -> Memories slice.
 	binary.LittleEndian.PutUint64(m.opaque[offset+16:], uint64(uintptr(unsafe.Pointer(mem))))
 }
 
@@ -338,25 +331,8 @@ func (m *moduleEngine) ResolveImportedFunction(index, descFunc, indexInImportedM
 }
 
 // ResolveImportedMemory implements wasm.ModuleEngine.
-func (m *moduleEngine) ResolveImportedMemory(index, indexInImportedModule wasm.Index, importedModuleEngine wasm.ModuleEngine) {
-	importedME := importedModuleEngine.(*moduleEngine)
-	inst := importedME.module
-
-	var memInstPtr uint64
-	var memOwnerOpaquePtr uint64
-	if indexInImportedModule < inst.Source.ImportMemoryCount {
-		// The imported module itself imports this memory: read its already-resolved
-		// record so the chain of re-exports ultimately points at the true owner.
-		offset := importedME.parent.offsets.MemoryOffset(int(indexInImportedModule))
-		memInstPtr = binary.LittleEndian.Uint64(importedME.opaque[offset:])
-		memOwnerOpaquePtr = binary.LittleEndian.Uint64(importedME.opaque[offset+8:])
-	} else {
-		memInstPtr = uint64(uintptr(unsafe.Pointer(inst.Memories[indexInImportedModule])))
-		memOwnerOpaquePtr = uint64(uintptr(unsafe.Pointer(importedME.opaquePtr)))
-	}
-	offset := m.parent.offsets.MemoryOffset(int(index))
-	binary.LittleEndian.PutUint64(m.opaque[offset:], memInstPtr)
-	binary.LittleEndian.PutUint64(m.opaque[offset+8:], memOwnerOpaquePtr)
+func (m *moduleEngine) ResolveImportedMemory(index, _ wasm.Index, _ wasm.ModuleEngine) {
+	m.putMemory(index)
 }
 
 // DoneInstantiation implements wasm.ModuleEngine.

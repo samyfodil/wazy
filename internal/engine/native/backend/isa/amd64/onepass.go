@@ -90,9 +90,6 @@ type (
 		// memValid is whether opMemBase holds the memory's base here: a call may grow the memory, which
 		// moves it.
 		memValid bool
-		// memLenSlot is the frame slot an imported memory's length is copied to with its base, for the
-		// bounds checks to compare against as they do a memory's own in the module context.
-		memLenSlot int64
 		// loops counts the loops started so far, to index LoopCalls.
 		loops int
 		// fused is set when the comparison just compiled left its outcome in the flags, as fusedCond, for
@@ -695,27 +692,12 @@ func (o *onePass) ensureMemory() {
 	if o.memValid {
 		return
 	}
-	if o.ImportedMemory {
-		o.load(opMemBase, o.mem(moduleCtxArgVReg, o.offsets.MemoryOffset(0).I64()), 64)
-		o.load(opScratch, o.mem(opMemBase, int64(memoryInstanceSizeOffset)), 64)
-		o.store(opScratch, o.slot(o.memLenSlot), 64)
-		o.load(opMemBase, o.mem(opMemBase, int64(memoryInstanceBufOffset)), 64)
-	} else {
-		o.load(opMemBase, o.mem(moduleCtxArgVReg, o.offsets.MemoryOffset(0).I64()), 64)
-	}
+	o.load(opMemBase, o.mem(moduleCtxArgVReg, o.offsets.MemoryOffset(0).I64()), 64)
 	o.memValid = true
 }
 
-var (
-	memoryInstanceBufOffset     = wasm.MemoryInstanceBufferOffset()
-	_, memoryInstanceSizeOffset = wasm.MemoryInstanceNativeGrowOffsets()
-)
-
-// memLen addresses the memory's length, which for an imported memory is good while memValid is.
+// memLen addresses the memory's length.
 func (o *onePass) memLen() *amode {
-	if o.ImportedMemory {
-		return o.slot(o.memLenSlot)
-	}
 	return o.mem(moduleCtxArgVReg, o.offsets.MemoryOffset(0).I64()+8)
 }
 
@@ -754,9 +736,6 @@ func (o *onePass) compile() bool {
 	o.assignLocals()
 	if o.UsesMemory {
 		o.calleeSaved = o.calleeSaved.add(r12)
-		if o.ImportedMemory {
-			o.memLenSlot = o.newSlot()
-		}
 		o.memValid = false
 		o.ensureMemory()
 	}
@@ -1098,9 +1077,6 @@ func (o *onePass) op(op wasm.Opcode) bool {
 		o.PC += 8
 	case wasm.OpcodeMemorySize:
 		o.PC++
-		if o.ImportedMemory {
-			o.ensureMemory()
-		}
 		d := o.temp(false)
 		o.load(vreg(d), o.memLen(), 64)
 		o.emit(m.allocateInstr().asShiftR(shiftROpShiftRightLogical, newOperandImm32(16), vreg(d), true))

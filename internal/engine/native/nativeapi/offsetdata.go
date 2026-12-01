@@ -143,16 +143,11 @@ type ModuleContextOffsetData struct {
 	ModuleInstanceOffset,
 	// MemoriesBegin is the base of an array of memoryRecordSize-byte records,
 	// one per memory in the module's memory index space (imports first, then
-	// module-defined). For an imported memory (index < the module's
-	// ImportMemoryCount), the record holds {*wasm.MemoryInstance, owner's
-	// opaque module context ptr}; the third field is unused padding. For a
-	// local memory, it holds {buffer base pointer, byte length,
-	// *wasm.MemoryInstance}: the third field lets lowerLocalMemoryGrow's fast
-	// path reach the live MemoryInstance (for its nativeGrowCap/sizeBytes
-	// fields) with a single constant-offset load off moduleCtxPtrValue,
-	// rather than chasing ModuleInstance -> Memories slice data pointer ->
-	// element, which costs an extra load now that Memories is a slice (was a
-	// single field pre-multi-memory). See MemoryOffset.
+	// module-defined), each {buffer base pointer, byte length,
+	// *wasm.MemoryInstance}. An imported memory's are kept up to date like
+	// a module-defined one's: see wasm.MemoryInstance's importedBy. The
+	// instance lets lowerLocalMemoryGrow's fast path reach its
+	// nativeGrowCap/sizeBytes with one load. See MemoryOffset.
 	MemoriesBegin,
 	ImportedFunctionsBegin,
 	GlobalsBegin,
@@ -200,9 +195,7 @@ func (o Offset) U64() uint64 {
 	return uint64(o)
 }
 
-// memoryRecordSize is the byte size of each MemoriesBegin record: three
-// 8-byte fields, interpreted differently for a local vs. an imported memory.
-// See ModuleContextOffsetData.MemoriesBegin.
+// memoryRecordSize is the byte size of each MemoriesBegin record.
 const memoryRecordSize = 24
 
 // MemoryOffset returns the offset of the memoryIndex-th memory's record.
@@ -210,10 +203,8 @@ func (m *ModuleContextOffsetData) MemoryOffset(memoryIndex int) Offset {
 	return m.MemoriesBegin + Offset(memoryIndex)*memoryRecordSize
 }
 
-// LocalMemoryInstancePtrOffset returns the offset, within the memoryIndex-th
-// local memory's record, of the *wasm.MemoryInstance pointer field (only
-// meaningful for a local, i.e. non-imported, memory -- see MemoriesBegin).
-func (m *ModuleContextOffsetData) LocalMemoryInstancePtrOffset(memoryIndex int) Offset {
+// MemoryInstancePtrOffset returns the offset of the memoryIndex-th memory's *wasm.MemoryInstance.
+func (m *ModuleContextOffsetData) MemoryInstancePtrOffset(memoryIndex int) Offset {
 	return m.MemoryOffset(memoryIndex) + 16
 }
 

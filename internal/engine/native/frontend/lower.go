@@ -5998,11 +5998,12 @@ func (c *Compiler) reloadAfterCall() {
 
 // loadMemories defines each imported memory's base and length where the body starts, past the listener,
 // which can grow a memory, for any block of the body to find: they are loaded again only where a call or
-// a memory.grow may have moved them (see reloadAfterCall), not in each block that reads them. Reaching
-// an imported memory's takes two loads, one after the other, through its instance; a module's own
-// memory's are each one load from the module context, no dearer than a reload of a spilled copy, so
-// those stay loaded where they are read. A shared memory's base never moves, and its length is read
-// each time.
+// a memory.grow may have moved them (see reloadAfterCall), not in each block that reads them. A module's
+// own memory's stay loaded where they are read. Each is one load from the module context either way, so
+// the split is measured, not derived: a guest JIT's and an emulator's modules, which import their memory,
+// ran up to 10% slower with theirs loaded where read, while carrying a module's own memory's through
+// every merge cost esbuild 52% and age-keygen 68% more stack traffic. A shared memory's base never
+// moves, and its length is read each time.
 func (c *Compiler) loadMemories() {
 	if !c.needMemory {
 		return
@@ -6097,7 +6098,7 @@ func (c *Compiler) lowerLocalMemoryGrow(memIndex wasm.Index, pages ssa.Value) ss
 	// single constant-offset load off moduleCtxPtrValue reaches it directly --
 	// no need to chase ModuleInstance -> Memories slice data pointer -> element.
 	memoryInstance := builder.AllocateInstruction().
-		AsLoad(c.moduleCtxPtrValue, c.offset.LocalMemoryInstancePtrOffset(int(memIndex)).U32(), ssa.TypeI64).
+		AsLoad(c.moduleCtxPtrValue, c.offset.MemoryInstancePtrOffset(int(memIndex)).U32(), ssa.TypeI64).
 		Insert(builder).Return()
 	capacity := builder.AllocateInstruction().
 		AsLoad(memoryInstance, memoryInstanceNativeGrowCapOffset, ssa.TypeI64).
@@ -6192,8 +6193,6 @@ func (c *Compiler) getWasmGlobalValue(index wasm.Index, forceLoad bool) ssa.Valu
 	return v
 }
 
-var memoryInstanceBufOffset = wasm.MemoryInstanceBufferOffset()
-
 var memoryInstanceNativeGrowCapOffset, memoryInstanceSizeOffset = wasm.MemoryInstanceNativeGrowOffsets()
 
 func (c *Compiler) getMemoryBaseValue(memIndex wasm.Index, forceReload bool) ssa.Value {
@@ -6208,39 +6207,12 @@ func (c *Compiler) getMemoryBaseValue(memIndex wasm.Index, forceReload bool) ssa
 		}
 	}
 
-	opaqueOffset := c.offset.MemoryOffset(int(memIndex))
-
-	var ret ssa.Value
-	if memIndex < c.m.ImportMemoryCount {
-		memInstPtr := c.memoryInstance(memIndex)
-		loadBufPtr := builder.AllocateInstruction()
-		loadBufPtr.AsLoad(memInstPtr, memoryInstanceBufOffset, ssa.TypeI64).MarkContextLoad()
-		builder.InsertInstruction(loadBufPtr)
-		ret = loadBufPtr.Return()
-		c.memoryInstanceAt = memoryInstanceAt{memIndex: memIndex, ptr: memInstPtr, at: loadBufPtr}
-	} else {
-		load := builder.AllocateInstruction()
-		load.AsLoad(c.moduleCtxPtrValue, opaqueOffset.U32(), ssa.TypeI64).MarkContextLoad()
-		builder.InsertInstruction(load)
-		ret = load.Return()
-	}
-
-	builder.DefineVariableInCurrentBB(variable, ret)
-	return ret
-}
-
-// memoryInstance loads the instance of the imported memory memIndex, which holds its base and length, or
-// returns the one the base was just loaded through: an instance never changes, so the length loaded right
-// after the base takes no load of its own to reach it.
-func (c *Compiler) memoryInstance(memIndex wasm.Index) ssa.Value {
-	builder := c.ssaBuilder
-	if last := c.memoryInstanceAt; last.memIndex == memIndex && last.at != nil && last.at == builder.CurrentBlock().Tail() {
-		return last.ptr
-	}
 	load := builder.AllocateInstruction()
 	load.AsLoad(c.moduleCtxPtrValue, c.offset.MemoryOffset(int(memIndex)).U32(), ssa.TypeI64).MarkContextLoad()
 	builder.InsertInstruction(load)
-	return load.Return()
+	ret := load.Return()
+	builder.DefineVariableInCurrentBB(variable, ret)
+	return ret
 }
 
 func (c *Compiler) getMemoryLenValue(memIndex wasm.Index, forceReload bool) ssa.Value {
@@ -6256,39 +6228,21 @@ func (c *Compiler) getMemoryLenValue(memIndex wasm.Index, forceReload bool) ssa.
 		}
 	}
 
-	opaqueOffset := c.offset.MemoryOffset(int(memIndex))
-
-	var ret ssa.Value
-	if memIndex < c.m.ImportMemoryCount {
-		memInstPtr := c.memoryInstance(memIndex)
-		loadBufSizePtr := builder.AllocateInstruction()
-		if shared {
-			sizeOffset := builder.AllocateInstruction().AsIconst64(uint64(memoryInstanceSizeOffset)).Insert(builder).Return()
-			addr := builder.AllocateInstruction().AsIadd(memInstPtr, sizeOffset).Insert(builder).Return()
-			loadBufSizePtr.AsAtomicLoad(addr, 8, ssa.TypeI64)
-		} else {
-			loadBufSizePtr.AsLoad(memInstPtr, memoryInstanceSizeOffset, ssa.TypeI64).MarkContextLoad()
-		}
-		builder.InsertInstruction(loadBufSizePtr)
-
-		ret = loadBufSizePtr.Return()
+	lenOffset := c.offset.MemoryOffset(int(memIndex)) + 8
+	load := builder.AllocateInstruction()
+	if shared {
+		offset := builder.AllocateInstruction().AsIconst64(lenOffset.U64()).Insert(builder).Return()
+		addr := builder.AllocateInstruction().AsIadd(c.moduleCtxPtrValue, offset).Insert(builder).Return()
+		load.AsAtomicLoad(addr, 8, ssa.TypeI64)
 	} else {
-		load := builder.AllocateInstruction()
-		if shared {
-			lenOffset := builder.AllocateInstruction().AsIconst64(uint64(opaqueOffset) + 8).Insert(builder).Return()
-			addr := builder.AllocateInstruction().AsIadd(c.moduleCtxPtrValue, lenOffset).Insert(builder).Return()
-			load.AsAtomicLoad(addr, 8, ssa.TypeI64)
-		} else {
-			// Must be a full 64-bit load, not AsExtLoad(Uload32, ...): a
-			// 65536-page (the legal maximum) memory has a byte length of
-			// exactly 2^32, which a 32-bit load truncates to zero, making
-			// every access on such a memory incorrectly trap as out-of-bounds.
-			load.AsLoad(c.moduleCtxPtrValue, (opaqueOffset + 8).U32(), ssa.TypeI64).MarkContextLoad()
-		}
-		builder.InsertInstruction(load)
-		ret = load.Return()
+		// Must be a full 64-bit load, not AsExtLoad(Uload32, ...): a
+		// 65536-page (the legal maximum) memory has a byte length of
+		// exactly 2^32, which a 32-bit load truncates to zero, making
+		// every access on such a memory incorrectly trap as out-of-bounds.
+		load.AsLoad(c.moduleCtxPtrValue, lenOffset.U32(), ssa.TypeI64).MarkContextLoad()
 	}
-
+	builder.InsertInstruction(load)
+	ret := load.Return()
 	builder.DefineVariableInCurrentBB(variable, ret)
 	return ret
 }

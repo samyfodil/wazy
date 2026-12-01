@@ -1,6 +1,7 @@
 package wasm
 
 import (
+	"context"
 	"math"
 	"reflect"
 	"strconv"
@@ -1017,6 +1018,62 @@ func TestNewMemoryInstance_NativeGrowCap(t *testing.T) {
 	sharedMem.IsShared = true
 	shared := NewMemoryInstance(&sharedMem, nil, me, uint64(MemoryLimitPages))
 	require.Equal(t, uint64(0), shared.nativeGrowCap)
+}
+
+// Every grow tells the engine of each module that imports the memory, by the memory's index there, and its
+// owner's code grows it in place only while nothing imports it: that code updates only the owner's copy of
+// the length. Closing an importer forgets it.
+func TestMemoryInstance_importedBy(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		owner, a, b := &mockModuleEngine{}, &mockModuleEngine{}, &mockModuleEngine{}
+		mem := NewMemoryInstance(&Memory{Min: 1, Cap: 2, Max: 8, IsShared: shared}, nil, owner, uint64(MemoryLimitPages))
+		native := func() uint64 {
+			if shared {
+				return 0
+			}
+			return uint64(len(mem.backing))
+		}
+		require.Equal(t, native(), mem.nativeGrowCap)
+
+		importer := func(e *mockModuleEngine, indexes ...Index) *ModuleInstance {
+			m := &ModuleInstance{Engine: e}
+			mem.Mux.Lock()
+			for _, i := range indexes {
+				for len(m.Memories) <= int(i) {
+					m.Memories = append(m.Memories, mem)
+				}
+				mem.importers++
+				mem.addImportLocked(e, i)
+			}
+			mem.Mux.Unlock()
+			return m
+		}
+		ma, mb := importer(a, 2, 0), importer(b, 1)
+		require.Equal(t, uint64(0), mem.nativeGrowCap)
+
+		_, ok := mem.Grow(1)
+		require.True(t, ok)
+		_, ok = mem.Grow(3)
+		require.True(t, ok)
+		require.Equal(t, uint64(0), mem.nativeGrowCap)
+		require.Equal(t, 2, owner.memoryGrown)
+		require.Equal(t, []Index{2, 0, 2, 0}, a.grownIndexes)
+		require.Equal(t, []Index{1, 1}, b.grownIndexes)
+
+		require.NoError(t, ma.ensureResourcesClosed(context.Background()))
+		require.Equal(t, uint64(0), mem.nativeGrowCap)
+		_, ok = mem.Grow(1)
+		require.True(t, ok)
+		require.Equal(t, 4, len(a.grownIndexes))
+		require.Equal(t, []Index{1, 1, 1}, b.grownIndexes)
+
+		require.NoError(t, mb.ensureResourcesClosed(context.Background()))
+		require.Equal(t, native(), mem.nativeGrowCap)
+		_, ok = mem.Grow(1)
+		require.True(t, ok)
+		require.Equal(t, 3, len(b.grownIndexes))
+		require.Equal(t, 4, owner.memoryGrown)
+	}
 }
 
 func TestMemoryInstance_WaitNotifyOnce(t *testing.T) {

@@ -46,18 +46,14 @@ func lowerMemoryBlocks(t *testing.T, imported, listener bool) (text, record stri
 	return fc.formatBuilder(), fmt.Sprintf("Load v1, %#x\n", offset.MemoryOffset(0).U32())
 }
 
-// An imported memory's base and length are loaded where the body starts, both through one load of the
-// memory's instance, and found from there in each block, the one after the if too, rather than loaded
-// again through the instance in each.
+// An imported memory's base and length are loaded where the body starts and found from there in each
+// block, the one after the if too, rather than loaded again in each.
 func TestCompiler_importedMemoryAcrossBlocks(t *testing.T) {
 	text, record := lowerMemoryBlocks(t, true, false)
-	require.Equal(t, 1, strings.Count(text, record), text)
 	blk0 := text[:strings.Index(text, "\nblk1")]
-	require.Equal(t, 1, strings.Count(blk0, record), text)
-	inst := blk0[strings.LastIndex(blk0[:strings.Index(blk0, record)], "\tv")+1 : strings.Index(blk0, record)]
-	inst = strings.TrimSuffix(inst, ":i64 = ")
-	for _, field := range []string{"0x8", "0x0"} {
-		load := "Load " + inst + ", " + field + "\n"
+	offset := nativeapi.NewModuleContextOffsetData(memoryBlocksModule(true), false)
+	length := fmt.Sprintf("Load v1, %#x\n", offset.MemoryOffset(0).U32()+8)
+	for _, load := range []string{record, length} {
 		require.Equal(t, 1, strings.Count(text, load), text)
 		require.Equal(t, 1, strings.Count(blk0, load), text)
 	}
@@ -79,66 +75,4 @@ func TestCompiler_importedMemoryLoadedAfterListener(t *testing.T) {
 	require.True(t, call >= 0, text)
 	require.Equal(t, 0, strings.Count(text[:call], record), text)
 	require.Equal(t, 1, strings.Count(text, record), text)
-}
-
-// The length loaded right after the base takes the instance the base was loaded through, and one loaded
-// after anything else loads the instance again.
-func TestCompiler_memoryInstanceOfAdjacentLoads(t *testing.T) {
-	m := memoryBlocksModule(true)
-	require.NoError(t, m.Validate(api.CoreFeaturesV2))
-	offset := nativeapi.NewModuleContextOffsetData(m, false)
-	fc := NewFrontendCompiler(m, ssa.NewBuilder(), &offset, false, false)
-	fc.Init(0, 0, &m.TypeSection[0], nil, m.CodeSection[0].Body, false, 0)
-	fc.LowerToSSA()
-
-	b := fc.ssaBuilder
-	blk := b.AllocateBasicBlock()
-	b.SetCurrentBlock(blk)
-	instances := func() (n int) {
-		for cur := blk.Root(); cur != nil; cur = cur.Next() {
-			if cur.Opcode() == ssa.OpcodeLoad && cur.Arg() == fc.moduleCtxPtrValue {
-				n++
-			}
-		}
-		return n
-	}
-	fc.getMemoryBaseValue(0, true)
-	fc.getMemoryLenValue(0, true)
-	require.Equal(t, 1, instances())
-	b.AllocateInstruction().AsIconst32(0).Insert(b)
-	fc.getMemoryLenValue(0, true)
-	require.Equal(t, 2, instances())
-}
-
-// Another memory's length, loaded right after a memory's base, is loaded through its own instance.
-func TestCompiler_memoryInstanceOfAnotherMemory(t *testing.T) {
-	mem := &wasm.Memory{Min: 1}
-	m := &wasm.Module{
-		TypeSection:       []wasm.FunctionType{{}},
-		FunctionSection:   []wasm.Index{0},
-		CodeSection:       []wasm.Code{{Body: []byte{wasm.OpcodeEnd}}},
-		ImportMemoryCount: 2,
-		ImportSection: []wasm.Import{
-			{Module: "env", Name: "a", Type: wasm.ExternTypeMemory, DescMem: mem},
-			{Module: "env", Name: "b", Type: wasm.ExternTypeMemory, DescMem: mem},
-		},
-	}
-	offset := nativeapi.NewModuleContextOffsetData(m, false)
-	fc := NewFrontendCompiler(m, ssa.NewBuilder(), &offset, false, false)
-	fc.Init(0, 0, &m.TypeSection[0], nil, m.CodeSection[0].Body, false, 0)
-	fc.LowerToSSA()
-
-	b := fc.ssaBuilder
-	blk := b.AllocateBasicBlock()
-	b.SetCurrentBlock(blk)
-	fc.getMemoryBaseValue(0, true)
-	fc.getMemoryLenValue(1, true)
-	var at []uint32
-	for cur := blk.Root(); cur != nil; cur = cur.Next() {
-		if cur.Opcode() == ssa.OpcodeLoad && cur.Arg() == fc.moduleCtxPtrValue {
-			_, off, _ := cur.LoadData()
-			at = append(at, off)
-		}
-	}
-	require.Equal(t, []uint32{offset.MemoryOffset(0).U32(), offset.MemoryOffset(1).U32()}, at)
 }

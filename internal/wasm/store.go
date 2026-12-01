@@ -725,15 +725,18 @@ func (m *ModuleInstance) resolveImports(ctx context.Context, module *Module) (er
 					// ModuleInstance never Closes to balance the increment.
 					importedMemory.importers++
 					poolAuditHold(importedMemory, m)
+					// Under Mux, so that a grow either comes before the engine reads the memory or tells it.
+					// An instantiation that fails later stays registered, as it stays counted: the functions
+					// it already put in a table another module calls through still read the memory.
+					m.Memories[i.IndexPerType] = importedMemory
+					importedMemory.addImportLocked(m.Engine, i.IndexPerType)
+					m.Engine.ResolveImportedMemory(i.IndexPerType, imported.Index, importedModule.Engine)
 				}
 				importedMemory.Mux.Unlock()
 				if alreadyClosed {
 					err = errorInvalidImport(i, fmt.Errorf("memory owner module was closed concurrently"))
 					return
 				}
-
-				m.Memories[i.IndexPerType] = importedMemory
-				m.Engine.ResolveImportedMemory(i.IndexPerType, imported.Index, importedModule.Engine)
 			case ExternTypeGlobal:
 				expected := i.DescGlobal
 				importedGlobal := importedModule.Globals[imported.Index]

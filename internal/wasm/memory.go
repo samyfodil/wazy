@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,7 +74,8 @@ type MemoryInstance struct {
 	IsMemory64 bool
 	// nativeGrowCap is the byte length that the native engine may expose
 	// without calling back into Go. It is zero for shared and custom-allocator
-	// memories, whose growth must always use Grow.
+	// memories, whose growth must always use Grow, and while another module
+	// imports the memory: see importedBy.
 	nativeGrowCap uint64
 	// growReservePages is the configured spare capacity to allocate after a Go
 	// fallback grows this memory's backing buffer.
@@ -125,6 +127,12 @@ type MemoryInstance struct {
 	// argument.
 	importers   int
 	ownerClosed bool
+
+	// importedBy are the engines of the modules that import this memory, each with the memory's index
+	// there: an engine may keep its base and length where its code reads them, as the owner's does, so a
+	// grow tells them too. While there are any, nativeGrowCap is zero, so that the owner's code, which
+	// writes only its own copy, leaves every grow to Grow. Guarded by Mux.
+	importedBy []memoryImport
 
 	// poolable is set once at construction: true exactly for a plain
 	// make([]byte)/pooled buffer (allocator == nil, not shared), the only kind
@@ -903,7 +911,42 @@ func (m *MemoryInstance) Grow64(delta uint64) (result uint64, ok bool) {
 		m.sizeBytes = MemoryPagesToBytesNum(newPages)
 	}
 	m.ownerModuleEngine.MemoryGrown(m.index)
+	m.importsGrown()
 	return currentPages, true
+}
+
+type memoryImport struct {
+	engine ModuleEngine
+	index  Index
+}
+
+// importsGrown tells the engines of the modules that import this memory that it grew. A shared memory's
+// Grow already holds Mux.
+func (m *MemoryInstance) importsGrown() {
+	if !m.Shared {
+		m.Mux.Lock()
+		defer m.Mux.Unlock()
+	}
+	if len(m.importedBy) > 0 {
+		m.nativeGrowCap = 0
+	}
+	for _, imp := range m.importedBy {
+		imp.engine.MemoryGrown(imp.index)
+	}
+}
+
+// addImportLocked records that engine imports this memory as its index-th. The caller holds Mux.
+func (m *MemoryInstance) addImportLocked(engine ModuleEngine, index Index) {
+	m.importedBy = append(m.importedBy, memoryImport{engine: engine, index: index})
+	m.nativeGrowCap = 0
+}
+
+// removeImportsLocked forgets every import of this memory by engine. The caller holds Mux.
+func (m *MemoryInstance) removeImportsLocked(engine ModuleEngine) {
+	m.importedBy = slices.DeleteFunc(m.importedBy, func(imp memoryImport) bool { return imp.engine == engine })
+	if len(m.importedBy) == 0 {
+		m.nativeGrowCap = uint64(len(m.backing))
+	}
 }
 
 // raiseCapHighWater records that an instance of this memory needed capPages of
@@ -1004,14 +1047,6 @@ var _ [0]struct{} = [memoryInstanceSizeBytesIsAligned]struct{}{}
 func MemoryInstanceNativeGrowOffsets() (capacity, size uint32) {
 	return uint32(unsafe.Offsetof(MemoryInstance{}.nativeGrowCap)),
 		uint32(unsafe.Offsetof(MemoryInstance{}.sizeBytes))
-}
-
-// MemoryInstanceBufferOffset returns the byte offset of Buffer, which the
-// native compiler loads the memory base from. Ask for it rather than assuming
-// Buffer leads the struct: sizeBytes has to, so that a shared memory's atomic
-// access to it is 64-bit aligned on every platform.
-func MemoryInstanceBufferOffset() uint32 {
-	return uint32(unsafe.Offsetof(MemoryInstance{}.Buffer))
 }
 
 // rangeOutOfBounds reports whether the size units at offset fall outside a

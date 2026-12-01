@@ -63,10 +63,7 @@ type Compiler struct {
 	// memoryMinSizeInBytes are index-correlated with the module's memory index
 	// space (imports first, then module-defined -- see wasm.Module.MemorySection).
 	memoryBaseVariables, memoryLenVariables []ssa.Variable
-	// memoryInstanceAt is the instance of an imported memory the last load of its base went through. See
-	// memoryInstance.
-	memoryInstanceAt memoryInstanceAt
-	needMemory       bool
+	needMemory                              bool
 	// multiMemory is true when the module has more than one memory. It gates
 	// the linear-path known-safe-bounds cache in memOpSetup (getKnownSafeBound/
 	// recordKnownSafeBound): that cache's cross-block merge in
@@ -813,7 +810,6 @@ func (c *Compiler) declareNecessaryVariables() {
 	builder := c.ssaBuilder
 	c.memoryBaseVariables = c.memoryBaseVariables[:0]
 	c.memoryLenVariables = c.memoryLenVariables[:0]
-	c.memoryInstanceAt = memoryInstanceAt{}
 	for range c.memoryShared {
 		c.memoryBaseVariables = append(c.memoryBaseVariables, builder.DeclareVariable(ssa.TypeI64))
 		c.memoryLenVariables = append(c.memoryLenVariables, builder.DeclareVariable(ssa.TypeI64))
@@ -823,13 +819,6 @@ func (c *Compiler) declareNecessaryVariables() {
 	for _, typ := range c.globalVariablesTypes {
 		c.globalVariables = append(c.globalVariables, builder.DeclareVariable(typ))
 	}
-}
-
-// memoryInstanceAt is the instance ptr of the imported memory memIndex, which the load at reads through.
-type memoryInstanceAt struct {
-	memIndex wasm.Index
-	ptr      ssa.Value
-	at       *ssa.Instruction
 }
 
 // WasmTypeToSSAType converts wasm.ValueType to ssa.Type.
