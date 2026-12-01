@@ -49,6 +49,14 @@ func TestPassLimitBoundsChecks(t *testing.T) {
 					return uint64(bases[i])
 				}
 			}
+			// Any other parameter is a length's, or a limit's, which every edge passes alike.
+			for _, blk := range b.reversePostOrderedBasicBlocks {
+				for i, p := range blk.params.View() {
+					if p == v && !blk.EntryBlock() {
+						return eval(b, blk.preds[0].branch.vs.View()[i], memLen, bases)
+					}
+				}
+			}
 			panic(fmt.Sprintf("unknown value %v", v))
 		}
 		switch instr.Opcode() {
@@ -86,8 +94,8 @@ func TestPassLimitBoundsChecks(t *testing.T) {
 	// frontend's other, with the limit or the limit less a constant.
 	limited := func(b *builder, exit *Instruction) bool {
 		isLimit := func(v Value) bool {
-			for _, l := range b.limitScratch.limits {
-				if l.limit.Valid() && l.limit == b.resolveAlias(v) {
+			for _, l := range b.limitScratch.limitOfValue {
+				if l.Valid() && l == b.resolveAlias(v) {
 					return true
 				}
 			}
@@ -311,6 +319,148 @@ func TestPassLimitBoundsChecks(t *testing.T) {
 			require.Equal(t, want, x)
 			require.Equal(t, OpcodeUExtend, b.InstructionOfValue(end).Opcode())
 		}
+	})
+
+	// loop builds a loop whose header takes the memory length as a parameter, which the entry loads, and
+	// each of backs back edges loads again, as after a call. The header checks heads against the parameter,
+	// each back edge's block bodies against the length it loaded, all at the one address, the entry's
+	// second parameter, in the frontend's other form where limitForm. extra may use the lengths, the
+	// entry's first.
+	type check struct {
+		ceil      uint64
+		limitForm bool
+	}
+	loop := func(heads, bodies []check, backs int, extra func(b *builder, lens []Value)) (*builder, []*Instruction, *basicBlock, []Value) {
+		b := NewBuilder().(*builder)
+		entry, header, exit := b.AllocateBasicBlock(), b.AllocateBasicBlock(), b.AllocateBasicBlock()
+		ctx, base, cond := entry.AddParam(b, TypeI64), entry.AddParam(b, TypeI32), entry.AddParam(b, TypeI32)
+		b.SetCurrentBlock(entry)
+		lens := []Value{b.AllocateInstruction().AsLoad(ctx, 8, TypeI64).Insert(b).Return()}
+		b.AllocateInstruction().AsJump(ValuesNil.Append(&b.varLengthPool, lens[0]), header).Insert(b)
+		b.Seal(entry)
+		var exits []*Instruction
+		checks := func(memLen Value, cs []check) {
+			for _, c := range cs {
+				if c.limitForm {
+					exits = append(exits, insertLimitFormBoundsCheck(b, ctx, memLen, base, c.ceil))
+				} else {
+					exits = append(exits, insertMemoryBoundsCheck(b, ctx, memLen, base, c.ceil))
+				}
+			}
+		}
+		param := header.AddParam(b, TypeI64)
+		b.SetCurrentBlock(header)
+		checks(param, heads)
+		brz := b.AllocateInstruction()
+		brz.AsBrz(cond, ValuesNil, exit)
+		b.InsertInstruction(brz)
+		next := b.AllocateBasicBlock()
+		b.AllocateInstruction().AsJump(ValuesNil, next).Insert(b)
+		for k := range backs {
+			body := next
+			b.SetCurrentBlock(body)
+			b.Seal(body)
+			memLen := b.AllocateInstruction().AsLoad(ctx, 8, TypeI64).Insert(b).Return()
+			lens = append(lens, memLen)
+			checks(memLen, bodies)
+			args := ValuesNil.Append(&b.varLengthPool, memLen)
+			if k == backs-1 {
+				b.AllocateInstruction().AsJump(args, header).Insert(b)
+				break
+			}
+			b.AllocateInstruction().AsBrnz(cond, args, header).Insert(b)
+			next = b.AllocateBasicBlock()
+			b.AllocateInstruction().AsJump(ValuesNil, next).Insert(b)
+		}
+		b.Seal(header)
+		b.SetCurrentBlock(exit)
+		b.Seal(exit)
+		if extra != nil {
+			extra(b, lens)
+		}
+		b.AllocateInstruction().AsReturn(ValuesNil).Insert(b)
+		passCalculateImmediateDominators(b)
+		return b, exits, header.(*basicBlock), lens
+	}
+
+	t.Run("a loop's length, a parameter a call loads again, exact at and around every length and address", func(t *testing.T) {
+		heads := []check{{8, false}, {8, true}, {4, false}, {0x8e0730, false}}
+		bodies := []check{{8, false}, {16, true}, {1, false}}
+		b, exits, header, lens := loop(heads, bodies, 1, nil)
+		passLimitBoundsChecksOpt(b)
+		for _, exit := range exits {
+			require.True(t, limited(b, exit))
+		}
+		// The header's parameter takes the limits of the lengths each edge loaded, which nothing else takes.
+		for i, pred := range header.preds {
+			arg := b.InstructionOfValue(pred.branch.vs.View()[0])
+			require.Equal(t, OpcodeIsub, arg.opcode)
+			x, y := arg.Arg2()
+			require.Equal(t, lens[i], x)
+			require.Equal(t, uint64(8), b.InstructionOfValue(y).ConstantVal())
+		}
+		ceils := append(heads, bodies...)
+		for _, mem := range []uint64{0, 1, 3, 7, 8, 9, 16, 65536, 0x8e0730, 1 << 32} {
+			for _, base := range []uint64{0, 1, 7, 8, 9, 65520, 65528, 65535, 65536, 1<<32 - 8, 1<<32 - 1} {
+				for i, exit := range exits {
+					if ceils[i].limitForm && mem < ceils[i].ceil {
+						continue // The minimum size covers the access where the frontend makes this form.
+					}
+					require.Equal(t, base+ceils[i].ceil > mem, outOfBounds(b, exit, mem, []uint32{uint32(base)}),
+						"memLen %d base %d ceil %d", mem, base, ceils[i].ceil)
+				}
+			}
+		}
+	})
+
+	t.Run("not where a length of the loop's has another use", func(t *testing.T) {
+		for i := range 2 {
+			b, exits, _, _ := loop([]check{{8, false}, {8, false}, {8, false}}, []check{{8, false}}, 1, func(b *builder, lens []Value) {
+				b.AllocateInstruction().AsStore(OpcodeStore, lens[i], b.entryBlk().Param(0), 16).Insert(b)
+			})
+			passLimitBoundsChecksOpt(b)
+			for _, exit := range exits {
+				require.False(t, limited(b, exit))
+			}
+		}
+	})
+
+	t.Run("only where more checks are at the ceiling than lengths are loaded", func(t *testing.T) {
+		// Three loads: the entry's and two back edges'.
+		for at, want := range map[int]bool{2: false, 3: false, 4: true} {
+			heads := make([]check, at)
+			for i := range heads {
+				heads[i] = check{8, i%2 == 1}
+			}
+			b, exits, _, _ := loop(heads, nil, 2, nil)
+			passLimitBoundsChecksOpt(b)
+			for _, exit := range exits {
+				require.Equal(t, want, limited(b, exit), at)
+			}
+		}
+	})
+
+	t.Run("not where the length is the function's parameter", func(t *testing.T) {
+		b := NewBuilder().(*builder)
+		entry := b.AllocateBasicBlock()
+		ctx, memLen, base := entry.AddParam(b, TypeI64), entry.AddParam(b, TypeI64), entry.AddParam(b, TypeI32)
+		b.SetCurrentBlock(entry)
+		exits := []*Instruction{insertMemoryBoundsCheck(b, ctx, memLen, base, 8), insertMemoryBoundsCheck(b, ctx, memLen, base, 8)}
+		b.AllocateInstruction().AsReturn(ValuesNil).Insert(b)
+		b.Seal(entry)
+		passCalculateImmediateDominators(b)
+		passLimitBoundsChecksOpt(b)
+		for _, exit := range exits {
+			require.False(t, limited(b, exit))
+		}
+	})
+
+	t.Run("a removed check's subtraction is no use", func(t *testing.T) {
+		b, exits, _ := build([]uint64{8, 8, 8}, nil, true, true, true)
+		b.entryBlk().removeInstruction(exits[2])
+		passLimitBoundsChecksOpt(b)
+		require.True(t, limited(b, exits[0]))
+		require.True(t, limited(b, exits[1]))
 	})
 
 	t.Run("nothing to limit", func(t *testing.T) {
