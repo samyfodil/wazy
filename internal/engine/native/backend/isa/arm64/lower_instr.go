@@ -654,6 +654,9 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 		cnt.asFpuRR(fpuUniOpCvt32To64, rd, rn, true)
 		m.insert(cnt)
 	case ssa.OpcodeIreduce:
+		if m.lowerWrapOfAddOrSub(instr) {
+			break
+		}
 		rn := m.getOperand_NR(m.compiler.ValueDefinition(instr.Arg()), extModeNone)
 		retVal := instr.Return()
 		rd := m.compiler.VRegOf(retVal)
@@ -1933,7 +1936,7 @@ func (m *machine) lowerSubOrAdd(si *ssa.Instruction, add bool) {
 		panic("BUG?")
 	}
 
-	xDef, yDef := m.compiler.ValueDefinition(x), m.compiler.ValueDefinition(y)
+	xDef, yDef := m.def32(x), m.def32(y)
 
 	// Fold a feeding multiply into MADD/MSUB. `(a*b)-y` has no such form -- MSUB
 	// subtracts the product -- so on a subtract only y may be the multiply. On an
@@ -2107,8 +2110,8 @@ func (m *machine) lowerIcmp(si *ssa.Instruction) {
 		}
 	}
 
-	rn := m.getOperand_NR(m.compiler.ValueDefinition(x), ext)
-	rm := m.getOperand_Imm12_ER_SR_NR(m.compiler.ValueDefinition(y), ext)
+	rn := m.getOperand_NR(m.def32(x), ext)
+	rm := m.getOperand_Imm12_ER_SR_NR(m.def32(y), ext)
 	alu := m.allocateInstr()
 	alu.asALU(aluOpSubS, xzrVReg, rn, rm, in64bit)
 	m.insert(alu)
@@ -2249,8 +2252,8 @@ func (m *machine) lowerShifts(si *ssa.Instruction, ext extMode, aluOp aluOp) {
 	if (aluOp == aluOpAsr || aluOp == aluOpLsr) && m.lowerLowBitfield(si, aluOp == aluOpAsr) {
 		return
 	}
-	rn := m.getOperand_NR(m.compiler.ValueDefinition(x), ext)
-	rm := m.getOperand_ShiftImm_NR(m.compiler.ValueDefinition(amount), ext, x.Type().Bits())
+	rn := m.getOperand_NR(m.def32(x), ext)
+	rm := m.getOperand_ShiftImm_NR(m.def32(amount), ext, x.Type().Bits())
 	rd := m.compiler.VRegOf(si.Return())
 
 	alu := m.allocateInstr()
@@ -2258,10 +2261,54 @@ func (m *machine) lowerShifts(si *ssa.Instruction, ext extMode, aluOp aluOp) {
 	m.insert(alu)
 }
 
+// lowerWrapOfAddOrSub lowers the wrap to 32 bits of a 64-bit add or subtract that nothing else reads as
+// the 32-bit add or subtract, the low 32 bits of a sum being the sum of the low 32 bits, and a W write
+// the wrap.
+func (m *machine) lowerWrapOfAddOrSub(wrap *ssa.Instruction) bool {
+	def := m.compiler.ValueDefinition(wrap.Arg())
+	add := m.compiler.MatchInstr(def, ssa.OpcodeIadd)
+	if wrap.Return().Type() != ssa.TypeI32 || !add && !m.compiler.MatchInstr(def, ssa.OpcodeIsub) {
+		return false
+	}
+	def.Instr.MarkLowered()
+	x, y := def.Instr.Arg2()
+	rn := m.getOperand_NR(m.compiler.ValueDefinition(x), extModeNone)
+	rm, negated, ok := m.imm12Of32(m.compiler.ValueDefinition(y))
+	if !ok {
+		rm = m.getOperand_NR(m.compiler.ValueDefinition(y), extModeNone)
+	}
+	add = add != negated
+	op := aluOpSub
+	if add {
+		op = aluOpAdd
+	}
+	alu := m.allocateInstr()
+	alu.asALU(op, m.compiler.VRegOf(wrap.Return()), rn, rm, false)
+	m.insert(alu)
+	return true
+}
+
+// imm12Of32 is the low 32 bits of def as the immediate of a 32-bit add or subtract, negated for the other
+// one of the two when that is what fits, if def is a constant either fits.
+func (m *machine) imm12Of32(def backend.SSAValueDefinition) (op operand, negated, ok bool) {
+	if !def.IsFromInstr() || !def.Instr.Constant() {
+		return operand{}, false, false
+	}
+	k := int64(int32(def.Instr.ConstantVal()))
+	if op, ok = asImm12Operand(uint64(k)); !ok {
+		op, ok = asImm12Operand(uint64(-k))
+		negated = ok
+	}
+	if ok {
+		def.Instr.MarkLowered()
+	}
+	return op, negated, ok
+}
+
 func (m *machine) lowerBitwiseAluOp(si *ssa.Instruction, op aluOp, ignoreResult bool) {
 	x, y := si.Arg2()
 
-	xDef, yDef := m.compiler.ValueDefinition(x), m.compiler.ValueDefinition(y)
+	xDef, yDef := m.def32(x), m.def32(y)
 	rn := m.getOperand_NR(xDef, extModeNone)
 
 	var rd regalloc.VReg
@@ -2813,16 +2860,20 @@ func (m *machine) lowerIcmpToFlagWith(x, y ssa.Value, signed bool, yReg regalloc
 
 	extMod := extModeOf(cmpType, signed)
 
+	def := m.compiler.ValueDefinition
+	if cmpType.Bits() == 32 {
+		def = m.def32
+	}
 	// First operand must be in pure register form.
-	rn := m.getOperand_NR(m.compiler.ValueDefinition(x), extMod)
-	yDef := m.compiler.ValueDefinition(y)
-	var rm operand
+	rn := m.getOperand_NR(def(x), extMod)
 	if yReg.Valid() && y.Type() == cmpType {
 		alu := m.allocateInstr()
 		alu.asALU(aluOpSubS, xzrVReg, rn, operandNR(yReg), cmpType.Bits() == 64)
 		m.insert(alu)
 		return
 	}
+	yDef := def(y)
+	var rm operand
 	if y.Type() == cmpType && m.compiler.MatchInstr(yDef, ssa.OpcodeIconst) {
 		// A negative constant whose negation fits an immediate: cmn rn, #-y sets the flags cmp rn, y
 		// would, -y being no minimum integer, rather than build the constant in a register.
