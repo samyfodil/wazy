@@ -480,8 +480,24 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 			m.remat[vr.ID()] = instr.ConstantVal()
 		}
 	case ssa.OpcodeExitWithCode:
+		// As a conditional trap, through the island its code shares, or one of its own where its place in
+		// the source is tracked: see lowerExitIfTrueWithCodeShared. That is where the function has islands
+		// already, or keeps the execution context in its register: the first island of a function that does
+		// not costs it a frame slot it stores the context to, which an exit in place does not take.
 		execCtx, code := instr.ExitWithCodeData()
-		m.lowerExitWithCode(m.compiler.VRegOf(execCtx), code)
+		if len(m.trapIslands) == 0 && !m.ctxPinned {
+			m.lowerExitWithCode(m.compiler.VRegOf(execCtx), code)
+			break
+		}
+		var island label
+		if src := instr.SourceOffset(); src.Valid() {
+			island = m.newTrapIsland(code, src)
+		} else {
+			island = m.getOrCreateTrapIsland(code)
+		}
+		br := m.allocateInstr()
+		br.asBr(island)
+		m.insert(br)
 	case ssa.OpcodeExitIfTrueWithCode:
 		_, c, code := instr.ExitIfTrueWithCodeData()
 		m.lowerExitIfTrueWithCodeShared(c, code, instr.SourceOffset())

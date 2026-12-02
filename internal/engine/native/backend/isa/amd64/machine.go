@@ -1288,8 +1288,22 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 	case ssa.OpcodeUndefined:
 		m.insert(m.allocateInstr().asUD2())
 	case ssa.OpcodeExitWithCode:
+		// As a conditional trap, through the island its code shares, or one of its own where its place in
+		// the source is tracked: see lowerExitIfTrueWithCodeShared. That is where the function has islands
+		// already, or keeps the execution context in its register: the first island of a function that does
+		// not costs it a frame slot it stores the context to, which an exit in place does not take.
 		execCtx, code := instr.ExitWithCodeData()
-		m.lowerExitWithCode(m.c.VRegOf(execCtx), code)
+		if len(m.trapIslands) == 0 && !m.ctxPinned {
+			m.lowerExitWithCode(m.c.VRegOf(execCtx), code)
+			break
+		}
+		var island label
+		if src := instr.SourceOffset(); src.Valid() {
+			island = m.newTrapIsland(code, src)
+		} else {
+			island = m.getOrCreateTrapIsland(code)
+		}
+		m.insert(m.allocateInstr().asJmp(newOperandLabel(island)))
 	case ssa.OpcodeExitIfTrueWithCode:
 		_, c, code := instr.ExitIfTrueWithCodeData()
 		m.lowerExitIfTrueWithCodeShared(c, code, instr.SourceOffset())
