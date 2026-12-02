@@ -31,6 +31,7 @@ func (b *builder) runPreBlockLayoutPasses() {
 	passRedundantPhiEliminationOpt(b)
 	passWidenMemoryBoundsOpt(b)
 	passDominatedMemoryBoundsEliminationOpt(b)
+	passReplayBoundsChecksOpt(b)
 	passLimitBoundsChecksOpt(b)
 	passMergeBoundsChecksOpt(b)
 
@@ -253,13 +254,14 @@ func (b *builder) insertBefore(blk *basicBlock, at, instr *Instruction) Value {
 // memoryBoundsCheckParts is memoryBoundsCheckData with the zero-extended address and the memory length it
 // compares.
 func memoryBoundsCheckParts(b *builder, instr *Instruction) (base ValueID, memLen memoryID, ceil uint64, ext, lenV Value, ok bool) {
-	if instr.opcode != OpcodeExitIfTrueWithCode {
+	if !isBoundsCheck(instr) {
 		return
 	}
-	_, condition, code := instr.ExitIfTrueWithCodeData()
-	if code != nativeapi.ExitCodeMemoryOutOfBounds {
-		return
-	}
+	return memoryBoundsConditionParts(b, instr.v2)
+}
+
+// memoryBoundsConditionParts is memoryBoundsCheckParts of a check's condition.
+func memoryBoundsConditionParts(b *builder, condition Value) (base ValueID, memLen memoryID, ceil uint64, ext, lenV Value, ok bool) {
 	cmp := b.InstructionOfValue(b.resolveAlias(condition))
 	if cmp == nil || cmp.opcode != OpcodeIcmp {
 		return

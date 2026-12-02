@@ -257,6 +257,10 @@ type builder struct {
 
 	// boundsMoves is passMergeBoundsChecksOpt's scratch.
 	boundsMoves []*Instruction
+	// replayCopies and replayTails are passReplayBoundsChecksOpt's scratch: the values its copy in
+	// progress stands for, and the last block of those each block it widened in became.
+	replayCopies []replayCopy
+	replayTails  map[*basicBlock]*basicBlock
 	// memoryWebs is memoryOfParam's.
 	memoryWebs memoryWebs
 	// limitScratch is passLimitBoundsChecksOpt's.

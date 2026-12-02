@@ -25,11 +25,15 @@ func passLimitBoundsChecksOpt(b *builder) {
 	s.checks, s.limits, s.members = s.checks[:0], s.limits[:0], s.members[:0]
 	for _, blk := range b.reversePostOrderedBasicBlocks {
 		for cur := blk.rootInstr; cur != nil; cur = cur.next {
-			_, _, ceil, ext, lenV, ok := memoryBoundsCheckParts(b, cur)
+			cond, ok := b.boundsCondition(cur)
 			if !ok {
 				continue
 			}
-			cmp := b.InstructionOfValue(b.resolveAlias(cur.v2))
+			_, _, ceil, ext, lenV, ok := memoryBoundsConditionParts(b, cond)
+			if !ok {
+				continue
+			}
+			cmp := b.InstructionOfValue(b.resolveAlias(cond))
 			user := cmp
 			if _, end, cond := cmp.IcmpData(); cond == IntegerCmpCondUnsignedGreaterThan {
 				user = b.InstructionOfValue(b.resolveAlias(end))
