@@ -261,6 +261,8 @@ type builder struct {
 	// progress stands for, and the last block of those each block it widened in became.
 	replayCopies []replayCopy
 	replayTails  map[*basicBlock]*basicBlock
+	// compareBases is passShareCompareBaseOpt's scratch.
+	compareBases []compareBase
 	// memoryWebs is memoryOfParam's.
 	memoryWebs memoryWebs
 	// limitScratch is passLimitBoundsChecksOpt's.
