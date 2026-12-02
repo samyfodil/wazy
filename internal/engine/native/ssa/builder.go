@@ -257,6 +257,8 @@ type builder struct {
 
 	// boundsMoves is passMergeBoundsChecksOpt's scratch.
 	boundsMoves []*Instruction
+	// memoryWebs is memoryOfParam's.
+	memoryWebs memoryWebs
 	// limitScratch is passLimitBoundsChecksOpt's.
 	limitScratch limitScratch
 	// imuls counts the multiplications the function was built with. See passLinearFormOpt.
@@ -400,6 +402,7 @@ func (b *builder) Init(s *Signature) {
 	b.donePreBlockLayoutPasses = false
 	b.doneBlockLayout = false
 	b.unlikelyEdges = false
+	b.memoryWebs.built = false
 	b.donePostBlockLayoutPasses = false
 	if nativeapi.SSALoggingEnabled {
 		// sig.used only feeds Signature-printing in Format() (via usedSignatures), which is

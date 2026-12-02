@@ -320,10 +320,16 @@ type memoryID struct {
 // directly or through the memory's instance, the place it is loaded from, which every reload shares. A
 // memory never shrinks, so a bound proven against one load of its length holds against any later one.
 // Distinct memories are at distinct places, so a bound of one never stands for another.
+//
+// A length that a loop or a join takes as a block parameter, as where a call made the function load it
+// again, is that memory's too where every value the parameter takes is: see memoryOfParam.
 func (b *builder) memoryOf(memLen Value) memoryID {
 	memLen = b.resolveAlias(memLen)
 	l := b.InstructionOfValue(memLen)
-	if l == nil || l.opcode != OpcodeLoad || !l.contextLoad {
+	if l == nil {
+		return b.memoryOfParam(memLen)
+	}
+	if l.opcode != OpcodeLoad || !l.contextLoad {
 		return memoryID{root: memLen.ID()}
 	}
 	ptr := b.resolveAlias(l.v)
@@ -331,6 +337,89 @@ func (b *builder) memoryOf(memLen Value) memoryID {
 		return memoryID{root: b.resolveAlias(p.v).ID(), off: uint32(p.u1), off2: uint32(l.u1), depth: 2}
 	}
 	return memoryID{root: ptr.ID(), off: uint32(l.u1), depth: 1}
+}
+
+// memoryOfParam is memoryOf for p, a parameter of a block: the memory every value of p's web is the length
+// of, the web being the values a parameter takes and the parameter, as in passLimitBoundsChecksOpt. The
+// frontend has a length loaded again after whatever may grow the memory, so each of them is the length
+// when it is compared.
+func (b *builder) memoryOfParam(p Value) memoryID {
+	s := &b.memoryWebs
+	if !s.built {
+		s.built = true
+		s.web = resetWeb(s.web, int(b.nextValueID))
+		clear(s.memories)
+		for _, blk := range b.reversePostOrderedBasicBlocks {
+			for i, param := range blk.params.View() {
+				if param.Type() != TypeI64 {
+					continue
+				}
+				for _, pred := range blk.preds {
+					s.union(param.ID(), b.resolveAlias(pred.branch.vs.View()[i]).ID())
+				}
+			}
+		}
+		for _, blk := range b.reversePostOrderedBasicBlocks {
+			for i, param := range blk.params.View() {
+				if param.Type() != TypeI64 {
+					continue
+				}
+				root := s.find(param.ID())
+				// A function's parameter is no length.
+				m, known := s.memories[root]
+				if blk.EntryBlock() {
+					m, known = memoryID{}, true
+				}
+				for _, pred := range blk.preds {
+					arg := b.resolveAlias(pred.branch.vs.View()[i])
+					def := b.InstructionOfValue(arg)
+					if def == nil {
+						continue
+					}
+					if of := b.memoryOf(arg); !known {
+						m, known = of, true
+					} else if of != m {
+						m = memoryID{}
+					}
+				}
+				if known {
+					if s.memories == nil {
+						s.memories = map[ValueID]memoryID{}
+					}
+					s.memories[root] = m
+				}
+			}
+		}
+	}
+	if int(p.ID()) < len(s.web) {
+		if m := s.memories[s.find(p.ID())]; m.depth != 0 {
+			return m
+		}
+	}
+	return memoryID{root: p.ID()}
+}
+
+// memoryWebs is memoryOfParam's: the webs of the function's 64-bit block parameters, and the memory each
+// web's values are the length of, by the value standing for the web, with no depth where they are not
+// one's.
+type memoryWebs struct {
+	built    bool
+	web      []ValueID
+	memories map[ValueID]memoryID
+}
+
+func (s *memoryWebs) find(v ValueID) ValueID {
+	for s.web[v] != v {
+		s.web[v] = s.web[s.web[v]]
+		v = s.web[v]
+	}
+	return v
+}
+
+func (s *memoryWebs) union(a, b ValueID) {
+	if a, b = s.find(a), s.find(b); a != b {
+		s.web[a] = b
+	}
 }
 
 // addressBase is what identifies the 32-bit address addr in a bounds check: the 64-bit value it wraps,

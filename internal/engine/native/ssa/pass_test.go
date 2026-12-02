@@ -193,6 +193,101 @@ func TestPassDominatedMemoryBoundsElimination(t *testing.T) {
 		}, localLen(16)))
 	})
 
+	// joined checks an address in entry against a length loaded there and again, for a smaller ceil, in a
+	// loop whose header takes its length as a parameter: the one entry loaded, then what again makes in the
+	// loop, and through a second parameter of a block in the loop where nested. It returns how many checks
+	// are left.
+	joinedIn := func(b *builder, first, again func(b *builder, ctx, x Value) Value, nested bool) int {
+		entry, header, body, exit := b.AllocateBasicBlock(), b.AllocateBasicBlock(), b.AllocateBasicBlock(), b.AllocateBasicBlock()
+		ctx, x := entry.AddParam(b, TypeI64), entry.AddParam(b, TypeI64)
+		// Parameters before and after the length, of its type and of another, are no part of its web.
+		before, lenP, after := header.AddParam(b, TypeI32), header.AddParam(b, TypeI64), header.AddParam(b, TypeI64)
+		b.SetCurrentBlock(entry)
+		memLen := first(b, ctx, x)
+		insertMemoryBoundsCheck(b, ctx, memLen, wrap(b, x), 8)
+		args := func(l Value) Values {
+			return ValuesNil.Append(&b.varLengthPool, wrap(b, x)).Append(&b.varLengthPool, l).Append(&b.varLengthPool, x)
+		}
+		b.AllocateInstruction().AsJump(args(memLen), header).Insert(b)
+		b.Seal(entry)
+		b.SetCurrentBlock(header)
+		insertMemoryBoundsCheck(b, ctx, lenP, wrap(b, x), 4)
+		reloaded := again(b, ctx, x)
+		if nested {
+			bodyLen := body.AddParam(b, TypeI64)
+			b.AllocateInstruction().AsBrnz(before, ValuesNil.Append(&b.varLengthPool, reloaded), body).Insert(b)
+			b.AllocateInstruction().AsJump(ValuesNil, exit).Insert(b)
+			b.SetCurrentBlock(body)
+			b.AllocateInstruction().AsJump(args(bodyLen), header).Insert(b)
+		} else {
+			b.AllocateInstruction().AsBrnz(before, args(reloaded), header).Insert(b)
+			b.AllocateInstruction().AsJump(ValuesNil, exit).Insert(b)
+			b.SetCurrentBlock(body)
+			b.AllocateInstruction().AsJump(ValuesNil, exit).Insert(b)
+		}
+		b.SetCurrentBlock(exit)
+		b.AllocateInstruction().AsReturn(ValuesNil.Append(&b.varLengthPool, after)).Insert(b)
+		b.Seal(header)
+		b.Seal(body)
+		b.Seal(exit)
+		passDeadBlockEliminationOpt(b)
+		passCalculateImmediateDominators(b)
+		passDominatedMemoryBoundsEliminationOpt(b)
+		return countMemoryBoundsChecks(b)
+	}
+	joined := func(first, again func(b *builder, ctx, x Value) Value, nested bool) int {
+		return joinedIn(NewBuilder().(*builder), first, again, nested)
+	}
+	lenAt := func(off uint32) func(b *builder, ctx, x Value) Value {
+		return func(b *builder, ctx, _ Value) Value { return load(b, ctx, off) }
+	}
+	importedLenAt := func(off uint32) func(b *builder, ctx, x Value) Value {
+		return func(b *builder, ctx, _ Value) Value { return load(b, load(b, ctx, off), 8) }
+	}
+
+	t.Run("length a loop takes as a parameter", func(t *testing.T) {
+		for _, nested := range []bool{false, true} {
+			require.Equal(t, 1, joined(lenAt(16), lenAt(16), nested))
+			require.Equal(t, 1, joined(importedLenAt(24), importedLenAt(24), nested))
+		}
+	})
+
+	t.Run("parameter that takes another memory's length too", func(t *testing.T) {
+		for _, nested := range []bool{false, true} {
+			require.Equal(t, 2, joined(lenAt(16), lenAt(32), nested))
+			require.Equal(t, 2, joined(lenAt(32), lenAt(16), nested))
+			require.Equal(t, 2, joined(importedLenAt(24), importedLenAt(40), nested))
+			require.Equal(t, 2, joined(lenAt(16), importedLenAt(16), nested))
+		}
+	})
+
+	t.Run("the next function's parameters", func(t *testing.T) {
+		b := NewBuilder().(*builder)
+		require.Equal(t, 1, joinedIn(b, lenAt(16), lenAt(16), false))
+		passDeadCodeEliminationOpt(b) // which every function runs, and Init counts on.
+		b.Init(&Signature{})
+		require.Equal(t, 2, joinedIn(b, lenAt(16), lenAt(32), false))
+		passDeadCodeEliminationOpt(b)
+		b.Init(&Signature{})
+		require.Equal(t, 1, joinedIn(b, lenAt(16), lenAt(16), true))
+	})
+
+	t.Run("parameter that takes what is no length", func(t *testing.T) {
+		param := func(_ *builder, _, x Value) Value { return x }
+		sum := func(b *builder, ctx, x Value) Value {
+			return b.AllocateInstruction().AsIadd(load(b, ctx, 16), x).Insert(b).Return()
+		}
+		plain := func(b *builder, ctx, _ Value) Value {
+			return b.AllocateInstruction().AsLoad(ctx, 16, TypeI64).Insert(b).Return()
+		}
+		for _, nested := range []bool{false, true} {
+			for _, other := range []func(b *builder, ctx, x Value) Value{param, sum, plain} {
+				require.Equal(t, 2, joined(lenAt(16), other, nested))
+				require.Equal(t, 2, joined(other, lenAt(16), nested))
+			}
+		}
+	})
+
 	// indexed checks wrap(x) for 0x8000 bytes in entry and then, in a block entry dominates, the address
 	// at(x, index(v)) for ceil, and returns how many checks are left.
 	indexed := func(at func(b *builder, x, i Value) Value, index func(b *builder, v Value) Value, ceil uint64) int {
