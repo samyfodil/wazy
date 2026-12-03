@@ -477,7 +477,7 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 		if !instr.Constant() {
 			vr := m.compiler.VRegOf(instr.Return())
 			m.InsertLoadConstantBlockArg(instr, vr)
-			m.remat[vr.ID()] = instr.ConstantVal()
+			m.pinConstant(vr, instr.ConstantVal(), op == ssa.OpcodeIconst)
 		}
 	case ssa.OpcodeExitWithCode:
 		// As a conditional trap, through the island its code shares, or one of its own where its place in

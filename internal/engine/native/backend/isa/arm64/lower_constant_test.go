@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
+	"github.com/samyfodil/wazy/internal/engine/native/ssa"
 	"github.com/samyfodil/wazy/internal/testing/require"
 )
 
@@ -256,4 +257,40 @@ func TestBitMaskImmediate_everyEncoding(t *testing.T) {
 			require.Equal(t, valid[x], isBitMaskImmediate(x, _64), "%#x, %d bits", x, width)
 		}
 	}
+}
+
+func TestMachine_pinConstant(t *testing.T) {
+	ctx, _, m := newSetupWithMockContext()
+	i64, i32 := intToVReg(100), intToVReg(101)
+	ctx.typeOf = map[regalloc.VRegID]ssa.Type{i64.ID(): ssa.TypeI64, i32.ID(): ssa.TypeI32}
+	pending := m.allocateInstr()
+	m.insert(pending)
+	for _, tc := range []struct {
+		vr           regalloc.VReg
+		c            uint64
+		isInt        bool
+		instructions int
+	}{
+		{vr: i64, c: 1, isInt: true, instructions: 1},
+		{vr: i64, c: 0x5555555555555555, isInt: true, instructions: 1},
+		{vr: i64, c: 0x40000001, isInt: true, instructions: 2},
+		{vr: i64, c: 0xffff0000c466361f, isInt: true, instructions: 3},
+		{vr: i64, c: 0x2492492492492493, isInt: true, instructions: 4},
+		{vr: i32, c: 0x40000001, isInt: true, instructions: 2},
+		{vr: i32, c: 0xffff_ffff, isInt: true, instructions: 1},
+		{vr: i64, c: math.Float64bits(1.1)},
+	} {
+		clear(m.remat)
+		if tc.isInt {
+			require.Equal(t, tc.instructions, m.intConstInstructions(tc.vr, tc.c), "%#x", tc.c)
+		}
+		m.pinConstant(tc.vr, tc.c, tc.isInt)
+		c, ok := m.remat[tc.vr.ID()]
+		// One that takes more than the load from a slot is stored and loaded from it.
+		require.Equal(t, tc.instructions <= 2, ok, "%#x", tc.c)
+		if ok {
+			require.Equal(t, tc.c, c)
+		}
+	}
+	require.Equal(t, []*instruction{pending}, m.pendingInstructions, "counting emits nothing")
 }
