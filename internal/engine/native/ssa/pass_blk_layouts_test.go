@@ -322,6 +322,50 @@ func TestBuilder_BlockIteratorPostOrder(t *testing.T) {
 	}
 }
 
+// requireDepthFirstPostOrder checks the post-order liveness walks: every block
+// comes after each of its successors, except a loop header it jumps back to.
+func requireDepthFirstPostOrder(t *testing.T, b *builder) {
+	t.Helper()
+	pos := map[BasicBlockID]int{}
+	for blk := b.BlockIteratorPostOrderBegin(); blk != nil; blk = b.BlockIteratorPostOrderNext() {
+		pos[blk.ID()] = len(pos)
+	}
+	for blk := b.BlockIteratorReversePostOrderBegin(); blk != nil; blk = b.BlockIteratorReversePostOrderNext() {
+		blk := blk.(*basicBlock)
+		for _, succ := range blk.success {
+			if succ.ReturnBlock() || b.isDominatedBy(blk, succ) {
+				continue
+			}
+			require.True(t, pos[succ.id] < pos[blk.id], "blk%d listed before its successor blk%d", blk.id, succ.id)
+		}
+	}
+}
+
+func TestBuilder_postOrder_mergeLaidOutBeforeItsPredecessor(t *testing.T) {
+	// entry branches to a and to c, and c jumps to a. Nothing yields and no edge
+	// is unlikely, but the layout still puts a before c, so its reverse would
+	// list a first and liveness would take c -> a for a loop's back edge.
+	b := NewBuilder().(*builder)
+	b.Init(&Signature{})
+	entry, a, c := b.allocateBasicBlock(), b.allocateBasicBlock(), b.allocateBasicBlock()
+	p := entry.AddParam(b, TypeI32)
+	b.SetCurrentBlock(entry)
+	brz := b.AllocateInstruction()
+	brz.AsBrz(p, ValuesNil, a)
+	b.InsertInstruction(brz)
+	b.AllocateInstruction().AsJump(ValuesNil, c).Insert(b)
+	b.SetCurrentBlock(a)
+	b.AllocateInstruction().AsJump(ValuesNil, b.ReturnBlock()).Insert(b)
+	b.SetCurrentBlock(c)
+	b.AllocateInstruction().AsJump(ValuesNil, a).Insert(b)
+	for _, blk := range []*basicBlock{entry, a, c} {
+		b.Seal(blk)
+	}
+	b.runPreBlockLayoutPasses()
+	b.runBlockLayoutPass()
+	requireDepthFirstPostOrder(t, b)
+}
+
 func TestBuilder_LayoutBlocks(t *testing.T) {
 	insertJump := func(b *builder, src, dst *basicBlock, vs ...Value) {
 		b.SetCurrentBlock(src)
@@ -660,6 +704,7 @@ func TestBuilder_LayoutBlocks(t *testing.T) {
 
 			b.runPreBlockLayoutPasses() // LayoutBlocks() must be called after RunPasses().
 			b.runBlockLayoutPass()
+			requireDepthFirstPostOrder(t, b)
 			var actual []BasicBlockID
 			for blk := b.BlockIteratorReversePostOrderBegin(); blk != nil; blk = b.BlockIteratorReversePostOrderNext() {
 				actual = append(actual, blk.(*basicBlock).id)
@@ -798,18 +843,7 @@ func TestBuilder_LayoutBlocks_unlikelyEdges(t *testing.T) {
 				}
 				require.True(t, earlier, "blk%d comes before all of its predecessors", blk.id)
 			}
-			// The post-order liveness walks lists a block after every successor but a loop's header.
-			post := map[BasicBlock]int{}
-			for blk := b.BlockIteratorPostOrderBegin(); blk != nil; blk = b.BlockIteratorPostOrderNext() {
-				post[blk] = len(post)
-			}
-			for _, blk := range order {
-				for _, succ := range blk.success {
-					if !b.isDominatedBy(blk, succ) {
-						require.True(t, post[succ] < post[blk], "blk%d listed before its successor blk%d", blk.id, succ.id)
-					}
-				}
-			}
+			requireDepthFirstPostOrder(t, b)
 			// Every hot block the case built comes before every cold one; split edge trampolines, which the
 			// layout adds, go wherever their edge needs them.
 			for _, c := range tc.cold {
