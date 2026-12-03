@@ -12,9 +12,14 @@ func mappedFiles(t testing.TB) ([]string, bool) {
 		t.Fatal(err)
 	}
 	var files []string
+	// The path is everything after the fifth field, spaces included.
 	for _, line := range strings.Split(string(maps), "\n") {
-		if fields := strings.Fields(line); len(fields) >= 6 {
-			files = append(files, fields[5])
+		rest := line
+		for range 5 {
+			_, rest, _ = strings.Cut(strings.TrimLeft(rest, " "), " ")
+		}
+		if name := strings.TrimLeft(rest, " "); name != "" {
+			files = append(files, name)
 		}
 	}
 	return files, true
