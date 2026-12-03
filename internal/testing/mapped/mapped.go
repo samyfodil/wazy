@@ -25,6 +25,19 @@ func Has(t testing.TB, path string) (has, ok bool) {
 	return false, true
 }
 
+// Matching lists the mapped files whose name contains substr, spelled as Has
+// compares them, for a failure message to show what was mapped instead.
+func Matching(t testing.TB, substr string) []string {
+	files, _ := mappedFiles(t)
+	var out []string
+	for _, f := range files {
+		if c := canonical(f); strings.Contains(c, strings.ToLower(substr)) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // canonical spells a path the way every listing can be compared with: macOS
 // lists /tmp as /private/tmp, and Windows a device path in place of the drive
 // and long names in place of 8.3 short ones.

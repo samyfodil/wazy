@@ -245,7 +245,7 @@ func requireMappedFrom(t *testing.T, dir string) {
 			return
 		}
 	}
-	t.Fatalf("code is not mapped from %s", dir)
+	t.Fatalf("code is not mapped from %s; mapped from temp: %q; entries: %q", dir, mapped.Matching(t, filepath.Base(os.TempDir())), entries)
 }
 
 func canMapCode(t *testing.T, dir string) bool {
