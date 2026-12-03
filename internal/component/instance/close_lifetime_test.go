@@ -2,6 +2,7 @@ package instance
 
 import (
 	"context"
+	_ "embed"
 	"path"
 	"strings"
 	"testing"
@@ -56,6 +57,29 @@ func TestInstantiateFailureReturnsNoInstance(t *testing.T) {
 		if inst != nil {
 			t.Fatalf("%s: Instantiate returned a non-nil *Instance (%p) alongside %v; graph.go already closed its sub-Instances, so the caller would double-close them", file, inst, err)
 		}
+	}
+}
+
+//go:embed testdata/start_parks_thread.wasm
+var startParksThreadWasm []byte
+
+// TestInstantiateFailureReapsParkedThreads: a start function that parks a guest
+// thread and then traps fails instantiation, and the failure must not leave
+// that thread's goroutine behind.
+func TestInstantiateFailureReapsParkedThreads(t *testing.T) {
+	ctx := context.Background()
+	r := wazy.NewRuntime(ctx)
+	defer r.Close(ctx)
+
+	before := numGoroutineStable(t)
+	for range 3 {
+		inst, err := Instantiate(ctx, r, startParksThreadWasm)
+		if err == nil || inst != nil {
+			t.Fatalf("Instantiate = %v, %v; want nil and the start function's trap", inst, err)
+		}
+	}
+	if after := numGoroutineStable(t); after > before {
+		t.Fatalf("goroutine count after 3 failed instantiations = %d, want <= %d (a parked thread was left behind)", after, before)
 	}
 }
 
