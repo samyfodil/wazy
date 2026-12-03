@@ -167,11 +167,40 @@ func passLayoutBlocks(b *builder) {
 // and those ways out, a loop of many exits laying them out among its body otherwise, go after it. A way on to
 // another loop is no colder than that loop.
 func (b *builder) markLoopExitsUnlikely() (marked bool) {
+	inLoop, toLoop := b.loopSets()
+	for _, blk := range b.reversePostOrderedBasicBlocks {
+		if !blk.Valid() || !inLoop[blk.id] || blk.unlikelySucc != nil || len(blk.success) != 2 {
+			continue
+		}
+		if exit := loopExit(blk.success[0], blk.success[1], inLoop, toLoop); exit != nil {
+			blk.unlikelySucc, marked = exit, true
+		}
+	}
+	return marked
+}
+
+// loopExit returns whichever of s0 and s1, the two ways on from a block in a loop, goes to no loop and leads
+// to none where the other stays in one, or nil. See markLoopExitsUnlikely.
+func loopExit(s0, s1 *basicBlock, inLoop, toLoop []bool) *basicBlock {
+	if s0.ReturnBlock() || s1.ReturnBlock() || inLoop[s0.id] == inLoop[s1.id] {
+		return nil
+	}
+	if inLoop[s0.id] {
+		s0 = s1
+	}
+	if toLoop[s0.id] {
+		return nil
+	}
+	return s0
+}
+
+// loopSets returns, by block ID, whether a block is in a loop, and whether it reaches a loop's header.
+func (b *builder) loopSets() (inLoop, toLoop []bool) {
 	n := b.basicBlocksPool.Allocated()
 	if cap(b.inLoop) < n {
 		b.inLoop = make([]bool, n)
 	}
-	inLoop := b.inLoop[:n]
+	inLoop = b.inLoop[:n]
 	clear(inLoop)
 	// A loop's body is its header and the blocks reaching a branch back to it without passing it. An outer
 	// header comes before the headers inside its loop, and a walk back from a loop's latch stops at its header,
@@ -203,7 +232,7 @@ func (b *builder) markLoopExitsUnlikely() (marked bool) {
 	if cap(b.toLoop) < n {
 		b.toLoop = make([]bool, n)
 	}
-	toLoop := b.toLoop[:n]
+	toLoop = b.toLoop[:n]
 	clear(toLoop)
 	for _, h := range b.reversePostOrderedBasicBlocks {
 		if h.Valid() && h.loopHeader && !toLoop[h.id] {
@@ -222,22 +251,7 @@ func (b *builder) markLoopExitsUnlikely() (marked bool) {
 		}
 	}
 	b.blkStack3 = stack[:0]
-	for _, blk := range b.reversePostOrderedBasicBlocks {
-		if !blk.Valid() || !inLoop[blk.id] || blk.unlikelySucc != nil || len(blk.success) != 2 {
-			continue
-		}
-		s0, s1 := blk.success[0], blk.success[1]
-		if s0.ReturnBlock() || s1.ReturnBlock() || inLoop[s0.id] == inLoop[s1.id] {
-			continue
-		}
-		if inLoop[s0.id] {
-			s0 = s1
-		}
-		if !toLoop[s0.id] {
-			blk.unlikelySucc, marked = s0, true
-		}
-	}
-	return marked
+	return inLoop, toLoop
 }
 
 // visitedPendingTrampoline is basicBlock.visited for a split edge trampoline waiting to be placed before its

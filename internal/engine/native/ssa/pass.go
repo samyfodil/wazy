@@ -35,6 +35,7 @@ func (b *builder) runPreBlockLayoutPasses() {
 	passLimitBoundsChecksOpt(b)
 	passMergeBoundsChecksOpt(b)
 	passShareCompareBaseOpt(b)
+	passGuardBoundsChecksOpt(b)
 
 	// Note: wazy intentionally does NOT run middle-end "language compiler"
 	// optimizations here (constant folding, algebraic identities, CSE,

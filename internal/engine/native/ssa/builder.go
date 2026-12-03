@@ -257,6 +257,8 @@ type builder struct {
 
 	// boundsMoves is passMergeBoundsChecksOpt's scratch.
 	boundsMoves []*Instruction
+	// guardStubs is passGuardBoundsChecksOpt's: the block it made for a block's branch, by the block's ID.
+	guardStubs []*basicBlock
 	// replayCopies and replayTails are passReplayBoundsChecksOpt's scratch: the values its copy in
 	// progress stands for, and the last block of those each block it widened in became.
 	replayCopies []replayCopy
