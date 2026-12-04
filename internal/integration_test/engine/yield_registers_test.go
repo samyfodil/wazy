@@ -30,10 +30,9 @@ const (
 // TestYieldPreservesRegisters runs code with every register live across a
 // preemption check that keeps yielding: a loop's check, and the entry check of a
 // recursive function. A check yields through a trampoline that has to give every
-// register back as it found it, so one it misses changes the result. Collections
-// make the checks yield: each stops the world, which compiled code holds up until
-// it yields, so one that completes while a single call runs proves the call
-// yielded.
+// register back as it found it, so one it misses changes the result. Stops of
+// the world make the checks yield: compiled code holds one up until it yields,
+// so one that completes while a single call runs proves the call yielded.
 func TestYieldPreservesRegisters(t *testing.T) {
 	if !platform.CompilerSupported() {
 		t.Skip()
@@ -62,33 +61,38 @@ func TestYieldPreservesRegisters(t *testing.T) {
 	}
 }
 
-// callYielding runs call while another goroutine forces collections, until one
-// completes while call runs: each stops the world, which compiled code holds up
-// until it yields, so that call yielded. A loaded machine can leave the
-// collecting goroutine unscheduled for a whole call, so it tries a few times.
+// callYielding runs call while another goroutine stops the world and collects,
+// until a stop completes while call runs: compiled code holds a stop up until
+// it yields, so that call yielded. The stops that count are ReadMemStats',
+// which take as long whatever the heap holds: a collection of a large heap,
+// which earlier tests can leave, can outlast the whole call. A loaded machine
+// can leave the goroutine unscheduled for a whole call, so it tries a few
+// times.
 func callYielding(t *testing.T, call func()) {
 	for attempt := 0; ; attempt++ {
-		done, collections := make(chan struct{}), make(chan int)
+		done, stops := make(chan struct{}), make(chan int)
 		go func() {
 			n := 0
+			var stats runtime.MemStats
 			for {
-				runtime.GC()
+				runtime.ReadMemStats(&stats)
 				select {
 				case <-done:
-					collections <- n
+					stops <- n
 					return
 				default:
 					n++
 				}
+				runtime.GC()
 			}
 		}()
 		call()
 		close(done)
-		if n := <-collections; n > 0 {
-			t.Logf("%d collections during the call", n)
+		if n := <-stops; n > 0 {
+			t.Logf("%d stops of the world during the call", n)
 			return
 		}
-		require.True(t, attempt < 20, "no collection completed during a call, so none yielded")
+		require.True(t, attempt < 20, "no stop of the world completed during a call, so none yielded")
 	}
 }
 
