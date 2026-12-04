@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+	"weak"
 
 	"github.com/samyfodil/wazy/api"
 	"github.com/samyfodil/wazy/internal/engine/native/backend"
@@ -37,9 +38,10 @@ type (
 		wazyVersion     string
 		fileCache       filecache.Cache
 		compiledModules map[wasm.ModuleID]*compiledModuleWithCount
-		// sortedCompiledModules is a list of compiled modules sorted by the initial address of the executable.
-		sortedCompiledModules []*compiledModule
-		mux                   sync.RWMutex
+		// codeRanges is where the code of every compiled module is mapped, sorted by start address and
+		// guarded by mux. See codeRange.
+		codeRanges []codeRange
+		mux        sync.RWMutex
 		// sharedFunctions is compiled functions shared by all modules.
 		sharedFunctions *sharedFunctions
 		// setFinalizer defaults to runtime.SetFinalizer, but overridable for tests.
@@ -65,8 +67,16 @@ type (
 		// tierClosed is set by Close, after which nothing is queued; tierWG waits for the worker.
 		tierClosed bool
 		tierWG     sync.WaitGroup
-		// tierFuncs is the optimized code of every compiled module, by address, guarded by mux.
-		tierFuncs []*tierFunc
+	}
+
+	// codeRange is a stretch of a compiled module's code, its executable or a segment of its optimized
+	// code. It holds the module weakly: the code stays mapped for as long as the module is reachable (see
+	// executablesFinalizer), and stays findable by address for exactly as long, whether or not the module
+	// has been deleted from the engine. A frame of its code can be on a stack long after that: an importer
+	// still calls it, or an instance runs while its CompiledModule is closed.
+	codeRange struct {
+		start, end uintptr
+		cm         weak.Pointer[compiledModule]
 	}
 
 	sharedFunctions struct {
@@ -397,10 +407,7 @@ func (cm *compiledModule) mapUnmapped(u *unmappedCode) error {
 	defer e.mux.Unlock()
 	cm.segment, cm.executable, cm.entryPreambles, cm.entryPreamblesPtrs, cm.unmapped = segment, executable, preambles, ptrs, nil
 	rebaseEhTables(cm)
-	// A module deleted since it was looked up is no longer the engine's to find by address.
-	if c, ok := e.compiledModules[cm.module.ID]; ok && c.compiledModule == cm {
-		e.addCompiledModuleToSortedList(cm)
-	}
+	e.addCodeRange(executable, cm)
 	return nil
 }
 
@@ -1064,7 +1071,6 @@ func (e *engine) Close() (err error) {
 	e.stopTiering()
 	e.mux.Lock()
 	defer e.mux.Unlock()
-	e.sortedCompiledModules = nil
 	e.compiledModules = nil
 	e.sharedFunctions = nil
 	return nil
@@ -1089,64 +1095,29 @@ func (e *engine) DeleteCompiledModule(m *wasm.Module) {
 	if cm.refCount > 0 {
 		return
 	}
-	if len(cm.executable) > 0 {
-		e.deleteCompiledModuleFromSortedList(cm.compiledModule)
-	}
-	e.closeTier(cm.compiledModule)
+	cm.closeTier()
 	delete(e.compiledModules, m.ID)
 }
 
-func (e *engine) addCompiledModuleToSortedList(cm *compiledModule) {
-	ptr := uintptr(unsafe.Pointer(&cm.executable[0]))
-
-	index := sort.Search(len(e.sortedCompiledModules), func(i int) bool {
-		return uintptr(unsafe.Pointer(&e.sortedCompiledModules[i].executable[0])) >= ptr
-	})
-	e.sortedCompiledModules = append(e.sortedCompiledModules, nil)
-	copy(e.sortedCompiledModules[index+1:], e.sortedCompiledModules[index:])
-	e.sortedCompiledModules[index] = cm
+// addCodeRange makes code, which cm's code is mapped at, findable by address. Ranges whose module has
+// been collected go first: their code is unmapped, and a new mapping may reuse its addresses. The engine's
+// mux is held.
+func (e *engine) addCodeRange(code []byte, cm *compiledModule) {
+	e.codeRanges = slices.DeleteFunc(e.codeRanges, func(r codeRange) bool { return r.cm.Value() == nil })
+	start := uintptr(unsafe.Pointer(&code[0]))
+	i := sort.Search(len(e.codeRanges), func(i int) bool { return e.codeRanges[i].start > start })
+	e.codeRanges = slices.Insert(e.codeRanges, i, codeRange{start: start, end: start + uintptr(len(code)), cm: weak.Make(cm)})
 }
 
-func (e *engine) deleteCompiledModuleFromSortedList(cm *compiledModule) {
-	ptr := uintptr(unsafe.Pointer(&cm.executable[0]))
-
-	index := sort.Search(len(e.sortedCompiledModules), func(i int) bool {
-		return uintptr(unsafe.Pointer(&e.sortedCompiledModules[i].executable[0])) >= ptr
-	})
-	if index >= len(e.sortedCompiledModules) {
-		return
-	}
-	copy(e.sortedCompiledModules[index:], e.sortedCompiledModules[index+1:])
-	e.sortedCompiledModules = e.sortedCompiledModules[:len(e.sortedCompiledModules)-1]
-}
-
+// compiledModuleOfAddr returns the compiled module whose code holds addr, or nil.
 func (e *engine) compiledModuleOfAddr(addr uintptr) *compiledModule {
 	e.mux.RLock()
 	defer e.mux.RUnlock()
-
-	index := sort.Search(len(e.sortedCompiledModules), func(i int) bool {
-		return uintptr(unsafe.Pointer(&e.sortedCompiledModules[i].executable[0])) > addr
-	})
-	index -= 1
-	if index < 0 {
-		if f := findTierFunc(e.tierFuncs, addr); f != nil {
-			return f.cm
-		}
+	i := sort.Search(len(e.codeRanges), func(i int) bool { return e.codeRanges[i].start > addr }) - 1
+	if i < 0 || addr >= e.codeRanges[i].end {
 		return nil
 	}
-	candidate := e.sortedCompiledModules[index]
-	if checkAddrInBytes(addr, candidate.executable) {
-		// If a module is already deleted, the found module may have been wrong.
-		return candidate
-	}
-	if f := findTierFunc(e.tierFuncs, addr); f != nil {
-		return f.cm
-	}
-	return nil
-}
-
-func checkAddrInBytes(addr uintptr, b []byte) bool {
-	return uintptr(unsafe.Pointer(&b[0])) <= addr && addr <= uintptr(unsafe.Pointer(&b[len(b)-1]))
+	return e.codeRanges[i].cm.Value()
 }
 
 // NewModuleEngine implements wasm.Engine.
