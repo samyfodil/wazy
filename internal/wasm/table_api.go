@@ -21,6 +21,7 @@ func (m *ModuleInstance) ExportedTable(name string) api.Table {
 		externs:   isRefSubtypeOf(elem, RefTypeExternref, types),
 		anyExtern: isRefSubtypeOf(RefTypeExternref, elem.AsNullable(), types),
 		funcs:     isRefSubtypeOf(elem, RefTypeFuncref, types),
+		anyFunc:   isRefSubtypeOf(RefTypeFuncref, elem.AsNullable(), types),
 		nullable:  elem.IsNullable(),
 	}
 }
@@ -50,8 +51,10 @@ type exportedTable struct {
 	// externs is whether every entry is an externref, which Get may return. anyExtern is whether the table can
 	// hold any externref, which Set and Grow may store: not so for (ref null noextern), whose entries are all null.
 	externs, anyExtern bool
-	// funcs is whether every entry is a function reference, which Function may look up.
-	funcs bool
+	// funcs is whether every entry is a function reference, which Function may look up. anyFunc is whether
+	// the table can hold any function, which SetFunction may store: not so for (ref null nofunc), whose
+	// entries are all null, or for a concrete type, which holds only its subtypes.
+	funcs, anyFunc bool
 	// nullable is whether an entry may be null.
 	nullable bool
 }
@@ -109,9 +112,11 @@ func (e *exportedTable) SetFunction(index uint32, f api.Function) bool {
 	if m == nil || m.s != e.m.s {
 		return false
 	}
-	if elem := e.m.tableType(e.idx); elem.IsConcreteRef() &&
-		!e.m.TypeIDIsSubtypeOf(e.m.Engine.TypeIDOfReference(ref), e.m.TypeIDs[elem.TypeIndex()]) {
-		return false
+	if !e.anyFunc {
+		if elem := e.m.tableType(e.idx); !elem.IsConcreteRef() ||
+			!e.m.TypeIDIsSubtypeOf(e.m.Engine.TypeIDOfReference(ref), e.m.TypeIDs[elem.TypeIndex()]) {
+			return false
+		}
 	}
 	if JoinRefGroups(m, e.m) != nil {
 		return false

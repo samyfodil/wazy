@@ -107,6 +107,15 @@ func TestTableSetFunction(t *testing.T) {
 				require.Equal(t, "mul", typed.Function(0).Definition().ExportNames()[0])
 			})
 
+			t.Run("a nofunc table takes no function", func(t *testing.T) {
+				none := mod.ExportedTable("none")
+				require.False(t, none.SetFunction(0, neg))
+				require.Nil(t, none.Function(0))
+				_, err := mod.ExportedFunction("call_none").Call(ctx, 1, 2)
+				require.ErrorIs(t, err, wasmruntime.ErrRuntimeNullReference)
+				require.True(t, none.SetFunction(0, nil))
+			})
+
 			t.Run("nil clears", func(t *testing.T) {
 				require.True(t, funcs.SetFunction(0, nil))
 				require.Nil(t, funcs.Function(0))
