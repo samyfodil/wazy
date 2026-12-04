@@ -82,8 +82,8 @@ func (m *ModuleInstance) ensureResourcesClosed(ctx context.Context) (err error) 
 			// only if no importer is still live -- otherwise the LAST importer's
 			// Close recycles it (the importer branch below). The claim (take the
 			// slice, set released) happens under Mux so exactly one close pools it.
-			// expBuffer (custom allocator) is owner-only and freed unconditionally,
-			// exactly as before; poolable is false for it and for shared memories.
+			// expBuffer (custom allocator) is freed the same way, once nothing holds
+			// it; poolable is false for it and for shared memories.
 			poolAuditRelease(mem, m)
 			mem.Mux.Lock()
 			mem.ownerClosed = true
@@ -97,7 +97,7 @@ func (m *ModuleInstance) ensureResourcesClosed(ctx context.Context) (err error) 
 			// actually lands in the pool.
 			var free api.LinearMemory
 			var deferred bool
-			if mem.expBuffer != nil || (mem.poolable && mem.importers == 0) {
+			if mem.importers == 0 && (mem.expBuffer != nil || mem.poolable) {
 				// Take the slice BEFORE the claim: byteSize reports 0 once
 				// released is set, so claiming first would pool an empty one.
 				candidate := mem.allocatedBuffer()[:mem.byteSize()]
@@ -138,37 +138,17 @@ func (m *ModuleInstance) ensureResourcesClosed(ctx context.Context) (err error) 
 				putPooledMemoryBuffer(recycle)
 			}
 		} else {
-			// Importer close (mem != nil and we are not the owner => this module
-			// imported the memory and incremented importers in resolveImports).
-			// Drop our reference; if we were the LAST importer and the owner has
-			// already closed, it deferred recycling to us -- pool Buffer now
-			// (claim under Mux, single-shot via the Buffer != nil guard). We never
-			// touch expBuffer/shared memories (poolable == false).
+			// Importer close: this module imported the memory and incremented importers in
+			// resolveImports. Drop that; the last holder after the owner's close releases it.
 			poolAuditRelease(mem, m)
 			mem.Mux.Lock()
 			if mem.importers > 0 {
 				mem.importers--
 			}
-			var recycle []byte
-			var deferred bool
-			if mem.ownerClosed && mem.importers == 0 && mem.poolable {
-				// Slice first, claim second -- see the owner branch above.
-				candidate := mem.allocatedBuffer()[:mem.byteSize()]
-				if !mem.released.Swap(true) {
-					recycle = candidate
-					poolAuditPut(mem)
-					if mem.anyCallInFlightLocked() {
-						// Whole backing; see the owner branch above.
-						mem.pendingRelease.recycle = mem.allocatedBuffer()
-						recycle, deferred = nil, true
-					}
-				}
-			}
+			last := mem.lastHolderGoneLocked()
 			mem.Mux.Unlock()
-			if deferred {
-				mem.exitAfterRelease()
-			} else if recycle != nil {
-				putPooledMemoryBuffer(recycle)
+			if last {
+				mem.releaseAfterLastHolder()
 			}
 		}
 	}
@@ -181,14 +161,15 @@ func (m *ModuleInstance) ensureResourcesClosed(ctx context.Context) (err error) 
 		if mem.importers > 0 {
 			mem.importers--
 		}
-		last := mem.ownerClosed && mem.importers == 0 && mem.poolable
+		last := mem.lastHolderGoneLocked()
 		mem.Mux.Unlock()
 		poolAuditRelease(mem, m)
 		if last {
 			mem.releaseAfterLastHolder()
 		}
 	}
-	m.heldMemories = nil
+
+	m.leaveRefGroup()
 
 	if m.CodeCloser != nil {
 		if e := m.CodeCloser.Close(ctx); err == nil {

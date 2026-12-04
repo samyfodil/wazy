@@ -128,6 +128,12 @@ type (
 		// module is alive, and releases them on Close. See holdMemoriesOf.
 		heldMemories []*MemoryInstance
 
+		// refGroup is the group of modules this one can hold references to functions with, nil until it
+		// imports something that carries them. refLinks are those it imported from while instantiating,
+		// for instantiate to join. See refGroup.
+		refGroup *refGroup
+		refLinks []*ModuleInstance
+
 		// slotMux guards the CallSlots this module hands its callEngines: how many registered their own,
 		// and the chunk the rest come from. See CallSlotFor.
 		slotMux     sync.Mutex
@@ -500,6 +506,19 @@ func (s *Store) instantiate(
 	if err = m.buildMemory(module, allocator, s); err != nil {
 		return nil, err
 	}
+	// Before anything that can run the module's code or store references to it: element segments, data
+	// segments and the start function.
+	if len(m.refLinks) > 0 {
+		joined := m // a failing return sets m to nil
+		defer func() {
+			if err != nil {
+				joined.leaveRefGroup()
+			}
+		}()
+		if err = m.joinRefLinks(); err != nil {
+			return nil, err
+		}
+	}
 	m.Exports = module.Exports
 	// ExportSection, not the Exports map: same entries, but a linear scan of a slice
 	// rather than a hashed bucket walk per instantiate.
@@ -743,6 +762,15 @@ func (m *ModuleInstance) resolveImports(ctx context.Context, module *Module) (er
 					return
 				}
 				m.Tags[i.IndexPerType] = importedTag
+			}
+		}
+		// Once every import resolved: a reference crosses only through one that did.
+		for _, i := range imports {
+			if carriesReferences(module, i) {
+				if src := importedModule.Source; src == nil || !src.IsHostModule {
+					m.refLinks = append(m.refLinks, importedModule)
+				}
+				break
 			}
 		}
 	}
