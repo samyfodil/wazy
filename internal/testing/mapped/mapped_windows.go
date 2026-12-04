@@ -1,6 +1,8 @@
 package mapped
 
 import (
+	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -24,27 +26,40 @@ func mappedFiles(testing.TB) ([]string, bool) {
 		n, _, _ := procGetMappedFileName.Call(uintptr(windows.CurrentProcess()), info.BaseAddress,
 			uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 		if n > 0 {
-			files = append(files, deviceRelative(windows.UTF16ToString(buf[:n])))
+			files = append(files, drivePath(windows.UTF16ToString(buf[:n])))
 		}
 	}
 	return files, true
 }
 
-// deviceRelative turns \Device\HarddiskVolumeN\rest into \rest, which compares
-// equal to a path with its drive removed.
-func deviceRelative(p string) string {
-	const prefix = `\Device\`
-	if len(p) <= len(prefix) || p[:len(prefix)] != prefix {
-		return p
-	}
-	rest := p[len(prefix):]
-	for i := 0; i < len(rest); i++ {
-		if rest[i] == '\\' {
-			return rest[i:]
+// drivePath turns \Device\HarddiskVolumeN\rest into C:\rest. Dropping the
+// device alone is not enough: GetLongPathName resolves a path with no drive
+// against the current one, which need not be the file's.
+func drivePath(p string) string {
+	for drive, device := range driveDevices() {
+		if rest, ok := strings.CutPrefix(p, device); ok && strings.HasPrefix(rest, `\`) {
+			return drive + rest
 		}
 	}
 	return p
 }
+
+var driveDevices = sync.OnceValue(func() map[string]string {
+	devices := map[string]string{}
+	mask, _ := windows.GetLogicalDrives()
+	buf := make([]uint16, windows.MAX_PATH)
+	for i := range 26 {
+		if mask&(1<<i) == 0 {
+			continue
+		}
+		drive := string(rune('A'+i)) + ":"
+		name, _ := windows.UTF16PtrFromString(drive)
+		if n, err := windows.QueryDosDevice(name, &buf[0], uint32(len(buf))); err == nil && n > 0 {
+			devices[drive] = windows.UTF16ToString(buf[:n])
+		}
+	}
+	return devices
+})
 
 func longPath(p string) string {
 	u, err := windows.UTF16PtrFromString(p)
