@@ -113,6 +113,9 @@ func (e *exportedTable) SetFunction(index uint32, f api.Function) bool {
 		!e.m.TypeIDIsSubtypeOf(e.m.Engine.TypeIDOfReference(ref), e.m.TypeIDs[elem.TypeIndex()]) {
 		return false
 	}
+	if JoinRefGroups(m, e.m) != nil {
+		return false
+	}
 	e.t.References[index] = ref
 	return true
 }
