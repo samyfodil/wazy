@@ -145,7 +145,6 @@ func (m *ModuleInstance) ensureResourcesClosed(ctx context.Context) (err error) 
 			if mem.importers > 0 {
 				mem.importers--
 			}
-			mem.removeImportsLocked(m.Engine)
 			last := mem.lastHolderGoneLocked()
 			mem.Mux.Unlock()
 			if last {

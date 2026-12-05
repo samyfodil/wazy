@@ -128,10 +128,10 @@ type MemoryInstance struct {
 	importers   int
 	ownerClosed bool
 
-	// importedBy are the engines of the modules that import this memory, each with the memory's index
-	// there: an engine may keep its base and length where its code reads them, as the owner's does, so a
-	// grow tells them too. While there are any, nativeGrowCap is zero, so that the owner's code, which
-	// writes only its own copy, leaves every grow to Grow. Guarded by Mux.
+	// importedBy are the modules that import this memory, each with the memory's index there: an engine
+	// may keep its base and length where its code reads them, as the owner's does, so a grow tells them
+	// too. While there are any, nativeGrowCap is zero, so that the owner's code, which writes only its own
+	// copy, leaves every grow to Grow. Guarded by Mux.
 	importedBy []memoryImport
 
 	// poolable is set once at construction: true exactly for a plain
@@ -915,38 +915,46 @@ func (m *MemoryInstance) Grow64(delta uint64) (result uint64, ok bool) {
 	return currentPages, true
 }
 
+// A memoryImport is a module that imports the memory as its index-th. It is weak: the module's code can
+// still run after it closes, through a reference another module holds, so the module is told of every grow
+// for as long as it is reachable, and forgotten once it is collected.
 type memoryImport struct {
-	engine ModuleEngine
+	module weak.Pointer[ModuleInstance]
 	index  Index
 }
 
-// importsGrown tells the engines of the modules that import this memory that it grew. A shared memory's
-// Grow already holds Mux.
+// importsGrown tells the modules that import this memory that it grew, and forgets those collected. A shared
+// memory's Grow already holds Mux.
 func (m *MemoryInstance) importsGrown() {
 	if !m.Shared {
 		m.Mux.Lock()
 		defer m.Mux.Unlock()
 	}
-	if len(m.importedBy) > 0 {
-		m.nativeGrowCap = 0
+	if len(m.importedBy) == 0 {
+		return
 	}
-	for _, imp := range m.importedBy {
-		imp.engine.MemoryGrown(imp.index)
-	}
-}
-
-// addImportLocked records that engine imports this memory as its index-th. The caller holds Mux.
-func (m *MemoryInstance) addImportLocked(engine ModuleEngine, index Index) {
-	m.importedBy = append(m.importedBy, memoryImport{engine: engine, index: index})
-	m.nativeGrowCap = 0
-}
-
-// removeImportsLocked forgets every import of this memory by engine. The caller holds Mux.
-func (m *MemoryInstance) removeImportsLocked(engine ModuleEngine) {
-	m.importedBy = slices.DeleteFunc(m.importedBy, func(imp memoryImport) bool { return imp.engine == engine })
+	m.importedBy = slices.DeleteFunc(m.importedBy, func(imp memoryImport) bool {
+		im := imp.module.Value()
+		if im != nil {
+			im.Engine.MemoryGrown(imp.index)
+		}
+		return im == nil
+	})
 	if len(m.importedBy) == 0 {
 		m.nativeGrowCap = uint64(len(m.backing))
+	} else {
+		m.nativeGrowCap = 0
 	}
+}
+
+// addImportLocked records that module imports this memory as its index-th, forgetting those collected once
+// the record is full. The caller holds Mux.
+func (m *MemoryInstance) addImportLocked(module *ModuleInstance, index Index) {
+	if len(m.importedBy) == cap(m.importedBy) {
+		m.importedBy = slices.DeleteFunc(m.importedBy, func(imp memoryImport) bool { return imp.module.Value() == nil })
+	}
+	m.importedBy = append(m.importedBy, memoryImport{module: weak.Make(module), index: index})
+	m.nativeGrowCap = 0
 }
 
 // raiseCapHighWater records that an instance of this memory needed capPages of

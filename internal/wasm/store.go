@@ -726,10 +726,9 @@ func (m *ModuleInstance) resolveImports(ctx context.Context, module *Module) (er
 					importedMemory.importers++
 					poolAuditHold(importedMemory, m)
 					// Under Mux, so that a grow either comes before the engine reads the memory or tells it.
-					// An instantiation that fails later stays registered, as it stays counted: the functions
-					// it already put in a table another module calls through still read the memory.
+					// It stays registered while it is reachable, closed or not, as its code can still run.
 					m.Memories[i.IndexPerType] = importedMemory
-					importedMemory.addImportLocked(m.Engine, i.IndexPerType)
+					importedMemory.addImportLocked(m, i.IndexPerType)
 					m.Engine.ResolveImportedMemory(i.IndexPerType, imported.Index, importedModule.Engine)
 				}
 				importedMemory.Mux.Unlock()

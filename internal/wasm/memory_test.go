@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -1022,7 +1023,7 @@ func TestNewMemoryInstance_NativeGrowCap(t *testing.T) {
 
 // Every grow tells the engine of each module that imports the memory, by the memory's index there, and its
 // owner's code grows it in place only while nothing imports it: that code updates only the owner's copy of
-// the length. Closing an importer forgets it.
+// the length. A closed importer is still told, as its code can still run; a collected one is forgotten.
 func TestMemoryInstance_importedBy(t *testing.T) {
 	for _, shared := range []bool{false, true} {
 		owner, a, b := &mockModuleEngine{}, &mockModuleEngine{}, &mockModuleEngine{}
@@ -1043,7 +1044,7 @@ func TestMemoryInstance_importedBy(t *testing.T) {
 					m.Memories = append(m.Memories, mem)
 				}
 				mem.importers++
-				mem.addImportLocked(e, i)
+				mem.addImportLocked(m, i)
 			}
 			mem.Mux.Unlock()
 			return m
@@ -1061,19 +1062,43 @@ func TestMemoryInstance_importedBy(t *testing.T) {
 		require.Equal(t, []Index{1, 1}, b.grownIndexes)
 
 		require.NoError(t, ma.ensureResourcesClosed(context.Background()))
-		require.Equal(t, uint64(0), mem.nativeGrowCap)
 		_, ok = mem.Grow(1)
 		require.True(t, ok)
-		require.Equal(t, 4, len(a.grownIndexes))
+		require.Equal(t, uint64(0), mem.nativeGrowCap)
+		require.Equal(t, []Index{2, 0, 2, 0, 2, 0}, a.grownIndexes)
 		require.Equal(t, []Index{1, 1, 1}, b.grownIndexes)
 
-		require.NoError(t, mb.ensureResourcesClosed(context.Background()))
-		require.Equal(t, native(), mem.nativeGrowCap)
+		runtime.GC() // ma is unreachable now
 		_, ok = mem.Grow(1)
 		require.True(t, ok)
-		require.Equal(t, 3, len(b.grownIndexes))
-		require.Equal(t, 4, owner.memoryGrown)
+		require.Equal(t, uint64(0), mem.nativeGrowCap)
+		require.Equal(t, 6, len(a.grownIndexes))
+		require.Equal(t, []Index{1, 1, 1, 1}, b.grownIndexes)
+
+		require.NoError(t, mb.ensureResourcesClosed(context.Background()))
+		runtime.GC()
+		_, ok = mem.Grow(1)
+		require.True(t, ok)
+		require.Equal(t, native(), mem.nativeGrowCap)
+		require.Equal(t, 4, len(b.grownIndexes))
+		require.Equal(t, 0, len(mem.importedBy))
+		require.Equal(t, 5, owner.memoryGrown)
 	}
+}
+
+// Importers that come and go while the memory never grows are forgotten as they are collected, so the
+// record stays as long as the importers alive at once, not every one there ever was.
+func TestMemoryInstance_importedByForgetsCollectedImporters(t *testing.T) {
+	mem := NewMemoryInstance(&Memory{Min: 1, Cap: 1, Max: 1}, nil, &mockModuleEngine{}, uint64(MemoryLimitPages))
+	for i := range 1000 {
+		if i%100 == 0 {
+			runtime.GC()
+		}
+		mem.Mux.Lock()
+		mem.addImportLocked(&ModuleInstance{Engine: &mockModuleEngine{}}, 0)
+		mem.Mux.Unlock()
+	}
+	require.True(t, len(mem.importedBy) <= 256, "%d importers recorded", len(mem.importedBy))
 }
 
 func TestMemoryInstance_WaitNotifyOnce(t *testing.T) {
