@@ -14,7 +14,7 @@ import (
 // TestFarPreemptCheck runs a loop whose check's slow path is further away than
 // a tbnz, which arm64 checks with, can branch: ±32KB. Its body holds 64KB
 // of code it never runs, stores the compiler cannot fold away, so the loop is
-// cheap enough to yield many times while collections run, and each yield takes
+// cheap enough to yield many times while the world stops, and each yield takes
 // the far branch.
 func TestFarPreemptCheck(t *testing.T) {
 	if !platform.CompilerSupported() {
