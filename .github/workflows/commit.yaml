@@ -356,7 +356,7 @@ jobs:
       - name: Boot VM
         id: boot
         continue-on-error: true
-        uses: cross-platform-actions/action@v0.32.0
+        uses: cross-platform-actions/action@v1.8.0
         timeout-minutes: 8  # a boot takes about one
         with:
           operating_system: ${{ matrix.os.name }}
@@ -377,7 +377,7 @@ jobs:
 
       - name: Boot VM again
         if: steps.boot.outcome == 'failure'
-        uses: cross-platform-actions/action@v0.32.0
+        uses: cross-platform-actions/action@v1.8.0
         timeout-minutes: 8
         with:
           operating_system: ${{ matrix.os.name }}
@@ -389,7 +389,7 @@ jobs:
           run: ${{ matrix.os.name == 'openbsd' && 'sudo sed -i -e s/datasize-max=1536M/datasize-max=infinity/ -e s/datasize-cur=1536M/datasize-cur=infinity/ /etc/login.conf' || 'true' }}
 
       - name: Run built test binaries
-        uses: cross-platform-actions/action@v0.32.0
+        uses: cross-platform-actions/action@v1.8.0
         timeout-minutes: 20  # under 5 normally
         env:
           WAZYCLI: ./wazycli
