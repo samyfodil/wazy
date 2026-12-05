@@ -76,7 +76,7 @@ func TestEngine_mapCode(t *testing.T) {
 		require.True(t, ok)
 		require.Nil(t, cm.executable)
 		require.Nil(t, cm.entryPreamblesPtrs)
-		require.Equal(t, 0, len(e.sortedCompiledModules))
+		require.Equal(t, 0, len(e.codeRanges))
 		code := append([]byte(nil), cm.unmapped.executable...)
 		preambles := append([]byte(nil), cm.unmapped.preambles...)
 		offsets := cm.unmapped.preambleOffsets
@@ -100,11 +100,12 @@ func TestEngine_mapCode(t *testing.T) {
 		for i, ptr := range cm.entryPreamblesPtrs {
 			require.Equal(t, &cm.entryPreambles[offsets[i]], ptr)
 		}
-		require.Equal(t, []*compiledModule{cm}, e.sortedCompiledModules)
-		require.Equal(t, cm, e.compiledModuleOfAddr(uintptr(unsafe.Pointer(&cm.executable[len(code)-1]))))
+		last := uintptr(unsafe.Pointer(&cm.executable[len(code)-1]))
+		require.Equal(t, cm, e.compiledModuleOfAddr(last))
 
+		// Its instances can still run it, so it is still found by address.
 		e.DeleteCompiledModule(m)
-		require.Equal(t, 0, len(e.sortedCompiledModules))
+		require.Equal(t, cm, e.compiledModuleOfAddr(last))
 	})
 
 	t.Run("deleted before it maps", func(t *testing.T) {
@@ -116,7 +117,7 @@ func TestEngine_mapCode(t *testing.T) {
 		e.DeleteCompiledModule(m)
 		require.NoError(t, cm.mapCode())
 		require.NotNil(t, cm.executable)
-		require.Equal(t, 0, len(e.sortedCompiledModules))
+		require.Equal(t, cm, e.compiledModuleOfAddr(uintptr(unsafe.Pointer(&cm.executable[0]))))
 	})
 
 	t.Run("cached before anything maps", func(t *testing.T) {
@@ -140,7 +141,7 @@ func TestEngine_mapCode(t *testing.T) {
 		for i, off := range cm.unmapped.preambleOffsets {
 			require.Equal(t, &got.entryPreambles[off], got.entryPreamblesPtrs[i])
 		}
-		require.Equal(t, []*compiledModule{got}, e2.sortedCompiledModules)
+		require.Equal(t, got, e2.compiledModuleOfAddr(uintptr(unsafe.Pointer(&got.executable[0]))))
 	})
 
 	t.Run("a failed mapping is retried", func(t *testing.T) {
@@ -160,7 +161,7 @@ func TestEngine_mapCode(t *testing.T) {
 		require.NotNil(t, cm.unmapped)
 		require.Nil(t, cm.executable)
 		require.Equal(t, offsets, cm.sourceMap.executableOffsets)
-		require.Equal(t, 0, len(e.sortedCompiledModules))
+		require.Equal(t, 0, len(e.codeRanges))
 
 		// Compiling again finds the same module, and instantiating it maps it once memory is back.
 		mmapCodeSegment = platform.MmapCodeSegment
@@ -172,7 +173,7 @@ func TestEngine_mapCode(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, cm.unmapped)
 		require.Equal(t, code, cm.executable)
-		require.Equal(t, []*compiledModule{cm}, e.sortedCompiledModules)
+		require.Equal(t, cm, e.compiledModuleOfAddr(uintptr(unsafe.Pointer(&cm.executable[0]))))
 	})
 }
 
@@ -342,85 +343,42 @@ func TestEngine_CompileModule_alignment(t *testing.T) {
 	}
 }
 
-func TestEngine_sortedCompiledModules(t *testing.T) {
-	requireEqualExisting := func(t *testing.T, e *engine, expected []uintptr) {
-		actual := make([]uintptr, 0)
-		for _, cm := range e.sortedCompiledModules {
-			actual = append(actual, uintptr(unsafe.Pointer(&cm.executable[0])))
+func TestEngine_codeRanges(t *testing.T) {
+	var cms []*compiledModule
+	for range 4 {
+		cms = append(cms, &compiledModule{executables: &executables{executable: make([]byte, 100)}})
+	}
+	addr := func(cm *compiledModule) uintptr { return uintptr(unsafe.Pointer(&cm.executable[0])) }
+	sort.Slice(cms, func(i, j int) bool { return addr(cms[i]) < addr(cms[j]) })
+
+	e := &engine{}
+	for _, i := range []int{0, 3, 1, 2} {
+		e.addCodeRange(cms[i].executable, cms[i])
+	}
+	for i, r := range e.codeRanges {
+		require.Equal(t, addr(cms[i]), r.start)
+	}
+	require.Nil(t, e.compiledModuleOfAddr(0))
+	for _, cm := range cms {
+		for _, off := range []uintptr{0, 1, 50, 99} {
+			require.Equal(t, unsafe.Pointer(cm), unsafe.Pointer(e.compiledModuleOfAddr(addr(cm)+off)))
 		}
-		require.Equal(t, expected, actual)
 	}
 
-	var cms []struct {
-		cm   *compiledModule
-		addr uintptr
-	}
-	for i := 0; i < 4; i++ {
+	// A module nothing reaches any more is not found, and the next range added drops its own.
+	gone := func() uintptr {
 		cm := &compiledModule{executables: &executables{executable: make([]byte, 100)}}
-		cms = append(cms, struct {
-			cm   *compiledModule
-			addr uintptr
-		}{cm, uintptr(unsafe.Pointer(&cm.executables.executable[0]))})
-	}
-
-	sort.Slice(cms, func(i, j int) bool {
-		return cms[i].addr < cms[j].addr
-	})
-	cm1, addr1 := cms[0].cm, cms[0].addr
-	cm2, addr2 := cms[1].cm, cms[1].addr
-	cm3, addr3 := cms[2].cm, cms[2].addr
-	cm4, addr4 := cms[3].cm, cms[3].addr
-
-	t.Run("add", func(t *testing.T) {
-		e := &engine{}
-		e.addCompiledModuleToSortedList(cm1)
-		e.addCompiledModuleToSortedList(cm4)
-		e.addCompiledModuleToSortedList(cm2)
-		e.addCompiledModuleToSortedList(cm3)
-		requireEqualExisting(t, e, []uintptr{addr1, addr2, addr3, addr4})
-	})
-	t.Run("delete", func(t *testing.T) {
-		e := &engine{}
-		e.addCompiledModuleToSortedList(cm1)
-		e.addCompiledModuleToSortedList(cm4)
-		e.addCompiledModuleToSortedList(cm2)
-		e.addCompiledModuleToSortedList(cm3)
-		e.deleteCompiledModuleFromSortedList(cm4)
-		require.Equal(t, 3, len(e.sortedCompiledModules))
-		requireEqualExisting(t, e, []uintptr{addr1, addr2, addr3})
-		e.deleteCompiledModuleFromSortedList(cm2)
-		requireEqualExisting(t, e, []uintptr{addr1, addr3})
-		e.deleteCompiledModuleFromSortedList(cm1)
-		requireEqualExisting(t, e, []uintptr{addr3})
-		e.deleteCompiledModuleFromSortedList(cm3)
-		requireEqualExisting(t, e, []uintptr{})
-	})
-
-	t.Run("OfAddr", func(t *testing.T) {
-		e := &engine{}
-		e.addCompiledModuleToSortedList(cm1)
-		e.addCompiledModuleToSortedList(cm4)
-		e.addCompiledModuleToSortedList(cm2)
-		e.addCompiledModuleToSortedList(cm3)
-
-		require.Equal(t, nil, e.compiledModuleOfAddr(0))
-		require.Equal(t, unsafe.Pointer(cm1), unsafe.Pointer(e.compiledModuleOfAddr(addr1)))
-		require.Equal(t, unsafe.Pointer(cm1), unsafe.Pointer(e.compiledModuleOfAddr(addr1+10)))
-		require.Equal(t, unsafe.Pointer(cm2), unsafe.Pointer(e.compiledModuleOfAddr(addr2)))
-		require.Equal(t, unsafe.Pointer(cm2), unsafe.Pointer(e.compiledModuleOfAddr(addr2+50)))
-		require.Equal(t, unsafe.Pointer(cm3), unsafe.Pointer(e.compiledModuleOfAddr(addr3)))
-		require.Equal(t, unsafe.Pointer(cm3), unsafe.Pointer(e.compiledModuleOfAddr(addr3+1)))
-		require.Equal(t, unsafe.Pointer(cm3), unsafe.Pointer(e.compiledModuleOfAddr(addr3+2)))
-		require.Equal(t, unsafe.Pointer(cm4), unsafe.Pointer(e.compiledModuleOfAddr(addr4+1)))
-		require.Equal(t, unsafe.Pointer(cm4), unsafe.Pointer(e.compiledModuleOfAddr(addr4+10)))
-		e.deleteCompiledModuleFromSortedList(cm1)
-		require.Equal(t, nil, e.compiledModuleOfAddr(addr1))
-		require.Equal(t, nil, e.compiledModuleOfAddr(addr1+1))
-		require.Equal(t, nil, e.compiledModuleOfAddr(addr1+99))
-		e.deleteCompiledModuleFromSortedList(cm4)
-		require.Equal(t, nil, e.compiledModuleOfAddr(addr4))
-		require.Equal(t, nil, e.compiledModuleOfAddr(addr4+10))
-	})
+		e.addCodeRange(cm.executable, cm)
+		return addr(cm)
+	}()
+	require.Equal(t, 5, len(e.codeRanges))
+	runtime.GC()
+	require.Nil(t, e.compiledModuleOfAddr(gone))
+	fresh := &compiledModule{executables: &executables{executable: make([]byte, 100)}}
+	e.addCodeRange(fresh.executable, fresh)
+	require.Equal(t, 5, len(e.codeRanges))
+	require.Equal(t, unsafe.Pointer(fresh), unsafe.Pointer(e.compiledModuleOfAddr(addr(fresh))))
+	runtime.KeepAlive(cms)
 }
 
 func TestCompiledModule_functionIndexOf(t *testing.T) {
@@ -446,17 +404,6 @@ func TestCompiledModule_functionIndexOf(t *testing.T) {
 	require.Equal(t, wasm.Index(2), cm.functionIndexOf(executableAddr+1500))
 	require.Equal(t, wasm.Index(2), cm.functionIndexOf(executableAddr+1999))
 	require.Equal(t, wasm.Index(3), cm.functionIndexOf(executableAddr+2000))
-}
-
-func Test_checkAddrInBytes(t *testing.T) {
-	bytes := []byte{0, 1, 2, 3, 4, 5, 6, 7}
-	begin := uintptr(unsafe.Pointer(&bytes[0]))
-	end := uintptr(unsafe.Pointer(&bytes[len(bytes)-1]))
-
-	require.True(t, checkAddrInBytes(begin, bytes))
-	require.True(t, checkAddrInBytes(end, bytes))
-	require.False(t, checkAddrInBytes(begin-1, bytes))
-	require.False(t, checkAddrInBytes(end+1, bytes))
 }
 
 func TestEngine_WasmModulesShareCompiledModule(t *testing.T) {

@@ -354,7 +354,7 @@ func (c *callEngine) Call(ctx context.Context, params ...uint64) ([]uint64, erro
 }
 
 func (c *callEngine) addFrame(builder wasmdebug.ErrorBuilder, addr uintptr) (def api.FunctionDefinition, listener api.FunctionListener) {
-	if cm := c.compiledModuleOf(addr); cm != nil {
+	if cm := c.parent.parent.parent.compiledModuleOfAddr(addr); cm != nil {
 		index := cm.functionIndexOf(addr)
 		def = cm.module.FunctionDefinition(cm.module.ImportFunctionCount + index)
 		var sources []string
@@ -397,7 +397,7 @@ func withInlinedFrames(addrs []uintptr) []uintptr {
 // the innermost function's, then one of the function holding addr for each copy of its body around it.
 // Such a body is never compiled with listeners or source information.
 func (c *callEngine) addInlinedFrames(builder wasmdebug.ErrorBuilder, addr uintptr, ec nativeapi.ExitCode) {
-	cm := c.compiledModuleOf(addr)
+	cm := c.parent.parent.parent.compiledModuleOfAddr(addr)
 	if cm == nil {
 		return
 	}
@@ -409,33 +409,6 @@ func (c *callEngine) addInlinedFrames(builder wasmdebug.ErrorBuilder, addr uintp
 	for range ec >> nativeapi.InlinedFramesShift {
 		add(cm.functionIndexOf(addr))
 	}
-}
-
-// compiledModuleOf returns the compiled module whose code holds addr, or nil.
-func (c *callEngine) compiledModuleOf(addr uintptr) *compiledModule {
-	eng := c.parent.parent.parent
-	cm := eng.compiledModuleOfAddr(addr)
-	if cm == nil {
-		// This case, the module might have been closed and deleted from the engine.
-		// We fall back to searching the imported modules that can be referenced from this callEngine.
-
-		// First, we check itself.
-		if checkAddrInBytes(addr, c.parent.parent.executable) {
-			cm = c.parent.parent
-		} else {
-			// Otherwise, search all imported modules. TODO: maybe recursive, but not sure it's useful in practice.
-			p := c.parent
-			for i := range p.importedFunctions {
-				candidate := p.importedFunctions[i].me.parent
-				if checkAddrInBytes(addr, candidate.executable) {
-					cm = candidate
-					break
-				}
-			}
-		}
-	}
-
-	return cm
 }
 
 // yieldToGo is the body of the ExitCodeCheckModuleExitCode arm of the dispatch

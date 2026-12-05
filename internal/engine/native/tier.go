@@ -437,8 +437,8 @@ func (cm *compiledModule) mapTierCode(codes []tierCode, entries bool) ([]*tierFu
 	cm.executables.tierSegments = append(cm.executables.tierSegments, segment)
 	for _, tf := range tfs {
 		t.funcs = insertTierFunc(t.funcs, tf)
-		e.tierFuncs = insertTierFunc(e.tierFuncs, tf)
 	}
+	e.addCodeRange(segment, cm)
 	t.mu.Unlock()
 	e.mux.Unlock()
 	return tfs, true
@@ -517,9 +517,8 @@ func (cm *compiledModule) tierFuncOf(addr uintptr) *tierFunc {
 	return findTierFunc(t.funcs, addr)
 }
 
-// closeTier stops cm taking more optimized code, and forgets the code it has by address. The engine's
-// mux is held.
-func (e *engine) closeTier(cm *compiledModule) {
+// closeTier stops cm taking more optimized code.
+func (cm *compiledModule) closeTier() {
 	t := cm.tier
 	if t == nil {
 		return
@@ -527,5 +526,4 @@ func (e *engine) closeTier(cm *compiledModule) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.closed = true
-	e.tierFuncs = slices.DeleteFunc(e.tierFuncs, func(f *tierFunc) bool { return f.cm == cm })
 }

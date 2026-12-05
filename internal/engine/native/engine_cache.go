@@ -110,7 +110,7 @@ func (e *engine) addCompiledModuleToMemory(m *wasm.Module, cm *compiledModule) *
 	}
 	e.compiledModules[m.ID] = &compiledModuleWithCount{compiledModule: cm, refCount: 1}
 	if len(cm.executable) > 0 {
-		e.addCompiledModuleToSortedList(cm)
+		e.addCodeRange(cm.executable, cm)
 	}
 	return cm
 }
