@@ -380,6 +380,9 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		}
 	}
 	fail := func(err error) (*Instance, error) {
+		// A start function may have left guest threads parked. They unwind
+		// through the core modules, so they go first, as in Close.
+		in.reapParkedGoroutines()
 		closeAll()
 		return nil, err
 	}
