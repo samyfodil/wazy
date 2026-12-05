@@ -1,4 +1,4 @@
-//go:build unix && !darwin
+//go:build unix
 
 package platform
 
@@ -15,11 +15,20 @@ func mapCodeSegmentFromFile(f *os.File, offset int64, size int) (code []byte, er
 	}
 	// MAP_PRIVATE without PROT_WRITE: the pages are never written, so they
 	// stay shared with the page cache, and with every other process mapping
-	// the same entry.
+	// the same entry. The mapping is made read-only and then executable
+	// because macOS refuses PROT_EXEC on a file mapping outright, but allows
+	// the mprotect.
 	if cerr := rc.Control(func(fd uintptr) {
-		code, err = unix.Mmap(int(fd), offset, size, unix.PROT_READ|unix.PROT_EXEC, unix.MAP_PRIVATE)
+		code, err = unix.Mmap(int(fd), offset, size, unix.PROT_READ, unix.MAP_PRIVATE)
 	}); cerr != nil {
 		return nil, cerr
 	}
-	return code, err
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Mprotect(code, unix.PROT_READ|unix.PROT_EXEC); err != nil {
+		_ = unix.Munmap(code)
+		return nil, err
+	}
+	return code, nil
 }

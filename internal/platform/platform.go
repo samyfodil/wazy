@@ -65,7 +65,8 @@ func MmapCodeSegment(size int) ([]byte, error) {
 }
 
 // CodeFileAlignment is the alignment MapCodeSegmentFromFile needs of a file
-// offset: a multiple of the page size on every platform wazy runs on.
+// offset: a multiple of the page size on every platform wazy runs on, and of
+// the 64 KiB allocation granularity Windows requires of a view.
 const CodeFileAlignment = 64 << 10
 
 // MapCodeSegmentFromFile maps size bytes of f, starting at offset, as
@@ -79,8 +80,9 @@ const CodeFileAlignment = 64 << 10
 // or rewritten in place. Release it with MunmapCodeSegment.
 //
 // This fails, and the caller must copy the code instead, where a file can't
-// be mapped executable: a noexec mount, or macOS, Windows and platforms
-// without mmap (see mmap_file_unsupported.go).
+// be mapped executable: a noexec mount, a platform without mmap, or, on
+// Windows, a build with Go before 1.27 or a volume without POSIX deletes (see
+// mmap_file_unsupported.go and mmap_file_windows.go).
 func MapCodeSegmentFromFile(f *os.File, offset int64, size int) ([]byte, error) {
 	if size == 0 {
 		panic("BUG: MapCodeSegmentFromFile with zero length")

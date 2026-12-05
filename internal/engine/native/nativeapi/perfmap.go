@@ -91,6 +91,27 @@ func (f *Perfmap) ClearFunction(index int) {
 	f.entries = kept
 }
 
+// Entries are entries taken from a Perfmap for code that is not at its address yet: see Take.
+type Entries []entry
+
+// Take removes the entries not yet flushed and returns them, for code compiled apart from a module's
+// executable, whose address is known only once it is mapped: see WriteAt. Perfmap must be locked from
+// the compile to Take, as until Flush.
+func (f *Perfmap) Take() Entries {
+	f.entriesMux.Lock()
+	defer f.entriesMux.Unlock()
+	es := Entries(append([]entry(nil), f.entries...))
+	f.entries = f.entries[:0]
+	return es
+}
+
+// WriteAt writes entries Take returned for one function's code, now at addr.
+func (f *Perfmap) WriteAt(es Entries, addr uintptr) {
+	for _, e := range es {
+		f.AddEntry(addr+uintptr(e.offset), e.size, e.name)
+	}
+}
+
 // AddEntry writes a perfmap entry directly into the perfmap file, not using the entries.
 func (f *Perfmap) AddEntry(addr uintptr, size uint64, name string) {
 	_, err := f.fh.WriteString(fmt.Sprintf("%x %s %s\n",
