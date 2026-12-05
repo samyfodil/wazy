@@ -5235,14 +5235,20 @@ func (c *Compiler) sharesAddress(disp uint64) bool {
 }
 
 // wrap returns x wrapped to 32 bits, reusing an earlier wrap of x made in the current block or on its
-// linear path.
+// linear path. An extension from 32 bits keeps the low 32 bits of what it extends, so its wrap is that
+// value's: the value itself where it is an i32, and a wrap of it where it is the i64 of i64.extend32_s.
 func (c *Compiler) wrap(x ssa.Value) ssa.Value {
 	builder := c.ssaBuilder
-	if def := builder.InstructionOfValue(x); def != nil {
-		if op := def.Opcode(); op == ssa.OpcodeUExtend || op == ssa.OpcodeSExtend {
-			if from, _, _ := def.ExtendData(); from == 32 {
-				return def.Arg()
-			}
+	for {
+		def := builder.InstructionOfValue(x)
+		if def == nil || def.Opcode() != ssa.OpcodeUExtend && def.Opcode() != ssa.OpcodeSExtend {
+			break
+		}
+		if from, _, _ := def.ExtendData(); from != 32 {
+			break
+		}
+		if x = def.Arg(); x.Type() == ssa.TypeI32 {
+			return x
 		}
 	}
 	id, blk := x.ID(), builder.CurrentBlock().ID()

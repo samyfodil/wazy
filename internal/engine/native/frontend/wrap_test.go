@@ -38,13 +38,17 @@ func TestCompiler_wrapReused(t *testing.T) {
 }
 
 // A wrap of an extension from 32 bits is the value extended: an i32 widened and narrowed again, as an
-// address is, needs neither a second truncation nor a zero-extension after it.
+// address is, needs neither a second truncation nor a zero-extension after it. The operand of
+// i64.extend32_s is an i64, so the wrap of that extension is the wrap of the operand, the parameter v2.
 func TestCompiler_wrapOfExtend(t *testing.T) {
-	for _, ext := range []byte{wasm.OpcodeI64ExtendI32U, wasm.OpcodeI64ExtendI32S} {
-		body := []byte{
-			wasm.OpcodeLocalGet, 0, wasm.OpcodeI32WrapI64, ext, wasm.OpcodeI32WrapI64,
-			wasm.OpcodeI64Load, 3, 0, wasm.OpcodeDrop, wasm.OpcodeEnd,
-		}
+	for _, ext := range [][]byte{
+		{wasm.OpcodeI32WrapI64, wasm.OpcodeI64ExtendI32U},
+		{wasm.OpcodeI32WrapI64, wasm.OpcodeI64ExtendI32S},
+		{wasm.OpcodeI64Extend32S},
+		{wasm.OpcodeI64Extend32S, wasm.OpcodeI64Extend32S},
+	} {
+		body := append(append([]byte{wasm.OpcodeLocalGet, 0}, ext...),
+			wasm.OpcodeI32WrapI64, wasm.OpcodeI64Load, 3, 0, wasm.OpcodeDrop, wasm.OpcodeEnd)
 		m := &wasm.Module{
 			TypeSection:     []wasm.FunctionType{{Params: []wasm.ValueType{wasm.ValueTypeI64}, ParamNumInUint64: 1}},
 			MemorySection:   []wasm.Memory{{Min: 1, Max: 1}},
@@ -58,6 +62,7 @@ func TestCompiler_wrapOfExtend(t *testing.T) {
 		fc.LowerToSSA()
 		text := fc.formatBuilder()
 		require.Equal(t, 1, strings.Count(text, "= Ireduce "), text)
+		require.Equal(t, 1, strings.Count(text, "= Ireduce v2\n"), text)
 	}
 }
 
