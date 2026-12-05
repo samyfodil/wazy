@@ -355,7 +355,8 @@ func (cm *compiledModule) mapTierCode(codes []tierCode, entries bool) ([]*tierFu
 	module := cm.module
 	ats := make([]int, len(codes))
 	size, rels := 0, 0
-	// Bodies sit as in the executable: their JCC-erratum padding counts on it. The segment starts on a page.
+	// Bodies sit as in the executable: their JCC-erratum padding counts on it. The code starts on a multiple
+	// of 64 (see colorOffset).
 	align := functionAlignmentMask()
 	for k, c := range codes {
 		size = (size + align) &^ align
@@ -367,12 +368,14 @@ func (cm *compiledModule) mapTierCode(codes []tierCode, entries bool) ([]*tierFu
 	veneers := size
 	size += rels * tierVeneerSize
 
-	segment, err := platform.MmapCodeSegment(size)
+	off := colorOffset(size)
+	segment, err := platform.MmapCodeSegment(off + size)
 	if err != nil {
 		tierFailures.Add(int64(len(codes)))
 		return nil, false
 	}
-	base := uintptr(unsafe.Pointer(&segment[0]))
+	code := segment[off:]
+	base := uintptr(unsafe.Pointer(&code[0]))
 	importedFns := int(module.ImportFunctionCount)
 	var batch map[int]uintptr
 	if entries {
@@ -382,7 +385,7 @@ func (cm *compiledModule) mapTierCode(codes []tierCode, entries bool) ([]*tierFu
 		}
 	}
 	for k, c := range codes {
-		copy(segment[ats[k]:], c.body)
+		copy(code[ats[k]:], c.body)
 		if nativeapi.PerfMapEnabled {
 			nativeapi.PerfMap.WriteAt(c.perf, base+uintptr(ats[k]))
 		}
@@ -395,9 +398,9 @@ func (cm *compiledModule) mapTierCode(codes []tierCode, entries bool) ([]*tierFu
 			} else {
 				target = cm.tierCallTarget(callee)
 			}
-			if !tierPatchCall(segment[at:], base+uintptr(at), target, r.IsTailCall) {
-				tierVeneer(segment[veneers:], target)
-				if !tierPatchCall(segment[at:], base+uintptr(at), base+uintptr(veneers), r.IsTailCall) {
+			if !tierPatchCall(code[at:], base+uintptr(at), target, r.IsTailCall) {
+				tierVeneer(code[veneers:], target)
+				if !tierPatchCall(code[at:], base+uintptr(at), base+uintptr(veneers), r.IsTailCall) {
 					panic("BUG: a tier segment's veneer is out of its calls' reach")
 				}
 				veneers += tierVeneerSize

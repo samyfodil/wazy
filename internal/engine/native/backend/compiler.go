@@ -166,9 +166,8 @@ type compiler struct {
 		cInst *ssa.Instruction
 		dst   regalloc.VReg
 	}
-	vRegSet         []bool
-	vRegIDs         []regalloc.VRegID
-	tempRegs        []regalloc.VReg
+	edgeReaders     []int32
+	pendingEdges    []int32
 	tmpVals         []ssa.Value
 	ssaTypeOfVRegID [] /* VRegID to */ ssa.Type
 	buf             []byte

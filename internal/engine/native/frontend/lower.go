@@ -247,6 +247,7 @@ func (c *Compiler) lowerBody(entryBlk ssa.BasicBlock) {
 	if c.needListener {
 		c.callListenerBefore()
 	}
+	c.loadMemories()
 
 	// Pushes the empty control frame which corresponds to the function return.
 	c.loweringState.ctrlPush(controlFrame{
@@ -684,11 +685,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 			builder.InsertInstruction(loadTableInstancePtr)
 			tableInstancePtr := loadTableInstancePtr.Return()
 
-			// Load the table's length.
-			loadTableLen := builder.AllocateInstruction().
-				AsLoad(tableInstancePtr, tableInstanceLenOffset, ssa.TypeI32).
-				Insert(builder)
-			tableLen := loadTableLen.Return()
+			tableLen := c.tableLen(tableIndex, tableInstancePtr)
 			if c.tableIsIndex64(tableIndex) {
 				// table.size on a 64-bit table yields an i64.
 				tableLen = builder.AllocateInstruction().AsUExtend(tableLen, 32, 64).Insert(builder).Return()
@@ -1185,9 +1182,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 		if state.unreachable {
 			break
 		}
-		x := state.pop()
-		wrap := builder.AllocateInstruction().AsIreduce(x, ssa.TypeI32).Insert(builder).Return()
-		state.push(wrap)
+		state.push(c.wrap(state.pop()))
 	case wasm.OpcodeGlobalGet:
 		index := c.readI32u()
 		if state.unreachable {
@@ -1709,6 +1704,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 			// If this is the end of Then block, we have to emit the empty Else block.
 			elseBlk := ctrl.blk
 			builder.SetCurrentBlock(elseBlk)
+			c.syncKnownSafeBounds()
 			c.insertJumpToBlock(ctrl.clonedArgs, followingBlk)
 		case controlFrameKindTryTableWithCatch:
 			// Finalize the pending EH entry's body block-ID range
@@ -4234,11 +4230,7 @@ func (c *Compiler) lowerAccessTableWithBoundsCheck(tableIndex uint32, elementOff
 	builder.InsertInstruction(loadTableInstancePtr)
 	tableInstancePtr := loadTableInstancePtr.Return()
 
-	// Load the table's length.
-	loadTableLen := builder.AllocateInstruction()
-	loadTableLen.AsLoad(tableInstancePtr, tableInstanceLenOffset, ssa.TypeI32)
-	builder.InsertInstruction(loadTableLen)
-	tableLen := loadTableLen.Return()
+	tableLen := c.tableLen(tableIndex, tableInstancePtr)
 
 	// A 64-bit table's index operand is i64, so the comparison has to happen at
 	// that width. A table never holds more than 2^32-1 entries whatever its
@@ -5242,6 +5234,36 @@ func (c *Compiler) sharesAddress(disp uint64) bool {
 	return c.sharesDisplacedAddress && disp != 0
 }
 
+// wrap returns x wrapped to 32 bits, reusing an earlier wrap of x made in the current block or on its
+// linear path. An extension from 32 bits keeps the low 32 bits of what it extends, so its wrap is that
+// value's: the value itself where it is an i32, and a wrap of it where it is the i64 of i64.extend32_s.
+func (c *Compiler) wrap(x ssa.Value) ssa.Value {
+	builder := c.ssaBuilder
+	for {
+		def := builder.InstructionOfValue(x)
+		if def == nil || def.Opcode() != ssa.OpcodeUExtend && def.Opcode() != ssa.OpcodeSExtend {
+			break
+		}
+		if from, _, _ := def.ExtendData(); from != 32 {
+			break
+		}
+		if x = def.Arg(); x.Type() == ssa.TypeI32 {
+			return x
+		}
+	}
+	id, blk := x.ID(), builder.CurrentBlock().ID()
+	if int(id) < len(c.wraps) {
+		if w := c.wraps[id]; w.gen == c.wrapGen && builder.OnLinearPath(w.blk) {
+			return w.v
+		}
+	} else {
+		c.wraps = append(c.wraps, make([]wrapOf, int(id)+1-len(c.wraps))...)
+	}
+	v := builder.AllocateInstruction().AsIreduce(x, ssa.TypeI32).Insert(builder).Return()
+	c.wraps[id] = wrapOf{gen: c.wrapGen, blk: blk, v: v}
+	return v
+}
+
 func (c *Compiler) memOpSetup(memIndex wasm.Index, baseAddr ssa.Value, constOffset, operationSizeInBytes uint64) (address ssa.Value) {
 	if c.memoryIsIndex64(memIndex) {
 		return c.memOpSetup64(memIndex, baseAddr, constOffset, operationSizeInBytes)
@@ -5980,6 +6002,26 @@ func (c *Compiler) reloadAfterCall() {
 	}
 }
 
+// loadMemories defines each imported memory's base and length where the body starts, past the listener,
+// which can grow a memory, for any block of the body to find: they are loaded again only where a call or
+// a memory.grow may have moved them (see reloadAfterCall), not in each block that reads them. A module's
+// own memory's stay loaded where they are read. Each is one load from the module context either way, so
+// the split is measured, not derived: a guest JIT's and an emulator's modules, which import their memory,
+// ran up to 10% slower with theirs loaded where read, while carrying a module's own memory's through
+// every merge cost esbuild 52% and age-keygen 68% more stack traffic. A shared memory's base never
+// moves, and its length is read each time.
+func (c *Compiler) loadMemories() {
+	if !c.needMemory {
+		return
+	}
+	for i := range min(int(c.m.ImportMemoryCount), len(c.memoryShared)) {
+		c.getMemoryBaseValue(wasm.Index(i), true)
+		if !c.memoryShared[i] {
+			c.getMemoryLenValue(wasm.Index(i), true)
+		}
+	}
+}
+
 // reloadAllMemories re-defines the cached base/length of every non-shared
 // memory. If a memory is shared, we don't need to reload its base and length
 // as the base will never change. (c.memoryShared is empty when the module has
@@ -6062,7 +6104,7 @@ func (c *Compiler) lowerLocalMemoryGrow(memIndex wasm.Index, pages ssa.Value) ss
 	// single constant-offset load off moduleCtxPtrValue reaches it directly --
 	// no need to chase ModuleInstance -> Memories slice data pointer -> element.
 	memoryInstance := builder.AllocateInstruction().
-		AsLoad(c.moduleCtxPtrValue, c.offset.LocalMemoryInstancePtrOffset(int(memIndex)).U32(), ssa.TypeI64).
+		AsLoad(c.moduleCtxPtrValue, c.offset.MemoryInstancePtrOffset(int(memIndex)).U32(), ssa.TypeI64).
 		Insert(builder).Return()
 	capacity := builder.AllocateInstruction().
 		AsLoad(memoryInstance, memoryInstanceNativeGrowCapOffset, ssa.TypeI64).
@@ -6157,8 +6199,6 @@ func (c *Compiler) getWasmGlobalValue(index wasm.Index, forceLoad bool) ssa.Valu
 	return v
 }
 
-var memoryInstanceBufOffset = wasm.MemoryInstanceBufferOffset()
-
 var memoryInstanceNativeGrowCapOffset, memoryInstanceSizeOffset = wasm.MemoryInstanceNativeGrowOffsets()
 
 func (c *Compiler) getMemoryBaseValue(memIndex wasm.Index, forceReload bool) ssa.Value {
@@ -6168,28 +6208,15 @@ func (c *Compiler) getMemoryBaseValue(memIndex wasm.Index, forceReload bool) ssa
 		if v := builder.FindValueInLinearPath(variable); v.Valid() {
 			return v
 		}
+		if memIndex < c.m.ImportMemoryCount {
+			return builder.MustFindValue(variable)
+		}
 	}
 
-	opaqueOffset := c.offset.MemoryOffset(int(memIndex))
-
-	var ret ssa.Value
-	if memIndex < c.m.ImportMemoryCount {
-		loadMemInstPtr := builder.AllocateInstruction()
-		loadMemInstPtr.AsLoad(c.moduleCtxPtrValue, opaqueOffset.U32(), ssa.TypeI64).MarkContextLoad()
-		builder.InsertInstruction(loadMemInstPtr)
-		memInstPtr := loadMemInstPtr.Return()
-
-		loadBufPtr := builder.AllocateInstruction()
-		loadBufPtr.AsLoad(memInstPtr, memoryInstanceBufOffset, ssa.TypeI64).MarkContextLoad()
-		builder.InsertInstruction(loadBufPtr)
-		ret = loadBufPtr.Return()
-	} else {
-		load := builder.AllocateInstruction()
-		load.AsLoad(c.moduleCtxPtrValue, opaqueOffset.U32(), ssa.TypeI64).MarkContextLoad()
-		builder.InsertInstruction(load)
-		ret = load.Return()
-	}
-
+	load := builder.AllocateInstruction()
+	load.AsLoad(c.moduleCtxPtrValue, c.offset.MemoryOffset(int(memIndex)).U32(), ssa.TypeI64).MarkContextLoad()
+	builder.InsertInstruction(load)
+	ret := load.Return()
 	builder.DefineVariableInCurrentBB(variable, ret)
 	return ret
 }
@@ -6202,45 +6229,26 @@ func (c *Compiler) getMemoryLenValue(memIndex wasm.Index, forceReload bool) ssa.
 		if v := builder.FindValueInLinearPath(variable); v.Valid() {
 			return v
 		}
+		if memIndex < c.m.ImportMemoryCount {
+			return builder.MustFindValue(variable)
+		}
 	}
 
-	opaqueOffset := c.offset.MemoryOffset(int(memIndex))
-
-	var ret ssa.Value
-	if memIndex < c.m.ImportMemoryCount {
-		loadMemInstPtr := builder.AllocateInstruction()
-		loadMemInstPtr.AsLoad(c.moduleCtxPtrValue, opaqueOffset.U32(), ssa.TypeI64).MarkContextLoad()
-		builder.InsertInstruction(loadMemInstPtr)
-		memInstPtr := loadMemInstPtr.Return()
-
-		loadBufSizePtr := builder.AllocateInstruction()
-		if shared {
-			sizeOffset := builder.AllocateInstruction().AsIconst64(uint64(memoryInstanceSizeOffset)).Insert(builder).Return()
-			addr := builder.AllocateInstruction().AsIadd(memInstPtr, sizeOffset).Insert(builder).Return()
-			loadBufSizePtr.AsAtomicLoad(addr, 8, ssa.TypeI64)
-		} else {
-			loadBufSizePtr.AsLoad(memInstPtr, memoryInstanceSizeOffset, ssa.TypeI64).MarkContextLoad()
-		}
-		builder.InsertInstruction(loadBufSizePtr)
-
-		ret = loadBufSizePtr.Return()
+	lenOffset := c.offset.MemoryOffset(int(memIndex)) + 8
+	load := builder.AllocateInstruction()
+	if shared {
+		offset := builder.AllocateInstruction().AsIconst64(lenOffset.U64()).Insert(builder).Return()
+		addr := builder.AllocateInstruction().AsIadd(c.moduleCtxPtrValue, offset).Insert(builder).Return()
+		load.AsAtomicLoad(addr, 8, ssa.TypeI64)
 	} else {
-		load := builder.AllocateInstruction()
-		if shared {
-			lenOffset := builder.AllocateInstruction().AsIconst64(uint64(opaqueOffset) + 8).Insert(builder).Return()
-			addr := builder.AllocateInstruction().AsIadd(c.moduleCtxPtrValue, lenOffset).Insert(builder).Return()
-			load.AsAtomicLoad(addr, 8, ssa.TypeI64)
-		} else {
-			// Must be a full 64-bit load, not AsExtLoad(Uload32, ...): a
-			// 65536-page (the legal maximum) memory has a byte length of
-			// exactly 2^32, which a 32-bit load truncates to zero, making
-			// every access on such a memory incorrectly trap as out-of-bounds.
-			load.AsLoad(c.moduleCtxPtrValue, (opaqueOffset + 8).U32(), ssa.TypeI64).MarkContextLoad()
-		}
-		builder.InsertInstruction(load)
-		ret = load.Return()
+		// Must be a full 64-bit load, not AsExtLoad(Uload32, ...): a
+		// 65536-page (the legal maximum) memory has a byte length of
+		// exactly 2^32, which a 32-bit load truncates to zero, making
+		// every access on such a memory incorrectly trap as out-of-bounds.
+		load.AsLoad(c.moduleCtxPtrValue, lenOffset.U32(), ssa.TypeI64).MarkContextLoad()
 	}
-
+	builder.InsertInstruction(load)
+	ret := load.Return()
 	builder.DefineVariableInCurrentBB(variable, ret)
 	return ret
 }
@@ -6720,6 +6728,16 @@ func (c *Compiler) tableIsIndex64(tableIndex uint32) bool {
 	return c.anyTable64 && int(tableIndex) < len(c.tableIndex64) && c.tableIndex64[tableIndex]
 }
 
+// tableLen is the i32 length of the table tableInstancePtr points to: a constant for a table of a fixed
+// length, else loaded.
+func (c *Compiler) tableLen(tableIndex uint32, tableInstancePtr ssa.Value) ssa.Value {
+	builder := c.ssaBuilder
+	if int(tableIndex) < len(c.tableFixedLen) && c.tableFixedLen[tableIndex] >= 0 {
+		return builder.AllocateInstruction().AsIconst32(uint32(c.tableFixedLen[tableIndex])).Insert(builder).Return()
+	}
+	return builder.AllocateInstruction().AsLoad(tableInstancePtr, tableInstanceLenOffset, ssa.TypeI32).Insert(builder).Return()
+}
+
 // insertJumpToBlock inserts a jump instruction to the given block in the current block.
 func (c *Compiler) insertJumpToBlock(args ssa.Values, targetBlk ssa.BasicBlock) {
 	if targetBlk.ReturnBlock() {
@@ -7011,9 +7029,7 @@ func (c *Compiler) boundsCheckInTable(tableIndex uint32, offset, size ssa.Value,
 		AsLoad(c.moduleCtxPtrValue, c.offset.TableOffset(int(tableIndex)).U32(), ssa.TypeI64).
 		Insert(builder).Return()
 
-	// Load the table's length.
-	tableLen := builder.AllocateInstruction().
-		AsLoad(tableInstancePtr, tableInstanceLenOffset, ssa.TypeI32).Insert(builder).Return()
+	tableLen := c.tableLen(tableIndex, tableInstancePtr)
 	tableLenExt := builder.AllocateInstruction().AsUExtend(tableLen, 32, 64).Insert(builder).Return()
 
 	// Compare the length and the target, and trap if out of bounds.

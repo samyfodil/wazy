@@ -27,6 +27,27 @@ func (m *machine) InsertLoadConstantBlockArg(instr *ssa.Instruction, vr regalloc
 	m.insert(load)
 }
 
+// pinConstant has the reloads of vr, which LICM pinned the constant c in, make c again rather than load it
+// from a slot it was stored to, unless c is an integer that takes more instructions to make than that load.
+func (m *machine) pinConstant(vr regalloc.VReg, c uint64, isInt bool) {
+	if !isInt || m.intConstInstructions(vr, c) <= 2 {
+		m.remat[vr.ID()] = c
+	}
+}
+
+// intConstInstructions is how many instructions make the integer constant c in vr, of vr's type.
+func (m *machine) intConstInstructions(vr regalloc.VReg, c uint64) int {
+	n := len(m.pendingInstructions)
+	if m.compiler.TypeOf(vr) == ssa.TypeI32 {
+		m.lowerConstantI32(vr, int32(c))
+	} else {
+		m.lowerConstantI64(vr, int64(c))
+	}
+	k := len(m.pendingInstructions) - n
+	m.pendingInstructions = m.pendingInstructions[:n]
+	return k
+}
+
 func (m *machine) lowerLoadConstantBlockArgAfterRegAlloc(i *instruction) {
 	v, typ, dst := i.loadConstBlockArgData()
 	m.insertLoadConstant(v, typ, dst)

@@ -20,6 +20,7 @@ func NewBackend() backend.Machine {
 		cpuFeatures:                         platform.CpuFeatures,
 		regAlloc:                            regalloc.NewAllocator[*instruction, *labelPosition, *regAllocFn](regInfo),
 		spillSlots:                          map[regalloc.VRegID]int64{},
+		spillSlotOwners:                     map[regalloc.VRegID]regalloc.VRegID{},
 		remat:                               map[regalloc.VRegID]uint64{},
 		amodePool:                           nativeapi.NewPool[amode](nil),
 		labelPositionPool:                   nativeapi.NewIDedPool[labelPosition](resetLabelPosition),
@@ -79,6 +80,9 @@ type (
 
 		spillSlotSize int64
 		spillSlots    map[regalloc.VRegID]int64
+		// spillSlotOwners maps a value spilling to another's slot to that other, which may spill to a
+		// third's; see ShareSpillSlot.
+		spillSlotOwners map[regalloc.VRegID]regalloc.VRegID
 		// hasEHContext is set (via SetHasEHContext) for functions containing
 		// a try_table with catch clauses. When true, RegAlloc reserves the
 		// first ehCtxReservedSlotSize bytes of the spill-slot region for the
@@ -106,6 +110,8 @@ type (
 		threadJumpsBuf, threadCondJumpsBuf []*instruction
 		// foldRegs is foldReloads' scratch.
 		foldRegs []regalloc.VReg
+		// constBlockArgs holds each instruction InsertLoadConstantBlockArg emitted; see dropDeadConstants.
+		constBlockArgs []*instruction
 		// onePass is Compile's state, kept to reuse its slices.
 		onePass onePass
 
@@ -261,6 +267,7 @@ func (m *machine) newTrapIsland(code nativeapi.ExitCode, src ssa.SourceOffset) l
 // Reset implements backend.Machine.
 func (m *machine) Reset() {
 	clear(m.remat)
+	m.constBlockArgs = m.constBlockArgs[:0]
 	m.consts = m.consts[:0]
 	m.trapIslands = m.trapIslands[:0]
 	m.preemptIslands = m.preemptIslands[:0]
@@ -271,6 +278,7 @@ func (m *machine) Reset() {
 	for _, key := range m.clobberedRegs {
 		delete(m.spillSlots, regalloc.VRegID(key))
 	}
+	clear(m.spillSlotOwners)
 
 	m.stackBoundsCheckDisabled = false
 	m.hasEHContext = false
@@ -1280,8 +1288,22 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 	case ssa.OpcodeUndefined:
 		m.insert(m.allocateInstr().asUD2())
 	case ssa.OpcodeExitWithCode:
+		// As a conditional trap, through the island its code shares, or one of its own where its place in
+		// the source is tracked: see lowerExitIfTrueWithCodeShared. That is where the function has islands
+		// already, or keeps the execution context in its register: the first island of a function that does
+		// not costs it a frame slot it stores the context to, which an exit in place does not take.
 		execCtx, code := instr.ExitWithCodeData()
-		m.lowerExitWithCode(m.c.VRegOf(execCtx), code)
+		if len(m.trapIslands) == 0 && !m.ctxPinned {
+			m.lowerExitWithCode(m.c.VRegOf(execCtx), code)
+			break
+		}
+		var island label
+		if src := instr.SourceOffset(); src.Valid() {
+			island = m.newTrapIsland(code, src)
+		} else {
+			island = m.getOrCreateTrapIsland(code)
+		}
+		m.insert(m.allocateInstr().asJmp(newOperandLabel(island)))
 	case ssa.OpcodeExitIfTrueWithCode:
 		_, c, code := instr.ExitIfTrueWithCodeData()
 		m.lowerExitIfTrueWithCodeShared(c, code, instr.SourceOffset())
@@ -3022,6 +3044,9 @@ func (m *machine) allocateLabel() (label, *labelPosition) {
 }
 
 func (m *machine) getVRegSpillSlotOffsetFromSP(id regalloc.VRegID, size byte) int64 {
+	for owner, ok := m.spillSlotOwners[id]; ok; owner, ok = m.spillSlotOwners[id] {
+		id = owner
+	}
 	offset, ok := m.spillSlots[id]
 	if !ok {
 		// Natural alignment: bump-allocating packs an 8-byte slot right after a 4-byte one and

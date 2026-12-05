@@ -104,6 +104,10 @@ type Compiler struct {
 	// tableIndex64 is memoryIndex64's counterpart for the module's tables.
 	tableIndex64 []bool
 	anyTable64   bool
+	// tableFixedLen is, per table, the length of one whose minimum is its maximum, which never changes:
+	// growing past the maximum fails, and an import of such a type takes only a table of that very
+	// length. It is -1 for any other table.
+	tableFixedLen []int64
 	// memoryMinSizeInBytes is the static minimum size of each memory in bytes.
 	// Since memories never shrink, any access whose end is a constant within
 	// this bound can never be out of bounds.
@@ -122,6 +126,11 @@ type Compiler struct {
 
 	knownSafeBounds    [] /* ssa.ValueID to */ knownSafeBound
 	knownSafeBoundsSet []ssa.ValueID
+	// wraps is each value's latest i32.wrap_i64 and the block that computed it, so that addresses wrapped
+	// from one value are one value wherever that block dominates, which the bounds checks' caches and
+	// passes are keyed by. Entries of another function have another wrapGen.
+	wraps   [] /* ssa.ValueID to */ wrapOf
+	wrapGen uint32
 	// boundsBlk is the block knownSafeBounds describe; see syncKnownSafeBounds.
 	boundsBlk ssa.BasicBlock
 
@@ -203,6 +212,12 @@ type Compiler struct {
 }
 
 type (
+	wrapOf struct {
+		gen uint32
+		blk ssa.BasicBlockID
+		v   ssa.Value
+	}
+
 	// knownSafeBound represents a known safe bound for a value.
 	knownSafeBound struct {
 		// bound is a constant upper bound for the value.
@@ -567,6 +582,7 @@ func (c *Compiler) Init(idx, typIndex wasm.Index, typ *wasm.FunctionType, localT
 	c.selfInlinable = leafUnknown
 	c.pendingEhEntries = c.pendingEhEntries[:0]
 	c.clearSafeBounds()
+	c.wrapGen++
 	c.displacedBases = c.displacedBases[:0]
 	c.varLengthKnownSafeBoundWithIDPool.Reset()
 	c.knownSafeBoundsAtTheEndOfBlocks = c.knownSafeBoundsAtTheEndOfBlocks[:0]
@@ -665,6 +681,7 @@ func (c *Compiler) lowerOSREntry() {
 		builder.DefineVariable(c.localVariable(wasm.Index(i)), v, entry)
 		builder.DefineVariable(c.localVariable(wasm.Index(i)), v, start)
 	}
+	c.loadMemories()
 	builder.Seal(entry)
 	c.osrEntry = entry
 
@@ -738,6 +755,11 @@ func (c *Compiler) declareModuleInvariants() {
 	addTable := func(t *wasm.Table) {
 		c.tableIndex64 = append(c.tableIndex64, t.IsTable64)
 		c.anyTable64 = c.anyTable64 || t.IsTable64
+		fixed := int64(-1)
+		if t.Max != nil && *t.Max == t.Min && t.Min <= math.MaxUint32 {
+			fixed = int64(t.Min)
+		}
+		c.tableFixedLen = append(c.tableFixedLen, fixed)
 	}
 	for i := range c.m.ImportSection {
 		if imp := &c.m.ImportSection[i]; imp.Type == wasm.ExternTypeTable {

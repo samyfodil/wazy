@@ -27,6 +27,15 @@ func TestEngineCompiler_DWARF(t *testing.T) {
 	runAllTests(t, dwarfTests, wazy.NewRuntimeConfigCompiler(), false)
 }
 
+// TestEngineOptimizingCompiler_DWARF runs the code of the optimizing compiler, which tiering leaves to
+// functions that run long enough.
+func TestEngineOptimizingCompiler_DWARF(t *testing.T) {
+	if !platform.CompilerSupported() {
+		t.Skip()
+	}
+	runAllTests(t, dwarfTests, wazy.NewRuntimeConfigCompiler().WithTiering(false), false)
+}
+
 func TestEngineInterpreter_DWARF(t *testing.T) {
 	runAllTests(t, dwarfTests, wazy.NewRuntimeConfigInterpreter(), false)
 }

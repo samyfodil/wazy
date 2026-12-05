@@ -569,8 +569,8 @@ blk0: (v0:i64, v1:i64, v2:i32)
 	v19:i32 = Iconst_32 0xba3
 	v25:i32 = PreemptRequested
 	v7:i64 = Load v1, 0x10
-	v27:i64 = Iconst_64 0x4
-	v8:i64 = Isub v7, v27
+	v29:i64 = Iconst_64 0x4
+	v28:i64 = Isub v7, v29
 	v10:i64 = Load v1, 0x8
 	Brnz v25, blk10
 	Jump fallthrough
@@ -586,7 +586,7 @@ blk1: (v4:i32,v20:i32) <-- (blk11,blk12,blk13,blk9,blk10)
 
 blk4: () <-- (blk1)
 	v6:i64 = UExtend v4, 32->64
-	v9:i32 = Icmp gt_u, v6, v8
+	v9:i32 = Icmp gt_u, v6, v28
 	ExitIfTrue v9, v0, memory_out_of_bounds
 	v11:i64 = Iadd v10, v6
 	v12:i32 = Load v11, 0x0
@@ -595,7 +595,7 @@ blk4: () <-- (blk1)
 
 blk5: () <-- (blk4)
 	v14:i64 = UExtend v12, 32->64
-	v16:i32 = Icmp gt_u, v14, v8
+	v16:i32 = Icmp gt_u, v14, v28
 	ExitIfTrue v16, v0, memory_out_of_bounds
 	v17:i64 = Iadd v10, v14
 	v18:i32 = Load v17, 0x0
@@ -604,15 +604,6 @@ blk5: () <-- (blk4)
 
 blk12: () <-- (blk5)
 	Jump blk1, v18, v22
-
-blk7: () <-- (blk5)
-	Jump blk2, v18
-
-blk6: () <-- (blk4)
-	Jump fallthrough, v12
-
-blk2: (v26:i32) <-- (blk6,blk7)
-	Jump blk_ret, v26
 
 blk8: () <-- (blk1)
 	v23:i32 = Iconst_32 0xba3
@@ -630,6 +621,15 @@ blk9: () <-- (blk8)
 blk10: () <-- (blk0)
 	Yield v0
 	Jump blk1, v2, v19
+
+blk7: () <-- (blk5)
+	Jump blk2, v18
+
+blk6: () <-- (blk4)
+	Jump fallthrough, v12
+
+blk2: (v26:i32) <-- (blk6,blk7)
+	Jump blk_ret, v26
 `,
 		},
 		{
@@ -883,9 +883,6 @@ blk4: () <-- (blk1)
 blk10: () <-- (blk4)
 	Jump blk1, v7
 
-blk5: () <-- (blk4)
-	Return
-
 blk6: () <-- (blk1)
 	v8:i32 = Iconst_32 0x2493
 	v9:i32 = PreemptRequested
@@ -902,6 +899,9 @@ blk7: () <-- (blk6)
 blk8: () <-- (blk0)
 	Yield v0
 	Jump blk1, v4
+
+blk5: () <-- (blk4)
+	Return
 `,
 		},
 		{
@@ -1201,10 +1201,6 @@ blk4: () <-- (blk1)
 blk11: () <-- (blk4)
 	Jump blk1, v8
 
-blk6: () <-- (blk4)
-	v12:i32 = Iconst_32 0x0
-	Jump blk_ret, v12
-
 blk7: () <-- (blk1)
 	v9:i32 = Iconst_32 0x1c72
 	v10:i32 = PreemptRequested
@@ -1221,6 +1217,10 @@ blk8: () <-- (blk7)
 blk9: () <-- (blk0)
 	Yield v0
 	Jump blk1, v5
+
+blk6: () <-- (blk4)
+	v12:i32 = Iconst_32 0x0
+	Jump blk_ret, v12
 `,
 		},
 		{
@@ -1605,9 +1605,6 @@ blk4: () <-- (blk1)
 blk10: () <-- (blk4)
 	Jump blk1, v12
 
-blk5: () <-- (blk4)
-	Jump blk_ret, v2
-
 blk6: () <-- (blk1)
 	v13:i32 = Iconst_32 0x2493
 	v14:i32 = PreemptRequested
@@ -1624,6 +1621,9 @@ blk7: () <-- (blk6)
 blk8: () <-- (blk0)
 	Yield v0
 	Jump blk1, v9
+
+blk5: () <-- (blk4)
+	Jump blk_ret, v2
 `,
 		},
 		{
@@ -2309,8 +2309,10 @@ signatures:
 	sig2: i64i32i64_i64
 
 blk0: (v0:i64, v1:i64)
-	v2:i32 = PreemptRequested
-	Brnz v2, blk1
+	v2:i64 = Load v1, 0x8
+	v3:i64 = Load v1, 0x10
+	v4:i32 = PreemptRequested
+	Brnz v4, blk1
 	Jump blk2
 
 blk1: () <-- (blk0)
@@ -2319,13 +2321,11 @@ blk1: () <-- (blk0)
 
 blk2: () <-- (blk0,blk1)
 	Store v1, v0, 0x8
-	v3:i64 = Load v1, 0x20
-	v4:i64 = Load v1, 0x28
-	v5:i32 = CallIndirect v3:sig0, v0, v4
-	v6:i64 = Load v1, 0x8
-	v7:i64 = Load v6, 0x8
+	v5:i64 = Load v1, 0x20
+	v6:i64 = Load v1, 0x28
+	v7:i32 = CallIndirect v5:sig0, v0, v6
 	v8:i64 = Load v1, 0x8
-	v9:i64 = Load v8, 0x0
+	v9:i64 = Load v1, 0x10
 	v10:i64 = Iconst_64 0x10
 	v11:i64 = Ushr v9, v10
 	v12:i32 = Ireduce v11
@@ -2337,11 +2337,9 @@ blk2: () <-- (blk0,blk1)
 	v17:i64 = CallIndirect v15:sig2, v0, v16, v14
 	v18:i32 = Ireduce v17
 	v19:i64 = Load v1, 0x8
-	v20:i64 = Load v19, 0x8
-	v21:i64 = Load v1, 0x8
-	v22:i64 = Load v21, 0x0
-	v23:i32 = PreemptRequested
-	Brnz v23, blk3
+	v20:i64 = Load v1, 0x10
+	v21:i32 = PreemptRequested
+	Brnz v21, blk3
 	Jump blk4
 
 blk3: () <-- (blk2)
@@ -2350,17 +2348,15 @@ blk3: () <-- (blk2)
 
 blk4: () <-- (blk2,blk3)
 	Store v1, v0, 0x8
-	v24:i64 = Load v1, 0x20
-	v25:i64 = Load v1, 0x28
-	v26:i32 = CallIndirect v24:sig0, v0, v25
-	v27:i64 = Load v1, 0x8
-	v28:i64 = Load v27, 0x8
-	v29:i64 = Load v1, 0x8
-	v30:i64 = Load v29, 0x0
-	v31:i64 = Iconst_64 0x10
-	v32:i64 = Ushr v30, v31
-	v33:i32 = Ireduce v32
-	Jump blk_ret, v5, v12, v26, v33
+	v22:i64 = Load v1, 0x20
+	v23:i64 = Load v1, 0x28
+	v24:i32 = CallIndirect v22:sig0, v0, v23
+	v25:i64 = Load v1, 0x8
+	v26:i64 = Load v1, 0x10
+	v27:i64 = Iconst_64 0x10
+	v28:i64 = Ushr v26, v27
+	v29:i32 = Ireduce v28
+	Jump blk_ret, v7, v12, v24, v29
 `,
 			expAfterPasses: `
 signatures:
@@ -2368,8 +2364,8 @@ signatures:
 	sig2: i64i32i64_i64
 
 blk0: (v0:i64, v1:i64)
-	v2:i32 = PreemptRequested
-	Brnz v2, blk1
+	v4:i32 = PreemptRequested
+	Brnz v4, blk1
 	Jump fallthrough
 
 blk5: () <-- (blk0)
@@ -2377,11 +2373,10 @@ blk5: () <-- (blk0)
 
 blk2: () <-- (blk5,blk1)
 	Store v1, v0, 0x8
-	v3:i64 = Load v1, 0x20
-	v4:i64 = Load v1, 0x28
-	v5:i32 = CallIndirect v3:sig0, v0, v4
-	v8:i64 = Load v1, 0x8
-	v9:i64 = Load v8, 0x0
+	v5:i64 = Load v1, 0x20
+	v6:i64 = Load v1, 0x28
+	v7:i32 = CallIndirect v5:sig0, v0, v6
+	v9:i64 = Load v1, 0x10
 	v10:i64 = Iconst_64 0x10
 	v11:i64 = Ushr v9, v10
 	v12:i32 = Ireduce v11
@@ -2391,8 +2386,8 @@ blk2: () <-- (blk5,blk1)
 	v15:i64 = Load v0, 0x48
 	v16:i32 = Iconst_32 0x0
 	v17:i64 = CallIndirect v15:sig2, v0, v16, v14
-	v23:i32 = PreemptRequested
-	Brnz v23, blk3
+	v21:i32 = PreemptRequested
+	Brnz v21, blk3
 	Jump fallthrough
 
 blk6: () <-- (blk2)
@@ -2400,15 +2395,14 @@ blk6: () <-- (blk2)
 
 blk4: () <-- (blk6,blk3)
 	Store v1, v0, 0x8
-	v24:i64 = Load v1, 0x20
-	v25:i64 = Load v1, 0x28
-	v26:i32 = CallIndirect v24:sig0, v0, v25
-	v29:i64 = Load v1, 0x8
-	v30:i64 = Load v29, 0x0
-	v31:i64 = Iconst_64 0x10
-	v32:i64 = Ushr v30, v31
-	v33:i32 = Ireduce v32
-	Jump blk_ret, v5, v12, v26, v33
+	v22:i64 = Load v1, 0x20
+	v23:i64 = Load v1, 0x28
+	v24:i32 = CallIndirect v22:sig0, v0, v23
+	v26:i64 = Load v1, 0x10
+	v27:i64 = Iconst_64 0x10
+	v28:i64 = Ushr v26, v27
+	v29:i32 = Ireduce v28
+	Jump blk_ret, v7, v12, v24, v29
 
 blk3: () <-- (blk2)
 	Yield v0
@@ -2620,6 +2614,46 @@ blk1: () <-- (blk0)
 blk2: () <-- (blk0,blk1)
 	v4:i64 = Load v1, 0x10
 	v5:i32 = Load v4, 0x8
+	v6:i32 = Icmp ge_u, v2, v5
+	ExitIfTrue v6, v0, table_out_of_bounds
+	v7:i64 = Load v4, 0x0
+	v8:i64 = Iconst_64 0x3
+	v9:i32 = Ishl v2, v8
+	v10:i64 = Iadd v7, v9
+	v11:i64 = Load v10, 0x0
+	v12:i64 = Iconst_64 0x0
+	v13:i32 = Icmp eq, v11, v12
+	ExitIfTrue v13, v0, indirect_call_null_pointer
+	v14:i32 = Load v11, 0x10
+	v15:i64 = Load v1, 0x8
+	v16:i32 = Load v15, 0x8
+	v17:i32 = Icmp neq, v14, v16
+	ExitIfTrue v17, v0, indirect_call_type_mismatch
+	v18:i64 = Load v11, 0x0
+	v19:i64 = Load v11, 0x8
+	Store v1, v0, 0x8
+	v20:i32 = CallIndirect v18:sig2, v0, v19
+	Jump blk_ret, v20
+`,
+		},
+		{
+			name: "call_indirect through a table of a fixed length", m: fixedTableCallIndirect(),
+			exp: `
+signatures:
+	sig2: i64i64_i32
+
+blk0: (v0:i64, v1:i64, v2:i32)
+	v3:i32 = PreemptRequested
+	Brnz v3, blk1
+	Jump blk2
+
+blk1: () <-- (blk0)
+	Yield v0
+	Jump blk2
+
+blk2: () <-- (blk0,blk1)
+	v4:i64 = Load v1, 0x10
+	v5:i32 = Iconst_32 0x3e8
 	v6:i32 = Icmp ge_u, v2, v5
 	ExitIfTrue v6, v0, table_out_of_bounds
 	v7:i64 = Load v4, 0x0
@@ -4566,5 +4600,16 @@ func TestCompiler_Release(t *testing.T) {
 	require.Equal(t, int64(0), fc.br.Size())
 	for i := range frames {
 		require.Nil(t, frames[i].blockType)
+	}
+}
+
+// fixedTableCallIndirect is testcases.CallIndirect's module, with a table whose maximum is its minimum.
+func fixedTableCallIndirect() *wasm.Module {
+	m := testcases.CallIndirect.Module
+	n := m.TableSection[0].Min
+	return &wasm.Module{
+		TypeSection: m.TypeSection, ExportSection: m.ExportSection, FunctionSection: m.FunctionSection,
+		TableSection:   []wasm.Table{{Type: wasm.RefTypeFuncref, Min: n, Max: &n}},
+		ElementSection: m.ElementSection, CodeSection: m.CodeSection,
 	}
 }

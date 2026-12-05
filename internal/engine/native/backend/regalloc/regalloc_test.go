@@ -2,6 +2,7 @@ package regalloc
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"testing"
 
@@ -422,7 +423,7 @@ func TestAllocator_livenessAnalysis_records(t *testing.T) {
 	}, recorded(1))
 	require.Equal(t, []rec{
 		{uses: []VReg{v(1)}, copy: true, def: v(2)},
-		{uses: []VReg{}},
+		{uses: []VReg{}, def: v(1)},
 	}, recorded(0))
 }
 
@@ -477,6 +478,35 @@ func TestAllocator_loopTreeDFS_leavesOutOwnLiveIns(t *testing.T) {
 	require.Equal(t, []*_vrState{v, w}, a.loopLiveIns(a.blockStates.Get(3)))
 	require.Equal(t, len(a.liveInsBuf), len(a.firstUseBuf))
 	require.False(t, v.spilled)
+}
+
+func TestAllocator_computeLoopDepths(t *testing.T) {
+	// 1 is a loop's header, holding 2, the header of a loop holding 3, and 4, after that loop; 5 is after
+	// both and 6 heads a loop of its own: 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7.
+	b := make([]*mockBlock, 8)
+	for i := range b {
+		b[i] = newMockBlock(int32(i))
+	}
+	b[2].loop(b[3])
+	b[1].loop(b[2], b[4])
+	b[6].loop(b[7])
+	f := newMockFunction(b...)
+	f.loopNestingForestRoots(b[1], b[6])
+
+	a := _newAllocator(&RegisterInfo{})
+	a.computeLoopDepths(f)
+
+	require.Equal(t, []uint8{0, 1, 2, 2, 1, 0, 1, 1}, a.loopDepth)
+	blocksOf := func(h int32) []int32 {
+		r := a.loopBlocksOf[h]
+		ret := slices.Clone(a.loopBlocks[r[0]:r[1]])
+		slices.Sort(ret)
+		return ret
+	}
+	require.Equal(t, []int32{1, 2, 3, 4}, blocksOf(1))
+	require.Equal(t, []int32{2, 3}, blocksOf(2))
+	require.Equal(t, []int32{6, 7}, blocksOf(6))
+	require.Equal(t, 3, len(a.loopBlocksOf))
 }
 
 func Test_regInUseSet_reset(t *testing.T) {
@@ -675,4 +705,65 @@ func TestAllocator_determineCalleeSavedRealRegs(t *testing.T) {
 	a.Reserve(NewRegSet(4, 5))
 	a.determineCalleeSavedRealRegs(f)
 	require.Equal(t, []VReg{realRegToVReg[2], realRegToVReg[3]}, f.clobbered)
+}
+
+func Test_feedTarget(t *testing.T) {
+	v, p, q := &_vrState{v: VReg(10)}, &_vrState{v: VReg(11)}, &_vrState{v: VReg(12)}
+	for _, tc := range []struct {
+		name               string
+		feeds, feeds2, exp *_vrState
+		many               bool
+	}{
+		{name: "none"},
+		{name: "itself", feeds: v},
+		{name: "one", feeds: p, exp: p},
+		{name: "itself first", feeds: v, feeds2: p, exp: p},
+		{name: "itself second", feeds: p, feeds2: v, exp: p},
+		{name: "two", feeds: p, feeds2: q},
+		{name: "more", feeds: v, feeds2: p, many: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v.feeds, v.feeds2, v.feedsMany = tc.feeds, tc.feeds2, tc.many
+			require.Equal(t, tc.exp, feedTarget(v))
+		})
+	}
+}
+
+func TestAllocator_recordFeed_many(t *testing.T) {
+	a := _newAllocator(&RegisterInfo{})
+	blk := newMockBlock(0)
+	src := VReg(10).SetRegType(RegTypeInt)
+	for i, dst := range []VReg{11, 12, 11, 13} {
+		a.recordFeed(blk, dst.SetRegType(RegTypeInt), 1, []VReg{src})
+		vs := a.state.getVRegState(src.ID())
+		require.Equal(t, i == 3, vs.feedsMany, "after the copy into v%d", dst)
+	}
+	require.Equal(t, 1, len(a.feeders))
+}
+
+// Test_liveWhereDefined_sameBlock covers what rules two values out of one slot before any dominance
+// question: two parameters of one block are both defined on each edge into it, and a value copied into
+// another of a parameter's block's parameters is live where the copy into the parameter defines it.
+func Test_liveWhereDefined_sameBlock(t *testing.T) {
+	a := _newAllocator(&RegisterInfo{})
+	f, h, k := newMockFunction(), newMockBlock(1), newMockBlock(2)
+	p := &_vrState{v: VReg(10), isPhi: true, defBlk: h}
+	q := &_vrState{v: VReg(11), isPhi: true, defBlk: h}
+	d := &_vrState{v: VReg(12), isPhi: true, defBlk: k}
+	other := &_vrState{v: VReg(13), isPhi: true, defBlk: k}
+	require.True(t, a.liveWhereDefined(f, p, q), "parameters of one block")
+
+	p.feeds, p.feeds2 = p, other
+	require.True(t, a.liveWhereDefined(f, p, d), "copied into another parameter of d's block")
+
+	p.feeds2, p.feedsMany = d, true
+	require.True(t, a.liveWhereDefined(f, p, d), "copied into more values than are recorded")
+}
+
+func Test_slotRoot(t *testing.T) {
+	a, p, d := &_vrState{v: VReg(10)}, &_vrState{v: VReg(11)}, &_vrState{v: VReg(12)}
+	require.Equal(t, d, slotRoot(d))
+	a.slotOf, p.slotOf = p, d
+	require.Equal(t, d, slotRoot(a))
+	require.Equal(t, d, slotRoot(p))
 }

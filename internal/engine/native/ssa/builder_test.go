@@ -60,3 +60,27 @@ func TestBuilder_variableDefinitions(t *testing.T) {
 	_, ok = b.lastDefinition(blk1, v1)
 	require.False(t, ok)
 }
+
+// A block is on the current one's linear path when the current one is reached from it alone, through
+// sealed blocks of one predecessor each.
+func TestBuilder_OnLinearPath(t *testing.T) {
+	b := constructGraphFromEdges(edgesCase{0: {1, 3}, 1: {2}, 2: {3}, 3: {4}})
+	for id := range 4 {
+		b.Seal(b.basicBlocksPool.View(id))
+	}
+	from := func(cur int, blk BasicBlockID) bool {
+		b.SetCurrentBlock(b.basicBlocksPool.View(cur))
+		return b.OnLinearPath(blk)
+	}
+	require.True(t, from(2, 2))
+	require.True(t, from(2, 1))
+	require.True(t, from(2, 0))
+	require.False(t, from(1, 2))
+	// Block 3 is reached from block 0 and from block 2.
+	require.True(t, from(3, 3))
+	require.False(t, from(3, 2))
+	require.False(t, from(3, 0))
+	// Block 4 is not sealed: another predecessor may come.
+	require.True(t, from(4, 4))
+	require.False(t, from(4, 3))
+}

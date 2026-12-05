@@ -95,26 +95,22 @@ import "github.com/samyfodil/wazy/internal/engine/native/ssa"
 //     it only ever matters at the moment a prologue check (or an elided
 //     go-call trampoline standing in for one) runs.
 //
-// MARGIN's value (512 bytes) is picked to cover the Go argument/result
-// slice of the overwhelming majority of host function signatures: on amd64
-// the trampoline's own check would otherwise ask for goSliceSizeAligned+8,
-// so MARGIN=512 covers any signature whose (params, results) max, rounded
-// up to 8-byte slots and 16-byte aligned, is <=504 bytes -- i.e. up to 62
-// 8-byte parameters/results on the larger side of the signature (arm64's
-// goCallStackSize+16 gives the same bound). Real host functions -- including
-// the largest WASI syscalls such as fd_write/path_open, which have at most
-// ~9 params -- use a small handful of slots, so 512 bytes covers them with
-// a wide safety margin; only deliberately pathological, huge-arity
-// signatures fall back to the full check (still correct, just not elided).
-const StackBoundsCheckMarginBytes = 512
+// MARGIN's value (1024 bytes) is picked for the leaves it lets skip their check (see
+// LeafStackCheckHeadroomBytes): a frame of up to 896 bytes, which a JIT's small generated functions, with
+// a few hundred bytes of spills, have. That covers, too, the Go argument/result slice of any host function
+// whose larger side is up to 126 8-byte params or results: on amd64 the trampoline's own check would
+// otherwise ask for goSliceSizeAligned+8, and arm64's goCallStackSize+16 gives the same bound. Its cost is
+// only that a stack grows that much earlier.
+const StackBoundsCheckMarginBytes = 1024
 
 // StackCheckBiasBytes is how far, beyond MARGIN, the stored stack check limit sits above the real
 // bottom of the stack, and what every stack check takes off its required size in return: a check of
 // rsp-(required-BIAS) against limit+BIAS is the very check of rsp-required against limit. What it buys
 // is that a frame requiring no more than BIAS compares the stack pointer itself, so its check has no
 // adjustment to make and undo around the compare. Such a frame checks for BIAS bytes where it needs
-// fewer, which only makes the stack grow a little earlier.
-const StackCheckBiasBytes = 256
+// fewer, which only makes the stack grow a little earlier. 1024 bytes covers the frames of small
+// generated functions, which are called most often.
+const StackCheckBiasBytes = 1024
 
 // LeafStackCheckHeadroomBytes is slack kept below MARGIN when eliding a leaf
 // function's prologue stack-bounds check (both ISAs). A leaf makes no calls of

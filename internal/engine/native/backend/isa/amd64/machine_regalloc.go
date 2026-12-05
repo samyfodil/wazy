@@ -112,6 +112,21 @@ func (f *regAllocFn) InsertMoveBefore(dst, src regalloc.VReg, instr *instruction
 	f.m.insertMoveBefore(dst, src, instr)
 }
 
+// ShareSpillSlot implements regalloc.Function.
+func (f *regAllocFn) ShareSpillSlot(v, owner regalloc.VReg) bool {
+	m := f.m
+	if _, ok := m.remat[v.ID()]; ok {
+		return false
+	}
+	// A slot is as wide as the first value stored to it, and an i32, the operand of a zero extension
+	// aliased to it, may be copied into an i64.
+	if m.c.TypeOf(v).Size() != m.c.TypeOf(owner).Size() {
+		return false
+	}
+	m.spillSlotOwners[v.ID()] = owner.ID()
+	return true
+}
+
 // LoopNestingForestChild implements regalloc.Function.
 func (f *regAllocFn) LoopNestingForestChild(pos *labelPosition, i int) *labelPosition {
 	childSB := pos.sb.LoopNestingForestChildren()[i]
@@ -229,7 +244,8 @@ func (m *machine) insertMoveBefore(dst, src regalloc.VReg, instr *instruction) {
 
 	mov := m.allocateInstr()
 	if typ == regalloc.RegTypeInt {
-		mov.asMovRR(src, dst, true)
+		// An i32 has the upper half of its register zero, which the shorter 32-bit move keeps.
+		mov.asMovRR(src, dst, m.c.TypeOf(src) != ssa.TypeI32)
 	} else {
 		mov.asXmmUnaryRmR(sseOpcodeMovdqu, newOperandReg(src), dst)
 	}

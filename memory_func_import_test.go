@@ -431,3 +431,102 @@ func (m *flaggedLinearMemory) Reallocate(size uint64) []byte {
 }
 
 func (m *flaggedLinearMemory) Free() { m.freed.Store(true) }
+
+var (
+	// (module (memory (export "mem") 1))
+	growableOwnerModule = binaryencoding.EncodeModule(&wasm.Module{
+		MemorySection: []wasm.Memory{{Min: 1, Cap: 1, Max: 64, IsMaxEncoded: true}},
+		ExportSection: []wasm.Export{{Name: "mem", Type: wasm.ExternTypeMemory, Index: 0}},
+	})
+	// (module (import "owner" "mem" (memory 1 64))
+	//   (func (export "load") (param i32) (result i32) (i32.load (local.get 0))))
+	loaderModule = binaryencoding.EncodeModule(&wasm.Module{
+		TypeSection: []wasm.FunctionType{{Params: []wasm.ValueType{wasm.ValueTypeI32}, Results: []wasm.ValueType{wasm.ValueTypeI32}}},
+		ImportSection: []wasm.Import{{
+			Type: wasm.ExternTypeMemory, Module: "owner", Name: "mem",
+			DescMem: &wasm.Memory{Min: 1, Cap: 1, Max: 64, IsMaxEncoded: true},
+		}},
+		FunctionSection: []wasm.Index{0},
+		CodeSection: []wasm.Code{{Body: []byte{
+			wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Load, 2, 0, wasm.OpcodeEnd,
+		}}},
+		ExportSection: []wasm.Export{{Name: "load", Type: wasm.ExternTypeFunc, Index: 0}},
+	})
+	// (module (type $l (func (param i32) (result i32))) (table (export "t") 1 funcref)
+	//   (func (export "call") (param i32) (result i32) (call_indirect (type $l) (local.get 0) (i32.const 0))))
+	loadCallerModule = binaryencoding.EncodeModule(&wasm.Module{
+		TypeSection:     []wasm.FunctionType{{Params: []wasm.ValueType{wasm.ValueTypeI32}, Results: []wasm.ValueType{wasm.ValueTypeI32}}},
+		TableSection:    []wasm.Table{{Min: 1, Type: wasm.RefTypeFuncref}},
+		FunctionSection: []wasm.Index{0},
+		CodeSection: []wasm.Code{{Body: []byte{
+			wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Const, 0, wasm.OpcodeCallIndirect, 0, 0, wasm.OpcodeEnd,
+		}}},
+		ExportSection: []wasm.Export{
+			{Name: "t", Type: wasm.ExternTypeTable, Index: 0},
+			{Name: "call", Type: wasm.ExternTypeFunc, Index: 0},
+		},
+	})
+)
+
+// (module (import "loader" "load" (func $l (param i32) (result i32)))
+//
+//	(func (export "call") (param i32) (result i32) (call $l (local.get 0))))
+var loadImporterModule = binaryencoding.EncodeModule(&wasm.Module{
+	TypeSection:     []wasm.FunctionType{{Params: []wasm.ValueType{wasm.ValueTypeI32}, Results: []wasm.ValueType{wasm.ValueTypeI32}}},
+	ImportSection:   []wasm.Import{{Type: wasm.ExternTypeFunc, Module: "loader", Name: "load", DescFunc: 0}},
+	FunctionSection: []wasm.Index{0},
+	CodeSection:     []wasm.Code{{Body: []byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeCall, 0, wasm.OpcodeEnd}}},
+	ExportSection:   []wasm.Export{{Name: "call", Type: wasm.ExternTypeFunc, Index: 1}},
+})
+
+// A module that imports a memory keeps its base and length where its code reads them, and a grow writes
+// them. Its code can still run after it closes, through a table or a module that imports its functions, so a
+// grow after the close must reach it too: the grow here moves the memory, so a stale base reads the old copy
+// and a stale length traps.
+func TestClosedImporterSeesItsMemoryGrow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  RuntimeConfig
+	}{
+		{"compiler", NewRuntimeConfig()},
+		{"interpreter", NewRuntimeConfigInterpreter()},
+	} {
+		for _, via := range []string{"table", "import"} {
+			t.Run(tc.name+"/"+via, func(t *testing.T) {
+				ctx := context.Background()
+				r := NewRuntimeWithConfig(ctx, tc.cfg)
+				defer r.Close(ctx)
+
+				owner, err := r.InstantiateWithConfig(ctx, growableOwnerModule, NewModuleConfig().WithName("owner"))
+				require.NoError(t, err)
+				loader, err := r.InstantiateWithConfig(ctx, loaderModule, NewModuleConfig().WithName("loader"))
+				require.NoError(t, err)
+				var caller api.Module
+				if via == "table" {
+					caller, err = r.InstantiateWithConfig(ctx, loadCallerModule, NewModuleConfig().WithName("caller"))
+					require.NoError(t, err)
+					require.True(t, caller.ExportedTable("t").SetFunction(0, loader.ExportedFunction("load")))
+				} else {
+					caller, err = r.InstantiateWithConfig(ctx, loadImporterModule, NewModuleConfig().WithName("caller"))
+					require.NoError(t, err)
+				}
+				require.NoError(t, loader.Close(ctx))
+
+				mem := owner.Memory()
+				require.True(t, mem.WriteUint32Le(0, 0x11111111))
+				_, ok := mem.Grow(8)
+				require.True(t, ok)
+				require.True(t, mem.WriteUint32Le(0, 0x22222222))
+				require.True(t, mem.WriteUint32Le(4*65536, 0x33333333))
+				goruntime.GC()
+
+				call := caller.ExportedFunction("call")
+				for _, c := range []struct{ at, want uint64 }{{0, 0x22222222}, {4 * 65536, 0x33333333}} {
+					res, err := call.Call(ctx, c.at)
+					require.NoError(t, err)
+					require.Equal(t, c.want, res[0])
+				}
+			})
+		}
+	}
+}

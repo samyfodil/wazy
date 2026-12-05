@@ -55,6 +55,9 @@ type (
 		ReloadRegisterAfter(v VReg, instr I)
 		// InsertMoveBefore inserts move instruction(s) before the given instruction for the given virtual registers.
 		InsertMoveBefore(dst, src VReg, instr I)
+		// ShareSpillSlot has v, which owner's definitions never interfere with, spill to owner's stack slot,
+		// and reports whether it can: not if v is rematerialized rather than stored.
+		ShareSpillSlot(v, owner VReg) bool
 	}
 
 	// Block is a basic block in the CFG of a function, and it consists of multiple instructions, and predecessor Block(s).

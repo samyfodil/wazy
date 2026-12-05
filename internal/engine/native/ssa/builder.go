@@ -64,6 +64,10 @@ type Builder interface {
 	// If it cannot find the definition, or it's not sealed yet, it returns ValueInvalid.
 	FindValueInLinearPath(variable Variable) Value
 
+	// OnLinearPath reports whether blk is the current block or one it is reached from alone, through sealed
+	// blocks of a single predecessor: whatever blk defines is defined in the current block too.
+	OnLinearPath(blk BasicBlockID) bool
+
 	// MoveToCurrentBlock takes instr, a pure instruction of the block from, out of it and appends it to the
 	// current block.
 	MoveToCurrentBlock(instr *Instruction, from BasicBlock)
@@ -220,8 +224,14 @@ type builder struct {
 	// for the layout that then follows. See moveColdBlocksLast.
 	unlikelyEdges bool
 	layoutSeen    []bool
+	inLoop        []bool
+	toLoop        []bool
+	layoutParted  []*basicBlock
+	layoutPlaced  []bool
 	layoutStack   []layoutFrame
 	blkStack3     []*basicBlock
+	// loopParent is passBuildLoopNestingForest's innermost loop header of each block.
+	loopParent []*basicBlock
 
 	// nextValueID is used by builder.AllocateValue.
 	nextValueID ValueID
@@ -247,6 +257,18 @@ type builder struct {
 
 	// boundsMoves is passMergeBoundsChecksOpt's scratch.
 	boundsMoves []*Instruction
+	// guardStubs is passGuardBoundsChecksOpt's: the block it made for a block's branch, by the block's ID.
+	guardStubs []*basicBlock
+	// replayCopies and replayTails are passReplayBoundsChecksOpt's scratch: the values its copy in
+	// progress stands for, and the last block of those each block it widened in became.
+	replayCopies []replayCopy
+	replayTails  map[*basicBlock]*basicBlock
+	// compareBases is passShareCompareBaseOpt's scratch.
+	compareBases []compareBase
+	// memoryWebs is memoryOfParam's.
+	memoryWebs memoryWebs
+	// limitScratch is passLimitBoundsChecksOpt's.
+	limitScratch limitScratch
 	// imuls counts the multiplications the function was built with. See passLinearFormOpt.
 	imuls int
 	// linearMark, linearStamp, linearBlockStamp and linearTerms are passLinearFormOpt's.
@@ -275,6 +297,8 @@ type builder struct {
 	// predIndex is passLayoutBlocks' index of long predecessor lists; see predInfoOf.
 	predIndex                 map[*basicBlock]map[*basicBlock]int
 	redundantParams           []redundantParam
+	dceParams                 []dceParam
+	dceLiveParams             []Value
 	dominatedMemoryBounds     []dominatedMemoryBound
 	dominatedMemoryBoundHeads []int
 
@@ -386,6 +410,7 @@ func (b *builder) Init(s *Signature) {
 	b.donePreBlockLayoutPasses = false
 	b.doneBlockLayout = false
 	b.unlikelyEdges = false
+	b.memoryWebs.built = false
 	b.donePostBlockLayoutPasses = false
 	if nativeapi.SSALoggingEnabled {
 		// sig.used only feeds Signature-printing in Format() (via usedSignatures), which is
@@ -612,6 +637,16 @@ func (b *builder) allocateValue(typ Type) (v Value) {
 // FindValueInLinearPath implements Builder.FindValueInLinearPath.
 func (b *builder) FindValueInLinearPath(variable Variable) Value {
 	return b.findValueInLinearPath(variable, b.currentBB)
+}
+
+// OnLinearPath implements Builder.OnLinearPath.
+func (b *builder) OnLinearPath(blk BasicBlockID) bool {
+	for cur := b.currentBB; cur != nil; cur = cur.singlePred {
+		if cur.id == blk {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *builder) findValueInLinearPath(variable Variable, blk *basicBlock) Value {

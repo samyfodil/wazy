@@ -418,6 +418,7 @@ type mockModuleEngine struct {
 	importedMemModEngine ModuleEngine
 	lookupEntries        map[Index]mockModuleEngineLookupEntry
 	memoryGrown          int
+	grownIndexes         []Index
 }
 
 type mockModuleEngineLookupEntry struct {
@@ -485,7 +486,10 @@ func (e *mockModuleEngine) OwnsGlobals() bool { return false }
 func (e *mockModuleEngine) TypeIDOfReference(Reference) FunctionTypeID { panic("BUG") }
 
 // MemoryGrown implements the same method as documented on wasm.ModuleEngine.
-func (e *mockModuleEngine) MemoryGrown(Index) { e.memoryGrown++ }
+func (e *mockModuleEngine) MemoryGrown(index Index) {
+	e.memoryGrown++
+	e.grownIndexes = append(e.grownIndexes, index)
+}
 
 // DoneInstantiation implements the same method as documented on wasm.ModuleEngine.
 func (e *mockModuleEngine) DoneInstantiation() {}

@@ -2,6 +2,8 @@ package ssa
 
 import (
 	"fmt"
+	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
@@ -29,7 +31,11 @@ func (b *builder) runPreBlockLayoutPasses() {
 	passRedundantPhiEliminationOpt(b)
 	passWidenMemoryBoundsOpt(b)
 	passDominatedMemoryBoundsEliminationOpt(b)
+	passReplayBoundsChecksOpt(b)
+	passLimitBoundsChecksOpt(b)
 	passMergeBoundsChecksOpt(b)
+	passShareCompareBaseOpt(b)
+	passGuardBoundsChecksOpt(b)
 
 	// Note: wazy intentionally does NOT run middle-end "language compiler"
 	// optimizations here (constant folding, algebraic identities, CSE,
@@ -62,15 +68,8 @@ func (b *builder) runPreBlockLayoutPasses() {
 
 type dominatedMemoryBound struct {
 	base ValueID
-	// memLen is the resolved-alias ValueID of the memory-length operand the
-	// bounds check compared against. Under the multi-memory proposal, distinct
-	// memories load their length from distinct opaque-context offsets and so
-	// necessarily produce distinct SSA values here (see getMemoryLenValue) --
-	// matching on it (in addition to base/ceil) is what keeps a bound proven
-	// for one memory from being incorrectly reused to eliminate a check
-	// against a different memory that happens to share the same base address
-	// value and a smaller-or-equal ceil.
-	memLen ValueID
+	// memLen is the memory the bounds check compared against the length of. See memoryOf.
+	memLen memoryID
 	ceil   uint64
 	next   int
 }
@@ -94,8 +93,8 @@ func passDominatedMemoryBoundsEliminationOpt(b *builder) {
 	for _, blk := range b.reversePostOrderedBasicBlocks {
 		for cur := blk.rootInstr; cur != nil; {
 			next := cur.next
-			base, memLen, ceil, ok := memoryBoundsCheckData(b, cur)
-			if ok && b.hasDominatingMemoryBound(blk, base, memLen, ceil) {
+			base, memLen, ceil, ext, _, ok := memoryBoundsCheckParts(b, cur)
+			if ok && b.boundedByDominator(blk, b.InstructionOfValue(b.resolveAlias(ext)).v, memLen, ceil, 2) {
 				blk.removeInstruction(cur)
 			} else if ok {
 				b.recordDominatingMemoryBound(blk, base, memLen, ceil)
@@ -105,7 +104,7 @@ func passDominatedMemoryBoundsEliminationOpt(b *builder) {
 	}
 }
 
-func memoryBoundsCheckData(b *builder, instr *Instruction) (base, memLen ValueID, ceil uint64, ok bool) {
+func memoryBoundsCheckData(b *builder, instr *Instruction) (base ValueID, memLen memoryID, ceil uint64, ok bool) {
 	base, memLen, ceil, _, _, ok = memoryBoundsCheckParts(b, instr)
 	return
 }
@@ -197,10 +196,11 @@ type cloneMark struct {
 // its place in the source, only a check of the same place widens.
 func passWidenMemoryBoundsOpt(b *builder) {
 	type open struct {
-		base, memLen ValueID
-		ceil         uint64
-		check        *Instruction
-		ext, lenV    Value
+		base      ValueID
+		memLen    memoryID
+		ceil      uint64
+		check     *Instruction
+		ext, lenV Value
 	}
 	var opens []open
 	for _, blk := range b.reversePostOrderedBasicBlocks {
@@ -255,14 +255,15 @@ func (b *builder) insertBefore(blk *basicBlock, at, instr *Instruction) Value {
 
 // memoryBoundsCheckParts is memoryBoundsCheckData with the zero-extended address and the memory length it
 // compares.
-func memoryBoundsCheckParts(b *builder, instr *Instruction) (base, memLen ValueID, ceil uint64, ext, lenV Value, ok bool) {
-	if instr.opcode != OpcodeExitIfTrueWithCode {
+func memoryBoundsCheckParts(b *builder, instr *Instruction) (base ValueID, memLen memoryID, ceil uint64, ext, lenV Value, ok bool) {
+	if !isBoundsCheck(instr) {
 		return
 	}
-	_, condition, code := instr.ExitIfTrueWithCodeData()
-	if code != nativeapi.ExitCodeMemoryOutOfBounds {
-		return
-	}
+	return memoryBoundsConditionParts(b, instr.v2)
+}
+
+// memoryBoundsConditionParts is memoryBoundsCheckParts of a check's condition.
+func memoryBoundsConditionParts(b *builder, condition Value) (base ValueID, memLen memoryID, ceil uint64, ext, lenV Value, ok bool) {
 	cmp := b.InstructionOfValue(b.resolveAlias(condition))
 	if cmp == nil || cmp.opcode != OpcodeIcmp {
 		return
@@ -283,7 +284,7 @@ func memoryBoundsCheckParts(b *builder, instr *Instruction) (base, memLen ValueI
 		if from, to, _ := extend.ExtendData(); from != 32 || to != 64 {
 			return
 		}
-		return b.resolveAlias(extend.Arg()).ID(), b.resolveAlias(memLenV).ID(), uint64(constant.ConstantVal()), lenOperand, memLenV, true
+		return b.addressBase(extend.Arg()), b.memoryOf(memLenV), uint64(constant.ConstantVal()), lenOperand, memLenV, true
 	}
 	if cond != IntegerCmpCondUnsignedLessThan {
 		return
@@ -309,10 +310,133 @@ func memoryBoundsCheckParts(b *builder, instr *Instruction) (base, memLen ValueI
 	if from != 32 || to != 64 {
 		return
 	}
-	return b.resolveAlias(extend.Arg()).ID(), b.resolveAlias(lenOperand).ID(), ceil, extended, lenOperand, true
+	return b.addressBase(extend.Arg()), b.memoryOf(lenOperand), ceil, extended, lenOperand, true
 }
 
-func (b *builder) hasDominatingMemoryBound(blk *basicBlock, base, memLen ValueID, ceil uint64) bool {
+// memoryID identifies the memory a bounds check compares an address against the length of.
+type memoryID struct {
+	root      ValueID
+	off, off2 uint32
+	depth     uint8
+}
+
+// memoryOf identifies the memory memLen is the length of: where it is loaded from the module context,
+// directly or through the memory's instance, the place it is loaded from, which every reload shares. A
+// memory never shrinks, so a bound proven against one load of its length holds against any later one.
+// Distinct memories are at distinct places, so a bound of one never stands for another.
+//
+// A length that a loop or a join takes as a block parameter, as where a call made the function load it
+// again, is that memory's too where every value the parameter takes is: see memoryOfParam.
+func (b *builder) memoryOf(memLen Value) memoryID {
+	memLen = b.resolveAlias(memLen)
+	l := b.InstructionOfValue(memLen)
+	if l == nil {
+		return b.memoryOfParam(memLen)
+	}
+	if l.opcode != OpcodeLoad || !l.contextLoad {
+		return memoryID{root: memLen.ID()}
+	}
+	ptr := b.resolveAlias(l.v)
+	if p := b.InstructionOfValue(ptr); p != nil && p.opcode == OpcodeLoad && p.contextLoad {
+		return memoryID{root: b.resolveAlias(p.v).ID(), off: uint32(p.u1), off2: uint32(l.u1), depth: 2}
+	}
+	return memoryID{root: ptr.ID(), off: uint32(l.u1), depth: 1}
+}
+
+// memoryOfParam is memoryOf for p, a parameter of a block: the memory every value of p's web is the length
+// of, the web being the values a parameter takes and the parameter, as in passLimitBoundsChecksOpt. The
+// frontend has a length loaded again after whatever may grow the memory, so each of them is the length
+// when it is compared.
+func (b *builder) memoryOfParam(p Value) memoryID {
+	s := &b.memoryWebs
+	if !s.built {
+		s.built = true
+		s.web = resetWeb(s.web, int(b.nextValueID))
+		clear(s.memories)
+		for _, blk := range b.reversePostOrderedBasicBlocks {
+			for i, param := range blk.params.View() {
+				if param.Type() != TypeI64 {
+					continue
+				}
+				for _, pred := range blk.preds {
+					s.union(param.ID(), b.resolveAlias(pred.branch.vs.View()[i]).ID())
+				}
+			}
+		}
+		for _, blk := range b.reversePostOrderedBasicBlocks {
+			for i, param := range blk.params.View() {
+				if param.Type() != TypeI64 {
+					continue
+				}
+				root := s.find(param.ID())
+				// A function's parameter is no length.
+				m, known := s.memories[root]
+				if blk.EntryBlock() {
+					m, known = memoryID{}, true
+				}
+				for _, pred := range blk.preds {
+					arg := b.resolveAlias(pred.branch.vs.View()[i])
+					def := b.InstructionOfValue(arg)
+					if def == nil {
+						continue
+					}
+					if of := b.memoryOf(arg); !known {
+						m, known = of, true
+					} else if of != m {
+						m = memoryID{}
+					}
+				}
+				if known {
+					if s.memories == nil {
+						s.memories = map[ValueID]memoryID{}
+					}
+					s.memories[root] = m
+				}
+			}
+		}
+	}
+	if int(p.ID()) < len(s.web) {
+		if m := s.memories[s.find(p.ID())]; m.depth != 0 {
+			return m
+		}
+	}
+	return memoryID{root: p.ID()}
+}
+
+// memoryWebs is memoryOfParam's: the webs of the function's 64-bit block parameters, and the memory each
+// web's values are the length of, by the value standing for the web, with no depth where they are not
+// one's.
+type memoryWebs struct {
+	built    bool
+	web      []ValueID
+	memories map[ValueID]memoryID
+}
+
+func (s *memoryWebs) find(v ValueID) ValueID {
+	for s.web[v] != v {
+		s.web[v] = s.web[s.web[v]]
+		v = s.web[v]
+	}
+	return v
+}
+
+func (s *memoryWebs) union(a, b ValueID) {
+	if a, b = s.find(a), s.find(b); a != b {
+		s.web[a] = b
+	}
+}
+
+// addressBase is what identifies the 32-bit address addr in a bounds check: the 64-bit value it wraps,
+// where it is a wrap, since every block wrapping a value has a wrap of its own.
+func (b *builder) addressBase(addr Value) ValueID {
+	addr = b.resolveAlias(addr)
+	if def := b.InstructionOfValue(addr); def != nil && def.opcode == OpcodeIreduce {
+		return b.resolveAlias(def.v).ID()
+	}
+	return addr.ID()
+}
+
+func (b *builder) hasDominatingMemoryBound(blk *basicBlock, base ValueID, memLen memoryID, ceil uint64) bool {
 	for {
 		for i := b.dominatedMemoryBoundHeads[blk.id]; i >= 0; i = b.dominatedMemoryBounds[i].next {
 			bound := &b.dominatedMemoryBounds[i]
@@ -328,7 +452,69 @@ func (b *builder) hasDominatingMemoryBound(blk *basicBlock, base, memLen ValueID
 	}
 }
 
-func (b *builder) recordDominatingMemoryBound(blk *basicBlock, base, memLen ValueID, ceil uint64) {
+// boundedByDominator reports whether a check dominating blk shows the 32-bit address addr in bounds for
+// ceil bytes: a check of addr itself or, where addr is x + y for a y of at most m, one of x for ceil + m.
+// That one found zext(x) + m + ceil within the memory, which is at most 2^32 bytes, so the add did not
+// wrap. A check of a struct's pointer for the struct's size then covers each element of a table in it
+// read at an index masked to the table's.
+func (b *builder) boundedByDominator(blk *basicBlock, addr Value, memLen memoryID, ceil uint64, depth int) bool {
+	if b.hasDominatingMemoryBound(blk, b.addressBase(addr), memLen, ceil) {
+		return true
+	}
+	addr = b.resolveAlias(addr)
+	if def := b.InstructionOfValue(addr); def != nil && def.opcode == OpcodeIreduce {
+		addr = b.resolveAlias(def.v)
+	}
+	add := b.InstructionOfValue(addr)
+	if depth == 0 || add == nil || add.opcode != OpcodeIadd {
+		return false
+	}
+	for _, xy := range [2][2]Value{{add.v, add.v2}, {add.v2, add.v}} {
+		if m := b.upperBound(xy[1], 0); m <= math.MaxUint32 && b.boundedByDominator(blk, xy[0], memLen, ceil+m, depth-1) {
+			return true
+		}
+	}
+	return false
+}
+
+// upperBound returns a bound, inclusive, on v as an unsigned integer of its type, from the shape of what
+// computes it: all ones where it knows none better.
+func (b *builder) upperBound(v Value, depth int) uint64 {
+	v = b.resolveAlias(v)
+	all := ^uint64(0) >> (64 - v.Type().Bits())
+	def := b.InstructionOfValue(v)
+	if def == nil || depth > 4 {
+		return all
+	}
+	switch def.opcode {
+	case OpcodeIconst:
+		return def.ConstantVal() & all
+	case OpcodeBand:
+		return min(b.upperBound(def.v, depth+1), b.upperBound(def.v2, depth+1))
+	case OpcodeUshr:
+		if k := b.InstructionOfValue(b.resolveAlias(def.v2)); k != nil && k.opcode == OpcodeIconst {
+			return b.upperBound(def.v, depth+1) >> (k.ConstantVal() & uint64(v.Type().Bits()-1))
+		}
+	case OpcodeIadd:
+		if sum, carry := bits.Add64(b.upperBound(def.v, depth+1), b.upperBound(def.v2, depth+1), 0); carry == 0 && sum <= all {
+			return sum
+		}
+	case OpcodeUExtend:
+		from, _, _ := def.ExtendData()
+		return min(b.upperBound(def.v, depth+1), ^uint64(0)>>(64-from))
+	case OpcodeIreduce:
+		return min(b.upperBound(def.v, depth+1), all)
+	case OpcodeUload8:
+		return math.MaxUint8
+	case OpcodeUload16:
+		return math.MaxUint16
+	case OpcodeUload32:
+		return math.MaxUint32
+	}
+	return all
+}
+
+func (b *builder) recordDominatingMemoryBound(blk *basicBlock, base ValueID, memLen memoryID, ceil uint64) {
 	head := b.dominatedMemoryBoundHeads[blk.id]
 	for i := head; i >= 0; i = b.dominatedMemoryBounds[i].next {
 		bound := &b.dominatedMemoryBounds[i]
@@ -587,8 +773,18 @@ func passRedundantPhiEliminationOpt(b *builder) {
 	b.redundantParams = redundantParams
 }
 
+// dceParam is, in passDeadCodeEliminationOpt, what it knows of a Value that is the parameter of a block
+// other than the entry: which block, which parameter, and whether a live instruction needs it.
+type dceParam struct {
+	blk   *basicBlock
+	index int32
+	live  bool
+}
+
 // passDeadCodeEliminationOpt traverses all the instructions, and calculates the reference count of each Value, and
-// eliminates all the unnecessary instructions whose ref count is zero.
+// eliminates all the unnecessary instructions whose ref count is zero. A block parameter goes too, with
+// what each predecessor passes it, unless a live instruction uses it other than to pass it on to a
+// parameter that goes: a loop's parameter that only its exits read, say, if none of them does.
 // The results are stored at builder.valueRefCounts. This also assigns a InstructionGroupID to each Instruction
 // during the process. This is the last SSA-level optimization pass and after this,
 // the SSA function is ready to be used by backends.
@@ -604,6 +800,24 @@ func passDeadCodeEliminationOpt(b *builder) {
 			view[i].alias = ValueInvalid
 		}
 	}
+
+	params := b.dceParams
+	if cap(params) < nvid {
+		params = make([]dceParam, nvid)
+	} else {
+		params = params[:nvid]
+		clear(params)
+	}
+	entry := b.entryBlk()
+	for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {
+		if blk == entry {
+			continue
+		}
+		for i, p := range blk.params.View() {
+			params[p.ID()] = dceParam{blk: blk, index: int32(i)}
+		}
+	}
+	liveParams := b.dceLiveParams[:0]
 
 	// First, we gather all the instructions with side effects.
 	liveInstructions := b.instStack[:0]
@@ -625,8 +839,28 @@ func passDeadCodeEliminationOpt(b *builder) {
 		}
 	}
 
+	// use has whatever defines v live: its instruction, or, for a parameter, what each predecessor
+	// passes it.
+	use := func(v Value) {
+		if producingInst := b.InstructionOfValue(v); producingInst != nil {
+			liveInstructions = append(liveInstructions, producingInst)
+		} else if p := &params[v.ID()]; p.blk != nil && !p.live {
+			p.live = true
+			liveParams = append(liveParams, v)
+		}
+	}
+
 	// Find all the instructions referenced by live instructions transitively.
-	for len(liveInstructions) > 0 {
+	for len(liveInstructions) > 0 || len(liveParams) > 0 {
+		if tail := len(liveParams) - 1; tail >= 0 {
+			p := params[liveParams[tail].ID()]
+			liveParams = liveParams[:tail]
+			for _, pred := range p.blk.preds {
+				b.resolveArgumentAlias(pred.branch)
+				use(pred.branch.vs.View()[p.index])
+			}
+			continue
+		}
 		tail := len(liveInstructions) - 1
 		live := liveInstructions[tail]
 		liveInstructions = liveInstructions[:tail]
@@ -642,33 +876,64 @@ func passDeadCodeEliminationOpt(b *builder) {
 
 		v1, v2, v3, vs := live.Args()
 		if v1.Valid() {
-			producingInst := b.InstructionOfValue(v1)
-			if producingInst != nil {
-				liveInstructions = append(liveInstructions, producingInst)
-			}
+			use(v1)
 		}
-
 		if v2.Valid() {
-			producingInst := b.InstructionOfValue(v2)
-			if producingInst != nil {
-				liveInstructions = append(liveInstructions, producingInst)
-			}
+			use(v2)
 		}
-
 		if v3.Valid() {
-			producingInst := b.InstructionOfValue(v3)
-			if producingInst != nil {
-				liveInstructions = append(liveInstructions, producingInst)
-			}
+			use(v3)
 		}
-
-		for _, v := range vs {
-			producingInst := b.InstructionOfValue(v)
-			if producingInst != nil {
-				liveInstructions = append(liveInstructions, producingInst)
+		// A branch's arguments are its target's parameters': each is needed once its parameter is. The
+		// return block's are the function's results.
+		switch live.opcode {
+		case OpcodeJump, OpcodeBrz, OpcodeBrnz:
+			if BasicBlockID(live.rValue) != basicBlockIDReturnBlock {
+				break
+			}
+			fallthrough
+		default:
+			for _, v := range vs {
+				use(v)
 			}
 		}
 	}
+
+	for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {
+		if blk == entry {
+			continue
+		}
+		ps := blk.params.View()
+		n := 0
+		for _, p := range ps {
+			if params[p.ID()].live {
+				n++
+			}
+		}
+		if n == len(ps) {
+			continue
+		}
+		for _, pred := range blk.preds {
+			args := pred.branch.vs.View()
+			k := 0
+			for i, a := range args {
+				if params[ps[i].ID()].live {
+					args[k] = a
+					k++
+				}
+			}
+			pred.branch.vs.Cut(k)
+		}
+		k := 0
+		for _, p := range ps {
+			if params[p.ID()].live {
+				ps[k] = p
+				k++
+			}
+		}
+		blk.params.Cut(k)
+	}
+	b.dceParams, b.dceLiveParams = params, liveParams
 
 	// Now that all the live instructions are flagged as live=true, we eliminate all dead instructions.
 	for blk := b.blockIteratorBegin(); blk != nil; blk = b.blockIteratorNext() {

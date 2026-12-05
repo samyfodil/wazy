@@ -62,3 +62,36 @@ func TestLoopInvariantTrapChecksCompile(t *testing.T) {
 		})
 	}
 }
+
+// remat_dead.wat has loops storing more hoisted constants, integer and float, than the registers
+// left free by their loop-carried values hold. Each constant is rematerialized at its store, so its
+// load before the loop goes unread and is dropped. Its last loop keeps its constants in registers,
+// so their loads must stay. This checks what the loops store is unchanged.
+//
+//go:embed testdata/remat_dead.wasm
+var rematDeadWasm []byte
+
+func TestHoistedConstantsRematerialized(t *testing.T) {
+	if !platform.CompilerSupported() {
+		t.Skip()
+	}
+	ctx := context.Background()
+	run := func(cfg wazy.RuntimeConfig) (results []uint64, mem []byte) {
+		r := wazy.NewRuntimeWithConfig(ctx, cfg)
+		defer r.Close(ctx)
+		m, err := r.Instantiate(ctx, rematDeadWasm)
+		require.NoError(t, err)
+		for _, name := range []string{"i", "f", "k"} {
+			res, err := m.ExportedFunction(name).Call(ctx, 3)
+			require.NoError(t, err)
+			results = append(results, res...)
+		}
+		mem, ok := m.Memory().Read(0, 4096)
+		require.True(t, ok)
+		return results, append([]byte(nil), mem...)
+	}
+	expResults, expMem := run(wazy.NewRuntimeConfigInterpreter())
+	results, mem := run(wazy.NewRuntimeConfigCompiler().WithTiering(false))
+	require.Equal(t, expResults, results)
+	require.Equal(t, expMem, mem)
+}

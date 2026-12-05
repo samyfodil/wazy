@@ -293,13 +293,14 @@ func TestMachineMachineswap(t *testing.T) {
 	}
 }
 
-// TestMachine_pairSpillAccesses covers the STP/LDP folding of neighbouring spill
-// accesses. The expected encoding is "Load/store register pair (signed offset)"
+// TestMachine_pairAccesses covers the STP/LDP folding of neighbouring accesses of
+// one base register. The expected encoding is "Load/store register pair (signed offset)"
 // from the Arm ARM: the immediate is the low slot's offset in units of 8 bytes,
 // Rt takes the low slot and Rt2 the high one -- so a descending pair has to swap
 // the two registers, not the offset.
-func TestMachine_pairSpillAccesses(t *testing.T) {
-	// spillAccess builds `str/ldr <r>, [<base>, #off]` as the spill helpers emit it.
+func TestMachine_pairAccesses(t *testing.T) {
+	// spillAccess builds `str/ldr <r>, [<base>, #off]` as the spill helpers and loads and
+	// stores of a constant offset emit it.
 	spillAccess := func(m *machine, load bool, r, base regalloc.VReg, off int64) *instruction {
 		amode := m.amodePool.Allocate()
 		*amode = addressMode{kind: addressModeKindRegUnsignedImm12, rn: base, imm: off}
@@ -425,7 +426,59 @@ func TestMachine_pairSpillAccesses(t *testing.T) {
 					spillAccess(m, false, x2VReg, x9VReg, 24),
 				}
 			},
-			exp: "\n\tstr x1, [x9, #0x10]\n\tstr x2, [x9, #0x18]\n",
+			exp: "\n\tstp x1, x2, [x9, #0x10]\n",
+		},
+		{
+			name: "loads of a base other than SP",
+			build: func(m *machine) []*instruction {
+				return []*instruction{
+					spillAccess(m, true, x1VReg, x9VReg, 8),
+					spillAccess(m, true, x2VReg, x9VReg, 0),
+				}
+			},
+			exp: "\n\tldp x2, x1, [x9]\n",
+		},
+		{
+			name: "two bases",
+			build: func(m *machine) []*instruction {
+				return []*instruction{
+					spillAccess(m, true, x1VReg, x9VReg, 16),
+					spillAccess(m, true, x2VReg, x10VReg, 24),
+				}
+			},
+			exp: "\n\tldr x1, [x9, #0x10]\n\tldr x2, [x10, #0x18]\n",
+		},
+		{
+			// The second load would read from what the first loaded.
+			name: "the first load into the base",
+			build: func(m *machine) []*instruction {
+				return []*instruction{
+					spillAccess(m, true, x9VReg, x9VReg, 16),
+					spillAccess(m, true, x2VReg, x9VReg, 24),
+				}
+			},
+			exp: "\n\tldr x9, [x9, #0x10]\n\tldr x2, [x9, #0x18]\n",
+		},
+		{
+			// Without writeback LDP reads its base before loading either register.
+			name: "the second load into the base",
+			build: func(m *machine) []*instruction {
+				return []*instruction{
+					spillAccess(m, true, x2VReg, x9VReg, 16),
+					spillAccess(m, true, x9VReg, x9VReg, 24),
+				}
+			},
+			exp: "\n\tldp x2, x9, [x9, #0x10]\n",
+		},
+		{
+			name: "the same register stored twice",
+			build: func(m *machine) []*instruction {
+				return []*instruction{
+					spillAccess(m, false, x1VReg, x9VReg, 16),
+					spillAccess(m, false, x1VReg, x9VReg, 24),
+				}
+			},
+			exp: "\n\tstp x1, x1, [x9, #0x10]\n",
 		},
 		{
 			// A block boundary is a nop0 (see StartBlock/EndBlock), so it breaks the
@@ -444,7 +497,7 @@ func TestMachine_pairSpillAccesses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, m := newSetupWithMockContext()
 			chain(m, tc.build(m)...)
-			m.pairSpillAccesses()
+			m.pairAccesses()
 			require.Equal(t, tc.exp, m.Format())
 		})
 	}
@@ -453,18 +506,25 @@ func TestMachine_pairSpillAccesses(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			load bool
+			base regalloc.VReg
 			exp  string
 		}{
 			{name: "stp", exp: "e10b01a9"},
 			{name: "ldp", load: true, exp: "e10b41a9"},
+			{name: "stp x9", base: x9VReg, exp: "210901a9"},
+			{name: "ldp x9", load: true, base: x9VReg, exp: "210941a9"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				_, _, m := newSetupWithMockContext()
+				base := tc.base
+				if base == 0 {
+					base = spVReg
+				}
 				chain(m,
-					spillAccess(m, tc.load, x1VReg, spVReg, 16),
-					spillAccess(m, tc.load, x2VReg, spVReg, 24),
+					spillAccess(m, tc.load, x1VReg, base, 16),
+					spillAccess(m, tc.load, x2VReg, base, 24),
 				)
-				m.pairSpillAccesses()
+				m.pairAccesses()
 				m.encode(m.rootInstr)
 				require.Equal(t, tc.exp, hex.EncodeToString(m.compiler.Buf()))
 			})

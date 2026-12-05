@@ -777,26 +777,14 @@ func (o *onePass) retarget(from, to regalloc.RealReg) bool {
 	return true
 }
 
-var (
-	memoryInstanceBufOffset     = wasm.MemoryInstanceBufferOffset()
-	_, memoryInstanceSizeOffset = wasm.MemoryInstanceNativeGrowOffsets()
-)
-
-// ensureMemory has the memory's base and length in their registers: an imported memory's are in its
-// instance, which the module context points to.
+// ensureMemory has the memory's base and length in their registers.
 func (o *onePass) ensureMemory() {
 	if o.memValid {
 		return
 	}
 	off := o.offsets.MemoryOffset(0).I64()
-	if o.ImportedMemory {
-		o.load(opMemLen, moduleCtxArgVReg, off, 64)
-		o.load(opMemBase, opMemLen, int64(memoryInstanceBufOffset), 64)
-		o.load(opMemLen, opMemLen, int64(memoryInstanceSizeOffset), 64)
-	} else {
-		o.load(opMemBase, moduleCtxArgVReg, off, 64)
-		o.load(opMemLen, moduleCtxArgVReg, off+8, 64)
-	}
+	o.load(opMemBase, moduleCtxArgVReg, off, 64)
+	o.load(opMemLen, moduleCtxArgVReg, off+8, 64)
 	o.memValid, o.limit = true, 0
 }
 

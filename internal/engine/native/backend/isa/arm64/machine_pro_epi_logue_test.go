@@ -2,10 +2,12 @@ package arm64
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend"
 	"github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
+	"github.com/samyfodil/wazy/internal/engine/native/ssa"
 	"github.com/samyfodil/wazy/internal/testing/require"
 )
 
@@ -254,6 +256,156 @@ func TestMachine_postRegAlloc(t *testing.T) {
 	}
 }
 
+func TestMachine_postRegAlloc_deadConstants(t *testing.T) {
+	lc := func(m *machine, v uint64, typ ssa.Type, dst regalloc.VReg) *instruction {
+		return m.allocateInstr().asLoadConstBlockArg(v, typ, dst)
+	}
+	add := func(m *machine) *instruction {
+		i := m.allocateInstr()
+		i.asALU(aluOpAdd, x2VReg, operandNR(x1VReg), operandNR(x1VReg), true)
+		return i
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(m *machine) []*instruction
+		exp   string
+	}{
+		{
+			name: "overwritten by the next constant",
+			setup: func(m *machine) []*instruction {
+				return []*instruction{lc(m, 0x10000, ssa.TypeI64, x1VReg), lc(m, 0x20000, ssa.TypeI64, x1VReg), add(m)}
+			},
+			exp: `
+	load_const_block_arg x1, 0x20000
+	orr x1, xzr, #0x20000
+	add x2, x1, x1
+	udf
+`,
+		},
+		{
+			name: "read first",
+			setup: func(m *machine) []*instruction {
+				return []*instruction{lc(m, 0x10000, ssa.TypeI64, x1VReg), add(m), lc(m, 0x20000, ssa.TypeI64, x1VReg)}
+			},
+			exp: `
+	load_const_block_arg x1, 0x10000
+	orr x1, xzr, #0x10000
+	add x2, x1, x1
+	load_const_block_arg x1, 0x20000
+	orr x1, xzr, #0x20000
+	udf
+`,
+		},
+		{
+			name: "other registers in between",
+			setup: func(m *machine) []*instruction {
+				k := m.allocateInstr()
+				k.asMOVK(x3VReg, 1, 1, true)
+				return []*instruction{lc(m, 0x10000, ssa.TypeI64, x1VReg), lc(m, 5, ssa.TypeI32, x4VReg), k, lc(m, 7, ssa.TypeI64, x1VReg), add(m)}
+			},
+			exp: `
+	load_const_block_arg x4, 0x5
+	movz w4, #0x5, lsl 0
+	movk x3, #0x1, lsl 16
+	load_const_block_arg x1, 0x7
+	orr x1, xzr, #0x7
+	add x2, x1, x1
+	udf
+`,
+		},
+		{
+			name: "partial write",
+			setup: func(m *machine) []*instruction {
+				k := m.allocateInstr()
+				k.asMOVK(x1VReg, 1, 1, true)
+				return []*instruction{lc(m, 0x10000, ssa.TypeI64, x1VReg), k, add(m)}
+			},
+			exp: `
+	load_const_block_arg x1, 0x10000
+	orr x1, xzr, #0x10000
+	movk x1, #0x1, lsl 16
+	add x2, x1, x1
+	udf
+`,
+		},
+		{
+			name: "lane write",
+			setup: func(m *machine) []*instruction {
+				ins := m.allocateInstr()
+				ins.asMovToVec(v1VReg, operandNR(x2VReg), vecArrangementD, vecIndex(1))
+				return []*instruction{lc(m, 0x3ff0000000000000, ssa.TypeF64, v1VReg), ins}
+			},
+			exp: `
+	load_const_block_arg d1, 0x3ff0000000000000
+	fmov d1, #1
+	ins v1.d[1], x2
+	udf
+`,
+		},
+		{
+			name: "float",
+			setup: func(m *machine) []*instruction {
+				return []*instruction{lc(m, 0x3ff0000000000000, ssa.TypeF64, v1VReg), lc(m, 0x4000000000000000, ssa.TypeF64, v1VReg)}
+			},
+			exp: `
+	load_const_block_arg d1, 0x4000000000000000
+	fmov d1, #2
+	udf
+`,
+		},
+		{
+			name: "self copy",
+			setup: func(m *machine) []*instruction {
+				return []*instruction{lc(m, 0x10000, ssa.TypeI64, x1VReg), m.allocateInstr().asMove64(x1VReg, x1VReg), lc(m, 3, ssa.TypeI64, x1VReg), add(m)}
+			},
+			exp: `
+	load_const_block_arg x1, 0x3
+	orr x1, xzr, #0x3
+	add x2, x1, x1
+	udf
+`,
+		},
+		{
+			name: "past the lookahead",
+			setup: func(m *machine) []*instruction {
+				is := []*instruction{lc(m, 0x10000, ssa.TypeI64, x1VReg)}
+				for range 64 {
+					is = append(is, m.allocateInstr().asMove64(x3VReg, x4VReg))
+				}
+				return append(is, lc(m, 3, ssa.TypeI64, x1VReg))
+			},
+			exp: "\n\tload_const_block_arg x1, 0x10000\n\torr x1, xzr, #0x10000\n" + strings.Repeat("\tmov x3, x4\n", 64) +
+				"\tload_const_block_arg x1, 0x3\n\torr x1, xzr, #0x3\n\tudf\n",
+		},
+		{
+			name: "label first",
+			setup: func(m *machine) []*instruction {
+				return []*instruction{lc(m, 0x10000, ssa.TypeI64, x1VReg), m.allocateInstr().asNop0(), lc(m, 3, ssa.TypeI64, x1VReg), add(m)}
+			},
+			exp: `
+	load_const_block_arg x1, 0x10000
+	orr x1, xzr, #0x10000
+	load_const_block_arg x1, 0x3
+	orr x1, xzr, #0x3
+	add x2, x1, x1
+	udf
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, m := newSetupWithMockContext()
+			cur := m.allocateInstr().asNop0()
+			m.rootInstr = cur
+			for _, i := range tc.setup(m) {
+				cur = linkInstr(cur, i)
+			}
+			linkInstr(cur, m.allocateInstr().asUDF())
+			m.postRegAlloc()
+			require.Equal(t, tc.exp, m.Format())
+		})
+	}
+}
+
 func TestMachine_insertStackBoundsCheck(t *testing.T) {
 	for _, tc := range []struct {
 		exp               string
@@ -262,7 +414,7 @@ func TestMachine_insertStackBoundsCheck(t *testing.T) {
 		{
 			requiredStackSize: 0xfff_0,
 			exp: `
-	movz x27, #0xfef0, lsl 0
+	movz x27, #0xfbf0, lsl 0
 	sub x27, sp, x27
 	ldr x11, [x22, #0x28]
 	subs xzr, x27, x11

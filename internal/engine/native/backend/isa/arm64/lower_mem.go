@@ -286,7 +286,14 @@ func (m *machine) lowerStore(si *ssa.Instruction) {
 	value, ptr, offset, storeSizeInBits := si.StoreData()
 	amode := m.lowerToAddressMode(ptr, offset, storeSizeInBits)
 
-	valueOp := m.getOperand_NR(m.compiler.ValueDefinition(value), extModeNone)
+	var valueOp operand
+	if def := m.compiler.ValueDefinition(value); storeSizeInBits <= 64 && def.IsFromInstr() && def.Instr.Constant() && def.Instr.ConstantVal() == 0 {
+		// Zero, of any type, is the zero register's bits.
+		def.Instr.MarkLowered()
+		valueOp = operandNR(xzrVReg)
+	} else {
+		valueOp = m.getOperand_NR(def, extModeNone)
+	}
 	store := m.allocateInstr()
 	store.asStore(valueOp, amode, storeSizeInBits)
 	m.insert(store)
@@ -497,7 +504,7 @@ func (m *machine) collectAddends(ptr ssa.Value, size byte) (addends32 *nativeapi
 				// Sign-extension of a 32-bit constant can be merged into the offset.
 				offset += int64(int32(inputDef.Instr.ConstantVal())) // sign-extend!
 			default:
-				m.addends32.Enqueue(addend32{r: m.getOperand_NR(inputDef, extModeNone).nr(), ext: ext})
+				m.addends32.Enqueue(addend32{r: m.index32(input), ext: ext})
 			}
 			def.Instr.MarkLowered()
 			continue
@@ -517,8 +524,7 @@ func (m *machine) collectAddends(ptr ssa.Value, size byte) (addends32 *nativeapi
 					if ext == ssa.OpcodeSExtend {
 						eop = extendOpSXTW
 					}
-					in := targetDef.Instr.Arg()
-					m.shiftedIndex = addend32{r: m.getOperand_NR(m.compiler.ValueDefinition(in), extModeNone).nr(), ext: eop}
+					m.shiftedIndex = addend32{r: m.index32(targetDef.Instr.Arg()), ext: eop}
 					targetDef.Instr.MarkLowered()
 				} else {
 					// A 64-bit index scaled: [base, x_index, lsl #n].
@@ -538,6 +544,12 @@ func (m *machine) collectAddends(ptr ssa.Value, size byte) (addends32 *nativeapi
 		}
 	}
 	return &m.addends32, &m.addends64, offset
+}
+
+// index32 returns the register an extended-register address mode reads the 32-bit index v from, of which
+// the mode reads the low 32 bits alone.
+func (m *machine) index32(v ssa.Value) regalloc.VReg {
+	return m.getOperand_NR(m.def32(v), extModeNone).nr()
 }
 
 func (m *machine) addConstToReg64(r regalloc.VReg, c int64) (rd regalloc.VReg) {

@@ -5,6 +5,7 @@ import (
 
 	"github.com/samyfodil/wazy/internal/engine/native/backend"
 	"github.com/samyfodil/wazy/internal/engine/native/backend/regalloc"
+	"github.com/samyfodil/wazy/internal/engine/native/ssa"
 	"github.com/samyfodil/wazy/internal/testing/require"
 )
 
@@ -287,4 +288,25 @@ func TestMachine_threadJump(t *testing.T) {
 	} {
 		require.Equal(t, tc.to, m.threadJump(tc.from), tc.from)
 	}
+}
+
+func TestMachine_ShareSpillSlot(t *testing.T) {
+	ctx, _, m := newSetupWithMockContext()
+	f := &regAllocFn{m: m}
+	owner, v, remat, narrow := regalloc.VReg(100), regalloc.VReg(101), regalloc.VReg(102), regalloc.VReg(103)
+	ctx.typeOf = map[regalloc.VRegID]ssa.Type{owner.ID(): ssa.TypeI64, v.ID(): ssa.TypeI64, remat.ID(): ssa.TypeI64, narrow.ID(): ssa.TypeI32}
+	m.remat[remat.ID()] = 7
+
+	require.True(t, f.ShareSpillSlot(v, owner))
+	require.False(t, f.ShareSpillSlot(remat, owner), "a rematerialized value is never stored, so its reload would not find it")
+	require.False(t, f.ShareSpillSlot(narrow, owner), "an i32 in an i64's slot leaves half of what the i64 reloads unwritten, "+
+		"or sizes the slot so the i64 overwrites the next")
+	require.False(t, f.ShareSpillSlot(owner, narrow))
+	slot := m.getVRegSpillSlotOffsetFromSP(owner.ID(), 8)
+	require.Equal(t, slot, m.getVRegSpillSlotOffsetFromSP(v.ID(), 8))
+	require.NotEqual(t, slot, m.getVRegSpillSlotOffsetFromSP(remat.ID(), 8))
+
+	m.Reset()
+	require.NotEqual(t, m.getVRegSpillSlotOffsetFromSP(owner.ID(), 8), m.getVRegSpillSlotOffsetFromSP(v.ID(), 8),
+		"the next function's values share nothing")
 }

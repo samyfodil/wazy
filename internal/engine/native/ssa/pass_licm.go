@@ -43,6 +43,7 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 	defBlk := b.licmDefBlk()
 	clobbers := b.licmContextClobbers(loopOf)
 	floatConsts, intConsts := make(map[*basicBlock]int), make(map[*basicBlock]int)
+	extends := extendsBefore{b: b, at: make(map[extendKey]*Instruction), scanned: make(map[*basicBlock]bool)}
 	// How many blocks each loop has, its inner loops' outside them.
 	loopBlocks := make(map[*basicBlock]int)
 	for _, blk := range b.reversePostOrderedBasicBlocks {
@@ -74,7 +75,7 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 				target = b.floatConstTarget(loopOf[blk.id], floatConsts)
 			}
 			if cur.opcode == OpcodeIconst && hoistIntConsts && multiInstructionConst(cur) &&
-				(constInstructions(cur) > 2 || loopBlocks[loopOf[blk.id]] <= smallLoopBlocks || b.everyIteration(blk, loopOf[blk.id])) {
+				(constInstructions(cur) > 2 && !manyBackEdges(loopOf[blk.id]) || loopBlocks[loopOf[blk.id]] <= smallLoopBlocks || b.everyIteration(blk, loopOf[blk.id])) {
 				// One register serves every use of a value: a copy already before the loop takes the rest.
 				if pre := b.dominators[loopOf[blk.id].id]; pre != nil {
 					if same := pre.pinnedConstLike(cur); same != nil {
@@ -94,6 +95,11 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 				// registers are what it spills: their limits stay where they are taken.
 				target = nil
 			}
+			if target != nil && cur.displacedBase && loopBlocks[loopOf[blk.id]] > smallLoopBlocks && !b.everyIteration(blk, loopOf[blk.id]) {
+				// So does a base far into a memory that only some of a large loop's cases take: one add
+				// where it is used, where before the loop it holds a register or a slot across the loop.
+				target = nil
+			}
 			if target != nil {
 				blk.removeInstruction(cur)
 				b.resolveArgumentAlias(cur)
@@ -109,6 +115,13 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 				if same := target.contextLoadLike(cur); same != nil {
 					// Every block of a loop reloads a memory's base, since none of them is on a linear
 					// path from the one before the loop; one load before the loop serves them all.
+					b.alias(cur.rValue, same.rValue)
+					defBlk[cur.rValue.ID()] = target
+					cur = next
+					continue
+				}
+				if same := extends.like(target, cur); same != nil {
+					// Every block of a loop wrapping or extending one value hoists a copy of its own.
 					b.alias(cur.rValue, same.rValue)
 					defBlk[cur.rValue.ID()] = target
 					cur = next
@@ -453,6 +466,50 @@ func (b *builder) limitLike(blk *basicBlock, sub *Instruction) *Instruction {
 	return nil
 }
 
+// extendsBefore finds, for a wrap or extension moving into a block, one of the same value already there.
+type extendsBefore struct {
+	b       *builder
+	at      map[extendKey]*Instruction
+	scanned map[*basicBlock]bool
+}
+
+type extendKey struct {
+	blk BasicBlockID
+	op  Opcode
+	v   ValueID
+	u1  uint64
+	typ Type
+}
+
+func isExtend(op Opcode) bool {
+	return op == OpcodeIreduce || op == OpcodeUExtend || op == OpcodeSExtend
+}
+
+// like returns the wrap or extension in blk that computes what instr does, recording instr as that for
+// blk where there is none.
+func (e *extendsBefore) like(blk *basicBlock, instr *Instruction) *Instruction {
+	if !isExtend(instr.opcode) {
+		return nil
+	}
+	if !e.scanned[blk] {
+		e.scanned[blk] = true
+		for cur := blk.rootInstr; cur != nil; cur = cur.next {
+			if isExtend(cur.opcode) {
+				k := extendKey{blk.id, cur.opcode, e.b.resolveAlias(cur.v).ID(), cur.u1, cur.typ}
+				if _, ok := e.at[k]; !ok {
+					e.at[k] = cur
+				}
+			}
+		}
+	}
+	k := extendKey{blk.id, instr.opcode, e.b.resolveAlias(instr.v).ID(), instr.u1, instr.typ}
+	if same, ok := e.at[k]; ok {
+		return same
+	}
+	e.at[k] = instr
+	return nil
+}
+
 func (blk *basicBlock) contextLoadLike(instr *Instruction) *Instruction {
 	for cur := blk.rootInstr; cur != nil; cur = cur.next {
 		if cur.contextLoad && cur.opcode == instr.opcode && cur.v == instr.v && cur.u1 == instr.u1 && cur.typ == instr.typ {
@@ -570,8 +627,9 @@ var hoistIntConsts = runtime.GOARCH == "arm64"
 // yield, and yield, after a countdown or strip-mined stretch of iterations (see Countdown). A dispatch
 // loop's cases that each check on their way back are not those: only one of them runs an iteration. A
 // constant used only in some of a dispatch loop's cases, kept in a register across the whole loop, costs
-// the other cases a register; one taking three instructions or more to make goes before the loop anyway,
-// and so does any constant of a loop of at most smallLoopBlocks blocks, which has no many cases.
+// the other cases a register; one taking three instructions or more to make goes before the loop anyway
+// unless the loop has manyBackEdges, and so does any constant of a loop of at most smallLoopBlocks
+// blocks, which has no many cases.
 func (b *builder) everyIteration(blk, header *basicBlock) bool {
 	for _, p := range header.preds {
 		pred := p.blk
@@ -582,6 +640,11 @@ func (b *builder) everyIteration(blk, header *basicBlock) bool {
 	}
 	return true
 }
+
+// manyBackEdges reports whether more than one block of header's loop branches back to it, as each case
+// of a dispatch loop does. A constant pinned across such a loop is made again on the back edge of each
+// case that needed its register, every time that case runs, however many instructions it takes to make.
+func manyBackEdges(header *basicBlock) bool { return len(header.preds) > 2 }
 
 // multiInstructionConst reports whether the integer constant instr takes more than one instruction to
 // make on arm64: more than one of its 16-bit halfwords is neither all zeros nor, all at once, all ones.

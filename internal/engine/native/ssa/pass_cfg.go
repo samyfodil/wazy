@@ -166,22 +166,49 @@ func subPassLoopDetection(b *builder) {
 	}
 }
 
-// buildLoopNestingForest builds the loop nesting forest for the function.
+// passBuildLoopNestingForest builds the loop nesting forest for the function.
 // This must be called after branch splitting since it relies on the CFG.
+//
+// A block's parent is the header of the innermost loop that holds it, and a loop holds its header and the
+// blocks reaching a branch back to it without passing it: a block after a loop, though its header dominates
+// it, is in no loop of it. A header comes after the headers of the loops around it, so walking each loop in
+// that order leaves every block with the last, innermost, header whose walk found it.
 func passBuildLoopNestingForest(b *builder) {
-	ent := b.entryBlk()
-	doms := b.dominators
-	for _, blk := range b.reversePostOrderedBasicBlocks {
-		n := doms[blk.id]
-		for !n.loopHeader && n != ent {
-			n = doms[n.id]
+	n := b.basicBlocksPool.Allocated()
+	if cap(b.loopParent) < n {
+		b.loopParent = make([]*basicBlock, n)
+	}
+	parent := b.loopParent[:n]
+	clear(parent)
+	stack := b.blkStack3[:0]
+	for _, h := range b.reversePostOrderedBasicBlocks {
+		if !h.loopHeader {
+			continue
 		}
+		for i := range h.preds {
+			if p := h.preds[i].blk; p != h && p.Valid() && parent[p.id] != h && b.isDominatedBy(p, h) {
+				parent[p.id] = h
+				stack = append(stack, p)
+			}
+		}
+		for len(stack) > 0 {
+			blk := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for i := range blk.preds {
+				if p := blk.preds[i].blk; p != h && p.Valid() && parent[p.id] != h {
+					parent[p.id] = h
+					stack = append(stack, p)
+				}
+			}
+		}
+	}
+	b.blkStack3 = stack[:0]
 
-		if n == ent && blk.loopHeader {
+	for _, blk := range b.reversePostOrderedBasicBlocks {
+		if p := parent[blk.id]; p != nil {
+			p.loopNestingForestChildren = p.loopNestingForestChildren.Append(&b.varLengthBasicBlockPool, blk)
+		} else if blk.loopHeader {
 			b.loopNestingForestRoots = append(b.loopNestingForestRoots, blk)
-		} else if n == ent {
-		} else if n.loopHeader {
-			n.loopNestingForestChildren = n.loopNestingForestChildren.Append(&b.varLengthBasicBlockPool, blk)
 		}
 	}
 

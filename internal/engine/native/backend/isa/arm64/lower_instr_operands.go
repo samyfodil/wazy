@@ -300,6 +300,22 @@ func (m *machine) getOperand_SR_NR(def backend.SSAValueDefinition, mode extMode)
 	return m.getOperand_NR(def, mode)
 }
 
+// def32 is the definition to read the i32 v from where only the low 32 bits of a register are read.
+// A wrap of a 64-bit value leaves those bits as they are, so a wrap nothing else reads is not made:
+// v is read from the wrapped value's register, which no operand form folds.
+func (m *machine) def32(v ssa.Value) backend.SSAValueDefinition {
+	def := m.compiler.ValueDefinition(v)
+	if v.Type() != ssa.TypeI32 || !m.compiler.MatchInstr(def, ssa.OpcodeIreduce) {
+		return def
+	}
+	wrapped := m.compiler.ValueDefinition(def.Instr.Arg())
+	if wrapped.IsFromInstr() && wrapped.Instr.Constant() {
+		return def
+	}
+	def.Instr.MarkLowered()
+	return backend.SSAValueDefinition{V: wrapped.V}
+}
+
 // getOperand_ShiftImm_NR returns an operand of either operandKindShiftImm or operandKindNR from the given value (defined by `def).
 func (m *machine) getOperand_ShiftImm_NR(def backend.SSAValueDefinition, mode extMode, shiftBitWidth byte) (op operand) {
 	if !def.IsFromInstr() {

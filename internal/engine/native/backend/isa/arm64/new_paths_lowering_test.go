@@ -3,6 +3,7 @@ package arm64
 import (
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -839,6 +840,17 @@ func Test_aliasZeroExtended32(t *testing.T) {
 			"load": func(b ssa.Builder, arg ssa.Value) *ssa.Instruction {
 				return b.AllocateInstruction().AsLoad(arg, 0, ssa.TypeI32)
 			},
+			"ireduce": func(b ssa.Builder, arg ssa.Value) *ssa.Instruction {
+				return b.AllocateInstruction().AsIreduce(arg, ssa.TypeI32)
+			},
+			"icmp": func(b ssa.Builder, arg ssa.Value) *ssa.Instruction {
+				return b.AllocateInstruction().AsIcmp(arg, arg, ssa.IntegerCmpCondEqual)
+			},
+			"fcmp": func(b ssa.Builder, arg ssa.Value) *ssa.Instruction {
+				i := b.AllocateInstruction()
+				i.AsFcmp(arg, arg, ssa.FloatCmpCondEqual)
+				return i
+			},
 		} {
 			t.Run(name, func(t *testing.T) {
 				ctx, m, ext := setup(t, producer, false, 32, 64)
@@ -1034,4 +1046,92 @@ func TestMachine_LowerConditionalBranch_orOfIcmps(t *testing.T) {
 			require.Equal(t, tc.exp, formatEmittedInstructionsInCurrentBlock(m))
 		})
 	}
+}
+
+// TestMachine_LowerInstr_exitWithCode has a trap that is not conditional branch to the island a conditional
+// one of its code shares, in place of an exit sequence of its own, and to an island of its own where its
+// place in the source is tracked, which the island then stands for. A function with no island yet that
+// does not pin the execution context exits in place, as its first island would cost it a frame slot.
+func TestMachine_LowerInstr_exitWithCode(t *testing.T) {
+	// lower lowers three unconditional traps, after a conditional one if conditional, and returns the
+	// exit sequences and the branches they lowered to.
+	lower := func(t *testing.T, offset ssa.SourceOffset, conditional, pinned bool) (*machine, int, string) {
+		t.Helper()
+		ctx, b, m := newSetupWithMockContext()
+		m.maxSSABlockID, m.nextLabel = 1, 1
+		ctx.vRegCounter = 10
+		ctx.typeOf = map[regalloc.VRegID]ssa.Type{intToVReg(1).ID(): ssa.TypeI64}
+
+		blk := b.CurrentBlock()
+		execCtx := blk.AddParam(b, ssa.TypeI64)
+		c := blk.AddParam(b, ssa.TypeI32)
+		ctx.vRegMap[execCtx], ctx.vRegMap[c] = intToVReg(1), intToVReg(2)
+		ctx.definitions[execCtx] = backend.SSAValueDefinition{V: execCtx}
+		ctx.definitions[c] = backend.SSAValueDefinition{V: c}
+
+		m.ctxPinned = pinned
+		if conditional {
+			b.SetCurrentSourceOffset(ssa.SourceOffsetUnknown)
+			cond := b.AllocateInstruction()
+			cond.AsExitIfTrueWithCode(execCtx, c, nativeapi.ExitCodeUnreachable)
+			b.InsertInstruction(cond)
+			m.LowerInstr(cond)
+		}
+		for _, code := range []nativeapi.ExitCode{nativeapi.ExitCodeUnreachable, nativeapi.ExitCodeMemoryOutOfBounds, nativeapi.ExitCodeUnreachable} {
+			b.SetCurrentSourceOffset(offset)
+			instr := b.AllocateInstruction()
+			instr.AsExitWithCode(execCtx, code)
+			b.InsertInstruction(instr)
+			require.Equal(t, offset, instr.SourceOffset())
+			m.LowerInstr(instr)
+		}
+		emitted := formatEmittedInstructionsInCurrentBlock(m)
+		var jumps []string
+		for _, line := range strings.Split(emitted, "\n") {
+			if strings.HasPrefix(line, "b L") {
+				jumps = append(jumps, line)
+			}
+		}
+		slices.Sort(jumps)
+		return m, strings.Count(emitted, "exit_sequence"), strings.Join(jumps, ", ")
+	}
+
+	t.Run("no source offset shares its code's island", func(t *testing.T) {
+		m, exits, jumps := lower(t, ssa.SourceOffsetUnknown, true, false)
+		require.Equal(t, []trapIsland{
+			{code: nativeapi.ExitCodeUnreachable, l: 1, src: ssa.SourceOffsetUnknown},
+			{code: nativeapi.ExitCodeMemoryOutOfBounds, l: 2, src: ssa.SourceOffsetUnknown},
+		}, m.trapIslands)
+		require.Zero(t, exits)
+		require.Equal(t, "b L1, b L1, b L2", jumps)
+	})
+
+	t.Run("no island yet exits in place", func(t *testing.T) {
+		m, exits, jumps := lower(t, ssa.SourceOffsetUnknown, false, false)
+		require.Zero(t, len(m.trapIslands))
+		require.Equal(t, 3, exits)
+		require.Equal(t, "", jumps)
+	})
+
+	t.Run("pinned context takes the first island", func(t *testing.T) {
+		m, exits, jumps := lower(t, ssa.SourceOffsetUnknown, false, true)
+		require.Equal(t, []trapIsland{
+			{code: nativeapi.ExitCodeUnreachable, l: 1, src: ssa.SourceOffsetUnknown},
+			{code: nativeapi.ExitCodeMemoryOutOfBounds, l: 2, src: ssa.SourceOffsetUnknown},
+		}, m.trapIslands)
+		require.Zero(t, exits)
+		require.Equal(t, "b L1, b L1, b L2", jumps)
+	})
+
+	t.Run("source offset gets an island of its own", func(t *testing.T) {
+		m, exits, jumps := lower(t, ssa.SourceOffset(0x1234), true, false)
+		require.Zero(t, exits)
+		require.Equal(t, []trapIsland{
+			{code: nativeapi.ExitCodeUnreachable, l: 1, src: ssa.SourceOffsetUnknown},
+			{code: nativeapi.ExitCodeUnreachable, l: 2, src: 0x1234},
+			{code: nativeapi.ExitCodeMemoryOutOfBounds, l: 3, src: 0x1234},
+			{code: nativeapi.ExitCodeUnreachable, l: 4, src: 0x1234},
+		}, m.trapIslands)
+		require.Equal(t, "b L2, b L3, b L4", jumps)
+	})
 }

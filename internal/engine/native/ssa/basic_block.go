@@ -123,6 +123,8 @@ type (
 		// unlikelySucc is the successor a branch hint says this block rarely goes to, or nil. See
 		// Builder.MarkUnlikelyEdge.
 		unlikelySucc *basicBlock
+		// replaysBounds is true if this block is a replay passReplayBoundsChecksOpt made.
+		replaysBounds bool
 
 		// child and sibling are the ones in the dominator tree.
 		child, sibling *basicBlock
@@ -305,6 +307,7 @@ func resetBasicBlock(bb *basicBlock) {
 	bb.reversePostOrder = -1
 	bb.visited = 0
 	bb.unlikelySucc = nil
+	bb.replaysBounds = false
 	bb.loopNestingForestChildren = basicBlockVarLengthNil
 	bb.loopHeader = false
 	bb.sibling = nil

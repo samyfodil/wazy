@@ -2,7 +2,6 @@ package native
 
 import (
 	"encoding/binary"
-	"runtime"
 	"strconv"
 	"testing"
 	"unsafe"
@@ -95,21 +94,11 @@ func TestModuleEngine_setupOpaque(t *testing.T) {
 				require.Equal(t, expLen, actualLen)
 			}
 			if tc.offset.MemoriesBegin >= 0 && tc.m.Source.ImportMemoryCount > 0 {
-				imported := &moduleEngine{
-					opaque: []byte{1, 2, 3},
-					module: &wasm.ModuleInstance{Memories: []*wasm.MemoryInstance{tc.m.Memories[0]}, Source: &wasm.Module{}},
-					parent: &compiledModule{offsets: nativeapi.ModuleContextOffsetData{MemoriesBegin: -1}},
-				}
-				imported.opaquePtr = &imported.opaque[0]
-				m.ResolveImportedMemory(0, 0, imported)
-
-				actualPtr := uintptr(binary.LittleEndian.Uint64(m.opaque[tc.offset.MemoriesBegin:]))
-				expPtr := uintptr(unsafe.Pointer(tc.m.Memories[0]))
-				require.Equal(t, expPtr, actualPtr)
-
-				actualOpaquePtr := uintptr(binary.LittleEndian.Uint64(m.opaque[tc.offset.MemoriesBegin+8:]))
-				require.Equal(t, uintptr(unsafe.Pointer(imported.opaquePtr)), actualOpaquePtr)
-				runtime.KeepAlive(imported)
+				m.ResolveImportedMemory(0, 0, nil)
+				mem := tc.m.Memories[0]
+				require.Equal(t, uint64(uintptr(unsafe.Pointer(&mem.Buffer[0]))), binary.LittleEndian.Uint64(m.opaque[tc.offset.MemoriesBegin:]))
+				require.Equal(t, uint64(len(mem.Buffer)), binary.LittleEndian.Uint64(m.opaque[tc.offset.MemoriesBegin+8:]))
+				require.Equal(t, uint64(uintptr(unsafe.Pointer(mem))), binary.LittleEndian.Uint64(m.opaque[tc.offset.MemoriesBegin+16:]))
 			}
 			if tc.offset.GlobalsBegin >= 0 {
 				for i, g := range tc.m.Globals {
@@ -359,29 +348,6 @@ func TestModuleEngine_ResolveImportedFunction_multilevel(t *testing.T) {
 			require.Equal(t, tc.expImportedFunction.indexInModule, binary.LittleEndian.Uint32(buf[20:]))
 		})
 	}
-}
-
-func TestModuleEngine_ResolveImportedMemory_reexported(t *testing.T) {
-	m := &moduleEngine{
-		parent: &compiledModule{offsets: nativeapi.ModuleContextOffsetData{
-			MemoriesBegin: 50,
-		}},
-		opaque: make([]byte, 100),
-	}
-
-	importedME := &moduleEngine{
-		parent: &compiledModule{offsets: nativeapi.ModuleContextOffsetData{
-			MemoriesBegin: 1000,
-		}},
-		module: &wasm.ModuleInstance{Source: &wasm.Module{ImportMemoryCount: 1}},
-		opaque: make([]byte, 2000),
-	}
-	binary.LittleEndian.PutUint64(importedME.opaque[1000:], 0x1234567890abcdef)
-	binary.LittleEndian.PutUint64(importedME.opaque[1000+8:], 0xabcdef1234567890)
-
-	m.ResolveImportedMemory(0, 0, importedME)
-	require.Equal(t, uint64(0x1234567890abcdef), binary.LittleEndian.Uint64(m.opaque[50:]))
-	require.Equal(t, uint64(0xabcdef1234567890), binary.LittleEndian.Uint64(m.opaque[50+8:]))
 }
 
 func Test_functionInstance_offsets(t *testing.T) {

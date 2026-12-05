@@ -17,8 +17,6 @@ func Test_Offsets(t *testing.T) {
 		// differ from what the compiler would emit.
 		t.Skip("the native compiler does not run on a 32-bit platform")
 	}
-	var memInstance wasm.MemoryInstance
-	require.Equal(t, uint32(unsafe.Offsetof(memInstance.Buffer)), memoryInstanceBufOffset)
 	capacityOffset, sizeOffset := wasm.MemoryInstanceNativeGrowOffsets()
 	require.Equal(t, capacityOffset, memoryInstanceNativeGrowCapOffset)
 	require.Equal(t, sizeOffset, memoryInstanceSizeOffset)

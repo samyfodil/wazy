@@ -21,7 +21,8 @@ import (
 // Currently, we just place blocks using the DFS reverse post-order of the dominator tree with the heuristics:
 //  1. a split edge trampoline towards a loop header will be placed as a fallthrough.
 //  2. we invert the brz and brnz if it makes the fallthrough more likely.
-//  3. the blocks a branch hint says are rarely reached go after all the others (see moveColdBlocksLast).
+//  3. the blocks a branch hint says are rarely reached go after all the others (see moveColdBlocksLast), and so
+//     do the ways out of a loop to code in none (see markLoopExitsUnlikely).
 //
 // The second heuristic is done in maybeInvertBranches function.
 func passLayoutBlocks(b *builder) {
@@ -29,13 +30,17 @@ func passLayoutBlocks(b *builder) {
 	// so we store the currently existing basic blocks in nonSplitBlocks temporarily.
 	// That way we can iterate over the original basic blocks while appending new ones into reversePostOrderedBasicBlocks.
 	nonSplitBlocks := b.blkStack[:0]
+	hinted := b.unlikelyEdges
+	if b.markLoopExitsUnlikely() {
+		b.unlikelyEdges = true
+	}
 	if b.unlikelyEdges {
 		for _, blk := range b.reversePostOrderedBasicBlocks {
 			if blk.Valid() {
 				nonSplitBlocks = append(nonSplitBlocks, blk)
 			}
 		}
-		b.moveColdBlocksLast(nonSplitBlocks)
+		b.moveColdBlocksLast(nonSplitBlocks, !hinted)
 		for i := 0; i+1 < len(nonSplitBlocks); i++ {
 			_ = maybeInvertBranches(b, nonSplitBlocks[i], nonSplitBlocks[i+1])
 		}
@@ -156,6 +161,99 @@ func passLayoutBlocks(b *builder) {
 	b.blkStack2 = uninsertedTrampolines[:0]
 }
 
+// markLoopExitsUnlikely marks as unlikely, where no branch hint says otherwise, each edge from a block in a loop
+// to one in no loop, and that leads to no loop, whose other edge stays in one, and reports whether it marked
+// any. A loop runs its body more often than it leaves it for the end of the function, so the body stays together
+// and those ways out, a loop of many exits laying them out among its body otherwise, go after it. A way on to
+// another loop is no colder than that loop.
+func (b *builder) markLoopExitsUnlikely() (marked bool) {
+	inLoop, toLoop := b.loopSets()
+	for _, blk := range b.reversePostOrderedBasicBlocks {
+		if !blk.Valid() || !inLoop[blk.id] || blk.unlikelySucc != nil || len(blk.success) != 2 {
+			continue
+		}
+		if exit := loopExit(blk.success[0], blk.success[1], inLoop, toLoop); exit != nil {
+			blk.unlikelySucc, marked = exit, true
+		}
+	}
+	return marked
+}
+
+// loopExit returns whichever of s0 and s1, the two ways on from a block in a loop, goes to no loop and leads
+// to none where the other stays in one, or nil. See markLoopExitsUnlikely.
+func loopExit(s0, s1 *basicBlock, inLoop, toLoop []bool) *basicBlock {
+	if s0.ReturnBlock() || s1.ReturnBlock() || inLoop[s0.id] == inLoop[s1.id] {
+		return nil
+	}
+	if inLoop[s0.id] {
+		s0 = s1
+	}
+	if toLoop[s0.id] {
+		return nil
+	}
+	return s0
+}
+
+// loopSets returns, by block ID, whether a block is in a loop, and whether it reaches a loop's header.
+func (b *builder) loopSets() (inLoop, toLoop []bool) {
+	n := b.basicBlocksPool.Allocated()
+	if cap(b.inLoop) < n {
+		b.inLoop = make([]bool, n)
+	}
+	inLoop = b.inLoop[:n]
+	clear(inLoop)
+	// A loop's body is its header and the blocks reaching a branch back to it without passing it. An outer
+	// header comes before the headers inside its loop, and a walk back from a loop's latch stops at its header,
+	// which dominates the body, so the walk of an inner loop finds its blocks already in a loop and stops.
+	stack := b.blkStack3[:0]
+	for _, h := range b.reversePostOrderedBasicBlocks {
+		if !h.Valid() || !h.loopHeader || inLoop[h.id] {
+			continue
+		}
+		inLoop[h.id] = true
+		for i := range h.preds {
+			if p := h.preds[i].blk; p.Valid() && !inLoop[p.id] && b.isDominatedBy(p, h) {
+				inLoop[p.id] = true
+				stack = append(stack, p)
+			}
+		}
+		for len(stack) > 0 {
+			blk := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for i := range blk.preds {
+				if p := blk.preds[i].blk; p.Valid() && !inLoop[p.id] {
+					inLoop[p.id] = true
+					stack = append(stack, p)
+				}
+			}
+		}
+	}
+	// toLoop is whether a block reaches a loop's header.
+	if cap(b.toLoop) < n {
+		b.toLoop = make([]bool, n)
+	}
+	toLoop = b.toLoop[:n]
+	clear(toLoop)
+	for _, h := range b.reversePostOrderedBasicBlocks {
+		if h.Valid() && h.loopHeader && !toLoop[h.id] {
+			toLoop[h.id] = true
+			stack = append(stack, h)
+		}
+	}
+	for len(stack) > 0 {
+		blk := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for i := range blk.preds {
+			if p := blk.preds[i].blk; p.Valid() && !toLoop[p.id] {
+				toLoop[p.id] = true
+				stack = append(stack, p)
+			}
+		}
+	}
+	b.blkStack3 = stack[:0]
+	return inLoop, toLoop
+}
+
 // visitedPendingTrampoline is basicBlock.visited for a split edge trampoline waiting to be placed before its
 // target. Whether a block is already placed is told by visited alone, not by comparing reverse post-order
 // numbers, because moveColdBlocksLast places blocks out of that order.
@@ -170,7 +268,10 @@ const visitedPendingTrampoline = 3
 // cold blocks can drop the only predecessor that came first. So the hot blocks are laid out by a depth-first
 // walk of their own over the likely edges, and then each cold region by one from the unlikely edge into it. A
 // depth-first walk puts every block after the one it was reached from.
-func (b *builder) moveColdBlocksLast(order []*basicBlock) {
+//
+// With keepOrder, where no branch hint asks for the hot blocks to follow the likely edges, they keep the order
+// they have if that is valid (see partitionCold).
+func (b *builder) moveColdBlocksLast(order []*basicBlock, keepOrder bool) {
 	n := b.basicBlocksPool.Allocated()
 	if cap(b.layoutSeen) < n {
 		b.layoutSeen = make([]bool, n)
@@ -181,6 +282,10 @@ func (b *builder) moveColdBlocksLast(order []*basicBlock) {
 	laidOut := b.blkStack3[:0]
 	entry := b.entryBlk()
 	laidOut = b.layoutDepthFirst(laidOut, entry, seen, true)
+	if keepOrder && b.partitionCold(order, seen) {
+		b.blkStack3 = laidOut[:0]
+		return
+	}
 	for i := 0; i < len(laidOut); i++ {
 		if cold := laidOut[i].unlikelySucc; cold != nil && cold.Valid() && !cold.ReturnBlock() && !seen[cold.id] {
 			laidOut = b.layoutDepthFirst(laidOut, cold, seen, false)
@@ -190,6 +295,43 @@ func (b *builder) moveColdBlocksLast(order []*basicBlock) {
 		copy(order, laidOut)
 	} // else a block only a removed edge reached: keep the plain order, which is always valid.
 	b.blkStack3 = laidOut[:0]
+}
+
+// partitionCold moves the blocks of order that are not hot, as hot tells, after the ones that are, each keeping
+// its place among its own, and reports whether it did. It does not where a hot block would come before all of its
+// predecessors, which it can where one that came before it was cold.
+func (b *builder) partitionCold(order []*basicBlock, hot []bool) bool {
+	parted := b.layoutParted[:0]
+	for _, cold := range [2]bool{false, true} {
+		for _, blk := range order {
+			if hot[blk.id] != cold {
+				parted = append(parted, blk)
+			}
+		}
+	}
+	b.layoutParted = parted[:0]
+	if cap(b.layoutPlaced) < len(hot) {
+		b.layoutPlaced = make([]bool, len(hot))
+	}
+	placed := b.layoutPlaced[:len(hot)]
+	clear(placed)
+	for i, blk := range parted {
+		if i > 0 && !anyPlaced(blk, placed) {
+			return false
+		}
+		placed[blk.id] = true
+	}
+	copy(order, parted)
+	return true
+}
+
+func anyPlaced(blk *basicBlock, placed []bool) bool {
+	for i := range blk.preds {
+		if placed[blk.preds[i].blk.id] {
+			return true
+		}
+	}
+	return false
 }
 
 // layoutDepthFirst appends to laidOut, in reverse post-order, the blocks a depth-first walk from root reaches

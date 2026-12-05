@@ -95,7 +95,8 @@ func TestEngine_mapCode(t *testing.T) {
 		require.Nil(t, cm.unmapped)
 		require.Equal(t, code, cm.executable)
 		require.Equal(t, preambles, cm.entryPreambles)
-		require.Equal(t, &cm.segment[0], &cm.executable[0])
+		off := uintptr(unsafe.Pointer(&cm.executable[0])) - uintptr(unsafe.Pointer(&cm.segment[0]))
+		require.True(t, off%64 == 0 && int(off)+len(cm.executable) <= len(cm.segment))
 		require.True(t, uintptr(unsafe.Pointer(&cm.entryPreambles[0]))&(preambleAlignment-1) == 0)
 		for i, ptr := range cm.entryPreamblesPtrs {
 			require.Equal(t, &cm.entryPreambles[offsets[i]], ptr)
@@ -516,5 +517,23 @@ func TestEngine_CompileModule_concurrent(t *testing.T) {
 	for i := range mods {
 		require.NoError(t, errs[i])
 		require.Equal(t, want[i], got[i])
+	}
+}
+
+func TestColorOffset(t *testing.T) {
+	for _, size := range []int{1, 64, 100, pageSize - 64, pageSize - 1, pageSize, pageSize + 1, 3*pageSize - 200} {
+		pages := (size + pageSize - 1) / pageSize
+		seen := map[int]bool{}
+		for range 64 {
+			off := colorOffset(size)
+			require.Equal(t, 0, off%64)
+			require.True(t, off+size <= pages*pageSize, "size %d: offset %d maps another page", size, off)
+			seen[off] = true
+		}
+		if pages*pageSize-size < 64 {
+			require.Equal(t, map[int]bool{0: true}, seen)
+		} else {
+			require.True(t, len(seen) > 1, "size %d: every segment at offset %v", size, seen)
+		}
 	}
 }

@@ -13,7 +13,7 @@ func (m *machine) PostRegAlloc() {
 	m.setupPrologue()
 	m.postRegAlloc()
 	m.expandVecMaps()
-	m.pairSpillAccesses()
+	m.pairAccesses()
 	m.emitTrapIslands()
 	m.emitPreemptIslands()
 	m.threadJumps()
@@ -491,6 +491,8 @@ func (m *machine) createFrameSizeSlot(cur *instruction, s, below int64) *instruc
 // postRegAlloc does multiple things while walking through the instructions:
 // 1. Removes the redundant copy instruction.
 // 2. Inserts the epilogue.
+// 3. Expands each constant load, or drops it if its register is overwritten before anything reads it:
+// a constant LICM hoisted that the allocator rematerializes at its uses is never read where it was hoisted.
 func (m *machine) postRegAlloc() {
 	for cur := m.rootInstr; cur != nil; cur = cur.next {
 		switch cur.kind {
@@ -504,6 +506,11 @@ func (m *machine) postRegAlloc() {
 		case loadConstBlockArg:
 			lc := cur
 			next := lc.next
+			if m.deadAfter(lc, lc.rd.RealReg()) {
+				cur = lc.prev
+				linkInstr(cur, next)
+				continue
+			}
 			m.pendingInstructions = m.pendingInstructions[:0]
 			m.lowerLoadConstantBlockArgAfterRegAlloc(lc)
 			for _, instr := range m.pendingInstructions {
@@ -523,6 +530,39 @@ func (m *machine) postRegAlloc() {
 			}
 		}
 	}
+}
+
+// deadAfter reports whether the instructions after instr overwrite r before anything reads it, without
+// leaving the block. It gives up at a label, a branch, a call, or anything else whose Uses and Defs do not
+// name every register it touches; an instruction writing part of a register reads the rest.
+func (m *machine) deadAfter(instr *instruction, r regalloc.RealReg) bool {
+	const lookahead = 64
+	cur := instr.next
+	for n := 0; n < lookahead && cur != nil; n, cur = n+1, cur.next {
+		switch cur.kind {
+		case nop0, call, callInd, ret, br, condBr, brTableSequence, exitSequence, tailCall, tailCallInd, udf,
+			yield, vecMap, atomicRmw, atomicCas, atomicLoad, atomicStore:
+			return false
+		case movK, movToVec, vecMovElement, vecLoad1Lane:
+			if cur.rd.RealReg() == r {
+				return false
+			}
+		}
+		if cur.IsCopy() && cur.rn.realReg() == cur.rd.RealReg() {
+			continue
+		}
+		for _, u := range cur.Uses(&m.deadRegs) {
+			if u.RealReg() == r {
+				return false
+			}
+		}
+		for _, d := range cur.Defs(&m.deadRegs) {
+			if d.RealReg() == r {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *machine) setupEpilogueAfter(cur *instruction) {

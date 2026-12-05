@@ -142,6 +142,17 @@ func scalarWidth(op sseOpcode) byte {
 	return 0
 }
 
+// dropDeadConstants removes each constant load whose register is overwritten before anything reads it: a
+// constant LICM hoisted that the allocator rematerializes at its uses is never read where it was hoisted.
+// One postRegAlloc already unlinked, after a tail call, is left alone.
+func (m *machine) dropDeadConstants() {
+	for _, c := range m.constBlockArgs {
+		if c.prev != nil && c.prev.next == c && m.deadAfter(c, c.op2.reg().RealReg()) {
+			linkInstr(c.prev, c.next)
+		}
+	}
+}
+
 // deadAfter reports whether the instructions after instr overwrite r before anything reads it, without
 // leaving the block. It looks only through instructions whose Uses and Defs name every register they
 // touch, and gives up at anything else, a label, a branch or a call say.

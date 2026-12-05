@@ -358,25 +358,46 @@ func (cm *compiledModule) mapCode() error {
 // mmapCodeSegment is platform.MmapCodeSegment, a variable so a test can make mapCode fail.
 var mmapCodeSegment = platform.MmapCodeSegment
 
+var (
+	pageSize = os.Getpagesize()
+	// codeSegments counts the segments colorOffset has placed code in.
+	codeSegments atomic.Uint64
+)
+
+// colorOffset is where in a segment of its own, which starts on a page, to put size bytes of code:
+// a multiple of 64 that differs from one segment to the next, within what the last page leaves
+// over, so that it maps no more pages. Code that starts on a page starts in the same few
+// instruction-cache sets and branch-predictor entries as all other such code, so small modules
+// called one after another, such as an emulator's compiled blocks, would evict each other.
+func colorOffset(size int) int {
+	slots := ((size+pageSize-1)/pageSize*pageSize - size) / 64
+	if slots == 0 {
+		return 0
+	}
+	return int(codeSegments.Add(1)*0x9e3779b97f4a7c15>>32%uint64(slots+1)) * 64
+}
+
 func (cm *compiledModule) mapUnmapped(u *unmappedCode) error {
 	n := len(u.executable)
 	at := n
 	if len(u.preambles) > 0 {
 		at = (n + preambleAlignment - 1) &^ (preambleAlignment - 1)
 	}
-	segment, err := mmapCodeSegment(at + len(u.preambles))
+	off := colorOffset(at + len(u.preambles))
+	segment, err := mmapCodeSegment(off + at + len(u.preambles))
 	if err != nil {
 		return err
 	}
-	copy(segment, u.executable)
-	copy(segment[at:], u.preambles)
+	code := segment[off:]
+	copy(code, u.executable)
+	copy(code[at:], u.preambles)
 	if err = platform.MprotectCodeSegment(segment); err != nil {
 		if uerr := platform.MunmapCodeSegment(segment); uerr != nil {
 			panic(uerr)
 		}
 		return err
 	}
-	executable := segment[:n:n]
+	executable := code[:n:n]
 	base := uintptr(unsafe.Pointer(&executable[0]))
 	for i := range cm.sourceMap.executableOffsets {
 		cm.sourceMap.executableOffsets[i] += base
@@ -384,7 +405,7 @@ func (cm *compiledModule) mapUnmapped(u *unmappedCode) error {
 	var preambles []byte
 	var ptrs []*byte
 	if len(u.preambles) > 0 {
-		preambles = segment[at:]
+		preambles = code[at:]
 		ptrs = make([]*byte, len(u.preambleOffsets))
 		for i, off := range u.preambleOffsets {
 			ptrs[i] = &preambles[off]
