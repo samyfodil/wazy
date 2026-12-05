@@ -893,20 +893,14 @@ type dfsFrame struct {
 
 // computePostOrder lists the blocks in a depth-first post-order from the entry
 // block. Register allocation's liveness needs that order, in which an edge to a
-// block not yet listed is a loop's back edge. The layout order is not one: its
-// search marks a block when it is pushed rather than when it is reached, and sorts
-// the slow paths of preemption checks last (see sortBlocks), so the edge from one
-// of those to the block it rejoins comes after that block. A function with no
-// such slow path takes the layout order reversed.
+// block not yet listed is a loop's back edge. The layout order reversed is not
+// one, even in an acyclic function: its search marks a block when it is pushed
+// rather than when it is reached, so a merge reached from the entry and from a
+// sibling can come before that sibling. It also sorts the slow paths of
+// preemption checks last (see sortBlocks) and puts the blocks only unlikely
+// edges reach after the rest (see moveColdBlocksLast).
 func (b *builder) computePostOrder() {
 	order := b.postOrder[:0]
-	if !slices.ContainsFunc(b.reversePostOrderedBasicBlocks, (*basicBlock).yields) {
-		for i := len(b.reversePostOrderedBasicBlocks) - 1; i >= 0; i-- {
-			order = append(order, b.reversePostOrderedBasicBlocks[i])
-		}
-		b.postOrder = order
-		return
-	}
 	seen := slices.Grow(b.postOrderSeen[:0], b.basicBlocksPool.Allocated())[:b.basicBlocksPool.Allocated()]
 	clear(seen)
 	stack := b.dfsStack[:0]

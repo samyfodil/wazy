@@ -438,8 +438,9 @@ func (m *machine) tryPairSpillAccess(a, b *instruction) bool {
 		r1, r2 = a.rn.nr(), b.rn.nr()
 	}
 	// LDP with two identical destinations is CONSTRAINED UNPREDICTABLE, and a
-	// duplicate store is not worth pairing either.
-	if r1 == r2 {
+	// duplicate store is not worth pairing either. Two values can be in the one
+	// register, the first reloaded for nothing.
+	if r1.RealReg() == r2.RealReg() {
 		return false
 	}
 	lo, hi := am.imm, bm.imm

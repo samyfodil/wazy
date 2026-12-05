@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/samyfodil/wazy"
 	"github.com/samyfodil/wazy/api"
+	"github.com/samyfodil/wazy/internal/engine/native"
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
 	"github.com/samyfodil/wazy/internal/platform"
 	"github.com/samyfodil/wazy/internal/testing/binaryencoding"
@@ -22,7 +24,8 @@ import (
 )
 
 // loopYieldChildEnv tells a re-executed test binary which case to run: shape,
-// GOMAXPROCS and whether the loop check is ablated, as "shape/procs/ablate".
+// GOMAXPROCS, the compiler whose code runs and whether the loop check is
+// ablated, as "shape/procs/compiler/ablate".
 const loopYieldChildEnv = "WAZY_LOOP_YIELD_CHILD"
 
 // loopYieldLoops are endless guest loops, each without a call back into Go,
@@ -283,6 +286,9 @@ var loopYieldDeps = map[string]func() *wasm.Module{
 // to Go. With the loop check the child finishes; without it, it must hang, or
 // the test would pass whether or not the check works. A hang freezes the test
 // binary's own timeout with everything else, so the parent kills the child.
+//
+// Each compiler's code runs alone: one-pass code that asks for the optimizer
+// yields to Go to ask, which would return the call without the loop check.
 func TestLoopYield(t *testing.T) {
 	if !platform.CompilerSupported() {
 		t.Skip()
@@ -292,12 +298,12 @@ func TestLoopYield(t *testing.T) {
 		return
 	}
 	for shape := range loopYieldShapes {
-		for _, procs := range []int{1, 2} {
+		for _, mode := range []string{"1/optimizer", "1/onepass", "2/optimizer", "2/onepass"} {
 			for _, ablate := range []bool{false, true} {
 				if ablate && testing.Short() {
 					continue
 				}
-				c := fmt.Sprintf("%s/%d/%t", shape, procs, ablate)
+				c := fmt.Sprintf("%s/%s/%t", shape, mode, ablate)
 				t.Run(c, func(t *testing.T) {
 					t.Parallel()
 					limit := time.Minute
@@ -325,18 +331,25 @@ func TestLoopYield(t *testing.T) {
 }
 
 func loopYieldChild(t *testing.T, c string) {
-	var shape string
+	var shape, compiler string
 	var procs int
 	var ablate bool
-	if _, err := fmt.Sscanf(strings.ReplaceAll(c, "/", " "), "%s %d %t", &shape, &procs, &ablate); err != nil {
+	if _, err := fmt.Sscanf(strings.ReplaceAll(c, "/", " "), "%s %d %s %t", &shape, &procs, &compiler, &ablate); err != nil {
 		t.Fatal(err)
 	}
 	runtime.GOMAXPROCS(procs)
 	nativeapi.LoopYield = !ablate
 
 	m, features := loopYieldShapes[shape]()
+	config := wazy.NewRuntimeConfigCompiler().WithCoreFeatures(features)
+	if compiler == "onepass" {
+		// No function runs out of the work it does before it asks for the optimizer.
+		native.TierUpEagerlyForTesting(math.MaxInt64)
+	} else {
+		config = config.WithTiering(false)
+	}
 	ctx := context.Background()
-	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler().WithCoreFeatures(features))
+	r := wazy.NewRuntimeWithConfig(ctx, config)
 	defer r.Close(ctx)
 	if dep := loopYieldDeps[shape]; dep != nil {
 		if _, err := r.InstantiateWithConfig(ctx, binaryencoding.EncodeModule(dep()), wazy.NewModuleConfig().WithName("dep")); err != nil {
