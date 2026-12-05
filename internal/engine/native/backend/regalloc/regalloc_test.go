@@ -523,6 +523,18 @@ func Test_recordReload_listsEachSpillOnce(t *testing.T) {
 	require.True(t, second.spilled)
 }
 
+func TestAllocator_scheduleSpill_definitionDominatesReloads(t *testing.T) {
+	// Only a miscompile reloads a value where its definition does not dominate: the walk up the dominator
+	// tree from the reloads then reaches the entry without meeting the definition, and must panic there,
+	// as a tier-up compile recovers from a panic but not from a loop.
+	entry, def, use := newMockBlock(0).entry(), newMockBlock(1), newMockBlock(2)
+	def.idom, use.idom = entry, entry
+	a := _newAllocator(&RegisterInfo{})
+	vs := &_vrState{v: VReg(100).SetRegType(RegTypeInt), defBlk: def, lca: use, r: RealRegInvalid}
+	err := require.CapturePanic(func() { a.scheduleSpill(newMockFunction(entry, def, use), vs) })
+	require.Contains(t, err.Error(), "does not dominate its reloads")
+}
+
 func TestAllocator_preloadLoopLiveIns_frees(t *testing.T) {
 	// setup gives the loop header blk regs to allocate and live-ins with their next-use distances from
 	// it, those with a register in it.

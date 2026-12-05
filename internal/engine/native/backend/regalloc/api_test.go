@@ -33,6 +33,7 @@ type (
 		_loop          bool
 		lnfChildren    []*mockBlock
 		blockParams    []VReg
+		idom           *mockBlock
 	}
 
 	// mockInstr implements Instr.
@@ -45,7 +46,14 @@ type (
 
 func (m *mockFunction) LowestCommonAncestor(blk1, blk2 *mockBlock) *mockBlock { panic("TODO") }
 
-func (m *mockFunction) Idom(blk *mockBlock) *mockBlock { panic("TODO") }
+// Idom implements Function.Idom. The entry's dominator is the entry, which a walk up the tree must stop
+// short of: this one panics instead of letting it go round forever.
+func (m *mockFunction) Idom(blk *mockBlock) *mockBlock {
+	if blk._entry {
+		panic("Idom of the entry")
+	}
+	return blk.idom
+}
 
 func (m *mockFunction) SwapBefore(x1, x2, tmp VReg, instr *mockInstr) { panic("TODO") }
 

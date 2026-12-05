@@ -86,7 +86,23 @@ func TestCallEngine_requiredInitialStackSize(t *testing.T) {
 	c.sizeOfParamResultSlice = 10
 	require.Equal(t, 10240, c.requiredInitialStackSize())
 	c.sizeOfParamResultSlice = 1000
-	require.Equal(t, 1000*16+32+16, c.requiredInitialStackSize())
+	require.Equal(t, 1000*16+32+16+backend.StackBoundsCheckMarginBytes+backend.StackCheckBiasBytes, c.requiredInitialStackSize())
+}
+
+// TestCallEngine_initialStackLeavesLeafMargin checks the stack a call from Go starts with: below the params, the
+// results and the call frame there must be room for a leaf's frame, which skips its stack check on the margin a
+// checked caller keeps. A pooled stack is rounded up to its class, which hides a shortfall everywhere but just
+// below a class boundary, so every signature size across a few classes is tried.
+func TestCallEngine_initialStackLeavesLeafMargin(t *testing.T) {
+	e := &engine{}
+	for n := 0; n <= 3000; n++ {
+		c := &callEngine{sizeOfParamResultSlice: n}
+		stack, boxed := e.acquireStack(c.requiredInitialStackSize())
+		below := int(alignedStackTop(stack)-uintptr(unsafe.Pointer(&stack[0]))) - n*16 - 32
+		require.True(t, below >= backend.StackBoundsCheckMarginBytes+backend.StackCheckBiasBytes,
+			"%d params and results leave %d bytes below them", n, below)
+		e.releaseStack(stack, boxed)
+	}
 }
 
 // RetainedStackLenForTest reports the length of the wasm stack f is holding on to between calls, or

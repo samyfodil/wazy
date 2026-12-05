@@ -62,6 +62,8 @@ func (b *builder) mergeBoundsCheck(blk *basicBlock, first, second *Instruction) 
 		}
 		return false
 	}
+	// visits counts the instructions walk has taken up, those whose operands it is still walking included.
+	visits := 0
 	var walk func(v Value) bool
 	walk = func(v Value) bool {
 		instr := b.InstructionOfValue(b.resolveAlias(v))
@@ -79,9 +81,10 @@ func (b *builder) mergeBoundsCheck(blk *basicBlock, first, second *Instruction) 
 				return true
 			}
 		}
-		if len(moved) == mergeBoundsCheckMax {
+		if visits == mergeBoundsCheckMax {
 			return false
 		}
+		visits++
 		v1, v2, _, _ := instr.Args()
 		if v1.Valid() && !walk(v1) || v2.Valid() && !walk(v2) {
 			return false

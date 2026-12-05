@@ -1599,6 +1599,9 @@ func (a *Allocator[I, B, F]) scheduleSpill(f F, vs *vrState[I, B, F]) {
 	// run on every trip around the loop instead of once.
 	candidate := nilBlk
 	for blk := pos; blk != definingBlk; blk = f.Idom(blk) {
+		if blk.Entry() {
+			panic(fmt.Sprintf("BUG: the definition of %s in blk%d does not dominate its reloads", v, definingBlk.ID()))
+		}
 		if blk.LoopHeader() {
 			candidate, r = nilBlk, RealRegInvalid // anything found so far is in that loop
 			continue
