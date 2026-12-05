@@ -256,6 +256,8 @@ type tierCode struct {
 	body     []byte
 	rels     []backend.RelocationInfo
 	srcInfos []backend.SourceOffsetInfo
+	// perf is the code's perfmap entries, under nativeapi.PerfMapEnabled.
+	perf nativeapi.Entries
 }
 
 // tierUpJobs compiles jobs' functions with the optimizer and moves them to that code, then has the file
@@ -281,12 +283,11 @@ func (cm *compiledModule) tierUpJobs(jobs []tierJob) {
 		}
 		ctx := functionContext(context.Background(), module, int(j.index), j.index+module.ImportFunctionCount)
 		fe := u.frontend(module, &cm.offsets, len(cm.listeners) > 0, module.DWARFLines != nil)
-		body, rels, srcInfos, ok := cm.compileForTier(ctx, j.index, int(j.loop)-1, u, fe)
+		c, ok := cm.compileForTier(ctx, j.index, int(j.loop)-1, u, fe)
 		if !ok {
 			tierFailures.Add(1)
 			continue
 		}
-		c := tierCode{j.index, body, rels, srcInfos}
 		if j.loop == 0 {
 			codes = append(codes, c)
 		} else if cm.installOSR(c, j.loop) {
@@ -382,6 +383,9 @@ func (cm *compiledModule) mapTierCode(codes []tierCode, entries bool) ([]*tierFu
 	}
 	for k, c := range codes {
 		copy(segment[ats[k]:], c.body)
+		if nativeapi.PerfMapEnabled {
+			nativeapi.PerfMap.WriteAt(c.perf, base+uintptr(ats[k]))
+		}
 		for _, r := range c.rels {
 			at := ats[k] + int(r.Offset)
 			callee := int(r.FuncRef) - importedFns
@@ -433,8 +437,8 @@ func (cm *compiledModule) mapTierCode(codes []tierCode, entries bool) ([]*tierFu
 	cm.executables.tierSegments = append(cm.executables.tierSegments, segment)
 	for _, tf := range tfs {
 		t.funcs = insertTierFunc(t.funcs, tf)
-		e.tierFuncs = insertTierFunc(e.tierFuncs, tf)
 	}
+	e.addCodeRange(segment, cm)
 	t.mu.Unlock()
 	e.mux.Unlock()
 	return tfs, true
@@ -443,8 +447,13 @@ func (cm *compiledModule) mapTierCode(codes []tierCode, entries bool) ([]*tierFu
 // compileForTier compiles local function index with the optimizer, and reports false if that fails or
 // the function needs what code outside the module's executable cannot have.
 func (cm *compiledModule) compileForTier(ctx context.Context, index wasm.Index, osrLoop int, u *compileUnit, fe *frontend.Compiler) (
-	body []byte, rels []backend.RelocationInfo, srcInfos []backend.SourceOffsetInfo, ok bool,
+	c tierCode, ok bool,
 ) {
+	if nativeapi.PerfMapEnabled {
+		// A module compiling meanwhile flushes the entries it finds: see CompileModule.
+		nativeapi.PerfMap.Lock()
+		defer nativeapi.PerfMap.Unlock()
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			if nativeapi.PrintTiering {
@@ -452,18 +461,25 @@ func (cm *compiledModule) compileForTier(ctx context.Context, index wasm.Index, 
 			}
 			ok = false
 		}
+		if !ok && nativeapi.PerfMapEnabled {
+			nativeapi.PerfMap.Take()
+		}
 	}()
 	body, rels, eh, _, err := cm.parent.compileLocalWasmFunction(ctx, cm.module, index, fe, u.builder, u.be, false, &cm.offsets, false, osrLoop)
 	if err != nil || len(eh) > 0 {
 		if nativeapi.PrintTiering {
 			fmt.Fprintf(os.Stderr, "tier: function %d: %v, %d exception entries\n", index, err, len(eh))
 		}
-		return nil, nil, nil, false
+		return tierCode{}, false
 	}
 	if nativeapi.PrintTiering {
 		fmt.Fprintf(os.Stderr, "tier: function %d: %d bytes\n", index, len(body))
 	}
-	return body, slices.Clone(rels), slices.Clone(u.be.SourceOffsetInfo()), true
+	c = tierCode{index: index, body: body, rels: slices.Clone(rels), srcInfos: slices.Clone(u.be.SourceOffsetInfo())}
+	if nativeapi.PerfMapEnabled {
+		c.perf = nativeapi.PerfMap.Take()
+	}
+	return c, true
 }
 
 // tierCallTarget returns where a call from optimized code to local function index goes: its optimized
@@ -501,9 +517,8 @@ func (cm *compiledModule) tierFuncOf(addr uintptr) *tierFunc {
 	return findTierFunc(t.funcs, addr)
 }
 
-// closeTier stops cm taking more optimized code, and forgets the code it has by address. The engine's
-// mux is held.
-func (e *engine) closeTier(cm *compiledModule) {
+// closeTier stops cm taking more optimized code.
+func (cm *compiledModule) closeTier() {
 	t := cm.tier
 	if t == nil {
 		return
@@ -511,5 +526,4 @@ func (e *engine) closeTier(cm *compiledModule) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.closed = true
-	e.tierFuncs = slices.DeleteFunc(e.tierFuncs, func(f *tierFunc) bool { return f.cm == cm })
 }

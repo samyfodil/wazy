@@ -128,6 +128,12 @@ type (
 		// module is alive, and releases them on Close. See holdMemoriesOf.
 		heldMemories []*MemoryInstance
 
+		// refGroup is the group of modules this one can hold references to functions with, nil until it
+		// imports something that carries them. refLinks are those it imported from while instantiating,
+		// for instantiate to join. See refGroup.
+		refGroup *refGroup
+		refLinks []*ModuleInstance
+
 		// slotMux guards the CallSlots this module hands its callEngines: how many registered their own,
 		// and the chunk the rest come from. See CallSlotFor.
 		slotMux     sync.Mutex
@@ -500,6 +506,19 @@ func (s *Store) instantiate(
 	if err = m.buildMemory(module, allocator, s); err != nil {
 		return nil, err
 	}
+	// Before anything that can run the module's code or store references to it: element segments, data
+	// segments and the start function.
+	if len(m.refLinks) > 0 {
+		joined := m // a failing return sets m to nil
+		defer func() {
+			if err != nil {
+				joined.leaveRefGroup()
+			}
+		}()
+		if err = m.joinRefLinks(); err != nil {
+			return nil, err
+		}
+	}
 	m.Exports = module.Exports
 	// ExportSection, not the Exports map: same entries, but a linear scan of a slice
 	// rather than a hashed bucket walk per instantiate.
@@ -743,6 +762,15 @@ func (m *ModuleInstance) resolveImports(ctx context.Context, module *Module) (er
 					return
 				}
 				m.Tags[i.IndexPerType] = importedTag
+			}
+		}
+		// Once every import resolved: a reference crosses only through one that did.
+		for _, i := range imports {
+			if carriesReferences(module, i) {
+				if src := importedModule.Source; src == nil || !src.IsHostModule {
+					m.refLinks = append(m.refLinks, importedModule)
+				}
+				break
 			}
 		}
 	}
@@ -990,30 +1018,35 @@ func (s *Store) CloseWithExitCode(ctx context.Context, exitCode uint32) error {
 }
 
 // holdMemoriesOf registers this module as a holder of every memory `other`
-// owns, so those buffers are not recycled while this module can still run code
-// against them -- which importing a function, or a table that can carry
-// funcrefs, lets it do. Balanced by releaseHeldMemories on this module's Close.
+// can run code against, so those buffers are not recycled while this module can
+// still run code against them -- which importing a function, or a table that can
+// carry funcrefs, lets it do. Balanced by releaseHeldMemories on this module's
+// Close.
 //
 // It is the same registration a memory import performs, for the case where no
 // memory was imported at all: only the memory import used to do it, so a
 // cross-module call through a function import ran against a memory nothing was
-// holding. See issue #74.
+// holding. See issue #74. other's own holds count too: its code calls on into
+// the modules it imports, and its hold on their memories ends when it closes.
 func (m *ModuleInstance) holdMemoriesOf(other *ModuleInstance) error {
-	for _, mem := range other.Memories {
-		if mem == nil {
-			continue
+	for _, mems := range [2][]*MemoryInstance{other.Memories, other.heldMemories} {
+		for _, mem := range mems {
+			if mem == nil {
+				continue
+			}
+			mem.Mux.Lock()
+			// A memory other does not own outlives its owner's close while anything holds it.
+			closed := mem.ownerClosed && (mem.ownerModuleEngine == other.Engine || mem.importers == 0)
+			if !closed {
+				mem.importers++
+				poolAuditHold(mem, m)
+			}
+			mem.Mux.Unlock()
+			if closed {
+				return fmt.Errorf("module %q was closed concurrently", other.ModuleName)
+			}
+			m.heldMemories = append(m.heldMemories, mem)
 		}
-		mem.Mux.Lock()
-		closed := mem.ownerClosed
-		if !closed {
-			mem.importers++
-			poolAuditHold(mem, m)
-		}
-		mem.Mux.Unlock()
-		if closed {
-			return fmt.Errorf("module %q was closed concurrently", other.ModuleName)
-		}
-		m.heldMemories = append(m.heldMemories, mem)
 	}
 	return nil
 }

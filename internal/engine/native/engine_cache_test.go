@@ -467,6 +467,9 @@ func cacheFile(t *testing.T, content []byte) *os.File {
 	require.NoError(t, os.WriteFile(path, content, 0o600))
 	f, err := os.Open(path)
 	require.NoError(t, err)
+	// Windows can't remove the directory while the file is open, and a test that
+	// skips never hands it to deserializeCompiledModule to close.
+	t.Cleanup(func() { _ = f.Close() })
 	return f
 }
 

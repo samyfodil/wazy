@@ -1969,8 +1969,7 @@ func (o *onePass) numeric(op wasm.Opcode) bool {
 	b, a := o.pop(), o.pop()
 
 	if c, ok := onePassCmp(op); ok {
-		ra := o.read(a)
-		rm, rb := o.rmOperand(b)
+		ra, rm, rb := o.addSubOperands(a, b)
 		o.alu(aluOpSubS, xzrVReg, operandNR(vreg(ra)), rm, is64)
 		o.release(ra)
 		o.release(rb)
@@ -1992,8 +1991,7 @@ func (o *onePass) numeric(op wasm.Opcode) bool {
 		if op == wasm.OpcodeI32Sub || op == wasm.OpcodeI64Sub {
 			aop = aluOpSub
 		}
-		ra := o.read(a)
-		rm, rb := o.rmOperand(b)
+		ra, rm, rb := o.addSubOperands(a, b)
 		d := o.dest(ra)
 		o.alu(aop, vreg(d), operandNR(vreg(ra)), rm, is64)
 		o.done(ra, d)
@@ -2305,6 +2303,17 @@ func (o *onePass) rmOperand(e opEntry) (operand, regalloc.RealReg) {
 	}
 	r := o.read(e)
 	return operandNR(vreg(r)), r
+}
+
+// addSubOperands reads a and b as an add, sub or compare's operands: b an immediate where it fits, unless
+// a is the zero register, which is register 31, the stack pointer, before an immediate.
+func (o *onePass) addSubOperands(a, b opEntry) (ra regalloc.RealReg, rm operand, rb regalloc.RealReg) {
+	if ra = o.read(a); ra == xzr {
+		rb = o.read(b)
+		return ra, operandNR(vreg(rb)), rb
+	}
+	rm, rb = o.rmOperand(b)
+	return ra, rm, rb
 }
 
 // dest returns where an instruction reading ra puts its result: ra itself when the entry owned it.

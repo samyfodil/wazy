@@ -397,6 +397,16 @@ func TestMachine_pairSpillAccesses(t *testing.T) {
 			exp: "\n\tldr x1, [sp, #0x10]\n\tldr x1, [sp, #0x18]\n",
 		},
 		{
+			name: "two values in the same register",
+			build: func(m *machine) []*instruction {
+				return []*instruction{
+					spillAccess(m, true, regalloc.VReg(200).SetRealReg(x1), spVReg, 16),
+					spillAccess(m, true, regalloc.VReg(201).SetRealReg(x1), spVReg, 24),
+				}
+			},
+			exp: "\n\tldr x1, [sp, #0x10]\n\tldr x1, [sp, #0x18]\n",
+		},
+		{
 			// imm7 is signed and scaled by 8, so 64*8 is one slot past the top.
 			name: "offset out of the imm7 range",
 			build: func(m *machine) []*instruction {
