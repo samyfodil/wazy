@@ -353,32 +353,47 @@ func (m *MemoryInstance) exitAfterRelease() {
 	}
 }
 
+// lastHolderGoneLocked reports whether the owner has closed and nothing holds this memory any more, so
+// that whoever dropped the last hold releases its storage. Mux must be held.
+func (m *MemoryInstance) lastHolderGoneLocked() bool {
+	return m.ownerClosed && m.importers == 0 && (m.poolable || m.expBuffer != nil)
+}
+
 // releaseAfterLastHolder claims and releases this memory's storage when the
 // caller has just dropped the last hold on it and the owner had already
-// closed. It is the holdMemoriesOf counterpart of the owner and importer close
-// paths: whichever of the three observes "owner closed, nobody left" claims the
-// buffer through released and pools it, so it is still released exactly once.
+// closed: it pools the buffer, or frees an allocator's. Whichever close
+// observes "owner closed, nobody left" claims it through released, so it is
+// still released exactly once.
 func (m *MemoryInstance) releaseAfterLastHolder() {
 	m.Mux.Lock()
 	if m.released.Swap(true) {
 		m.Mux.Unlock()
 		return // another close already claimed it
 	}
-	backing := m.allocatedBuffer()
+	var backing []byte
+	free := m.expBuffer
+	if free != nil {
+		m.expBuffer = nil
+	} else {
+		backing = m.allocatedBuffer()
+	}
 	dirty := m.dirtyLenLocked(backing)
 	inFlight := m.anyCallInFlightLocked()
 	if inFlight {
-		m.pendingRelease.recycle = backing
+		m.pendingRelease.recycle, m.pendingRelease.free = backing, free
 	}
 	m.Mux.Unlock()
 
-	if inFlight {
+	switch {
+	case inFlight:
 		// A call is still running against it; the last one out releases.
 		m.exitAfterRelease()
-		return
+	case free != nil:
+		free.Free()
+	default:
+		poolAuditPut(m)
+		putPooledMemoryBuffer(backing[:dirty])
 	}
-	poolAuditPut(m)
-	putPooledMemoryBuffer(backing[:dirty])
 }
 
 // dirtyLenLocked is how much of backing the guest could have written, taken
