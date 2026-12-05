@@ -195,7 +195,13 @@ func (m *moduleEngine) NewFunction(index wasm.Index) api.Function {
 	localIndex := index
 	if importedFnCount := m.module.Source.ImportFunctionCount; index < importedFnCount {
 		imported := &m.importedFunctions[index]
-		return imported.me.NewFunction(imported.indexInModule)
+		f := imported.me.NewFunction(imported.indexInModule)
+		if h, ok := f.(*hostFunction); ok {
+			// A host module has no module context for a reference to carry: the one a table holds to
+			// a host function is the importing module's slot for it.
+			h.owner, h.ref = m.module, m.FunctionInstanceReference(index)
+		}
+		return f
 	} else {
 		localIndex -= importedFnCount
 	}
@@ -323,7 +329,9 @@ func (m *moduleEngine) ResolveImportedFunction(index, descFunc, indexInImportedM
 	// Write functionInstance.
 	binary.LittleEndian.PutUint64(m.opaque[executableOffset:], uint64(uintptr(unsafe.Pointer(executable))))
 	binary.LittleEndian.PutUint64(m.opaque[moduleCtxOffset:], uint64(uintptr(unsafe.Pointer(importedME.opaquePtr))))
-	binary.LittleEndian.PutUint64(m.opaque[typeIDOffset:], uint64(typeID))
+	binary.LittleEndian.PutUint32(m.opaque[typeIDOffset:], uint32(typeID))
+	// The slot is a functionInstance, which a table can hold: LookupFunction reads its indexInModule.
+	binary.LittleEndian.PutUint32(m.opaque[typeIDOffset+4:], indexInImportedModule)
 
 	// Write importedFunction so that it can be used by NewFunction.
 	m.importedFunctions[index] = importedFunction{me: importedME, indexInModule: indexInImportedModule}
@@ -450,7 +458,7 @@ func (m *moduleEngine) localFuncrefSlow(funcIndex wasm.Index) wasm.Reference {
 
 // LookupFunction implements wasm.ModuleEngine.
 func (m *moduleEngine) LookupFunction(t *wasm.TableInstance, typeId wasm.FunctionTypeID, tableOffset wasm.Index) (*wasm.ModuleInstance, wasm.Index) {
-	if tableOffset >= uint32(len(t.References)) || t.Type != wasm.RefTypeFuncref {
+	if tableOffset >= uint32(len(t.References)) || !t.HoldsFunctions {
 		panic(wasmruntime.ErrRuntimeInvalidTableAccess)
 	}
 	rawPtr := t.References[tableOffset]
@@ -459,7 +467,7 @@ func (m *moduleEngine) LookupFunction(t *wasm.TableInstance, typeId wasm.Functio
 	}
 
 	tf := nativeapi.PtrFromUintptr[functionInstance](uintptr(rawPtr))
-	if tf.typeID != typeId {
+	if tf.typeID != typeId && !m.module.TypeIDIsSubtypeOf(tf.typeID, typeId) {
 		panic(wasmruntime.ErrRuntimeIndirectCallTypeMismatch)
 	}
 	return moduleInstanceFromOpaquePtr(tf.moduleContextOpaquePtr), tf.indexInModule
@@ -473,7 +481,10 @@ type hostFunction struct {
 	internalapi.WazyOnly
 	def            *wasm.FunctionDefinition
 	lookedUpModule *wasm.ModuleInstance
-	g              api.GoModuleFunction
+	// ref is the reference a table holds to the function, which is owner's slot for it, if it was imported.
+	owner *wasm.ModuleInstance
+	ref   wasm.Reference
+	g     api.GoModuleFunction
 }
 
 // goFunctionAsGoModuleFunction converts api.GoFunction to api.GoModuleFunction which ignores the api.Module argument.
@@ -485,6 +496,11 @@ func goFunctionAsGoModuleFunction(g api.GoFunction) api.GoModuleFunction {
 
 // Definition implements api.Function.
 func (f *hostFunction) Definition() api.FunctionDefinition { return f.def }
+
+// FunctionReference implements wasm.FunctionReferencer.
+func (f *hostFunction) FunctionReference() (*wasm.ModuleInstance, wasm.Reference) {
+	return f.owner, f.ref
+}
 
 // Call implements api.Function.
 func (f *hostFunction) Call(ctx context.Context, params ...uint64) ([]uint64, error) {

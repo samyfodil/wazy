@@ -95,7 +95,7 @@ func Test_buildHostModuleOpaque(t *testing.T) {
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			got := buildHostModuleOpaque(tc.m, tc.listeners)
+			got := buildHostModuleOpaque(&wasm.ModuleInstance{Source: tc.m}, tc.listeners)
 			opaque := uintptr(unsafe.Pointer(&got[0]))
 			require.Equal(t, tc.m, hostModuleFromOpaque(opaque))
 			if len(tc.listeners) > 0 {

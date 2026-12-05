@@ -25,6 +25,9 @@ type (
 		LoopConsts        []LoopConst
 		// MemMin is the memory's declared minimum size in bytes, which it never shrinks below.
 		MemMin uint64
+		// ImportedMemory is whether the memory is imported, so that its base and length are behind its
+		// instance rather than in the module context.
+		ImportedMemory bool
 		// Declined is why the walk left the function, if it did.
 		Declined string
 
@@ -55,7 +58,7 @@ func (s *Scan) Run(mod *wasm.Module, localIndex wasm.Index, typ *wasm.FunctionTy
 	s.mod, s.localIndex, s.typ, s.localTypes = mod, localIndex, typ, localTypes
 	s.resultsInRegs, s.cheapConst = resultsInRegs, cheapConst
 	s.Body, s.PC = mod.CodeSection[localIndex].Body, 0
-	s.Calls, s.UsesMemory, s.MemMin, s.Declined = false, false, 0, ""
+	s.Calls, s.UsesMemory, s.MemMin, s.ImportedMemory, s.Declined = false, false, 0, false, ""
 	s.Weights = s.Weights[:0]
 	for range localTypes {
 		s.Weights = append(s.Weights, 0)
@@ -163,9 +166,20 @@ func (s *Scan) scan() bool {
 	if !s.resultsInRegs(s.typ, s.mod.FunctionSection[s.localIndex]) {
 		return s.decline("params")
 	}
-	memory := mod.ImportMemoryCount == 0 && len(mod.MemorySection) == 1 && !mod.MemorySection[0].IsShared && !mod.MemorySection[0].IsMemory64
+	var mem *wasm.Memory
+	switch {
+	case mod.ImportMemoryCount == 0 && len(mod.MemorySection) == 1:
+		mem = &mod.MemorySection[0]
+	case mod.ImportMemoryCount == 1 && len(mod.MemorySection) == 0:
+		for i := range mod.ImportSection {
+			if imp := &mod.ImportSection[i]; imp.Type == wasm.ExternTypeMemory {
+				mem, s.ImportedMemory = imp.DescMem, true
+			}
+		}
+	}
+	memory := mem != nil && !mem.IsShared && !mem.IsMemory64
 	if memory {
-		s.MemMin = uint64(mod.MemorySection[0].Min) * 65536
+		s.MemMin = uint64(mem.Min) * 65536
 	}
 	weight := 1
 	var open []int // per open block, the loop's index in loopCalls, or -1.

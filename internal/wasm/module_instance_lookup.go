@@ -17,14 +17,14 @@ func (m *ModuleInstance) LookupFunction(t *TableInstance, typeId FunctionTypeID,
 		// This case, the found function is a host function stored in the table. Generally, Engine.NewFunction are only
 		// responsible for calling Wasm-defined functions (not designed for calling Go functions!). Hence we need to wrap
 		// the host function as a special case.
-		def := &source.FunctionDefinitionSection[index]
+		def := source.FunctionDefinition(index)
 		goF := source.CodeSection[index].GoFunc
 		switch typed := goF.(type) {
 		case api.GoFunction:
 			// GoFunction doesn't need looked up module.
-			return &lookedUpGoFunction{def: def, g: goFunctionAsGoModuleFunction(typed)}
+			return &lookedUpGoFunction{def: def, owner: fm, ref: t.References[tableOffset], g: goFunctionAsGoModuleFunction(typed)}
 		case api.GoModuleFunction:
-			return &lookedUpGoFunction{def: def, lookedUpModule: m, g: typed}
+			return &lookedUpGoFunction{def: def, lookedUpModule: m, owner: fm, ref: t.References[tableOffset], g: typed}
 		default:
 			panic(fmt.Sprintf("unexpected GoFunc type: %T", goF))
 		}
@@ -39,7 +39,10 @@ type lookedUpGoFunction struct {
 	def *FunctionDefinition
 	// lookedUpModule is the *ModuleInstance from which this Go function is looked up, i.e. owner of the table.
 	lookedUpModule *ModuleInstance
-	g              api.GoModuleFunction
+	// owner is the host module the function is in, and ref the table entry it was looked up from.
+	owner *ModuleInstance
+	ref   Reference
+	g     api.GoModuleFunction
 }
 
 // goFunctionAsGoModuleFunction converts api.GoFunction to api.GoModuleFunction which ignores the api.Module argument.
@@ -51,6 +54,9 @@ func goFunctionAsGoModuleFunction(g api.GoFunction) api.GoModuleFunction {
 
 // Definition implements api.Function.
 func (l *lookedUpGoFunction) Definition() api.FunctionDefinition { return l.def }
+
+// FunctionReference implements FunctionReferencer.
+func (l *lookedUpGoFunction) FunctionReference() (*ModuleInstance, Reference) { return l.owner, l.ref }
 
 // Call implements api.Function.
 func (l *lookedUpGoFunction) Call(ctx context.Context, params ...uint64) ([]uint64, error) {

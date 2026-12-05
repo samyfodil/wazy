@@ -1310,6 +1310,11 @@ func (e *moduleEngine) LookupFunction(t *wasm.TableInstance, typeId wasm.Functio
 	return tf.moduleInstance, tf.parent.index
 }
 
+// FunctionReference implements wasm.FunctionReferencer.
+func (ce *callEngine) FunctionReference() (*wasm.ModuleInstance, wasm.Reference) {
+	return ce.f.moduleInstance, wasm.Reference(uintptr(unsafe.Pointer(ce.f)))
+}
+
 // Definition implements the same method as documented on api.Function.
 func (ce *callEngine) Definition() api.FunctionDefinition {
 	return ce.f.definition()

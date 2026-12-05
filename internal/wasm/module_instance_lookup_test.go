@@ -21,7 +21,8 @@ func TestModuleInstance_LookupFunction(t *testing.T) {
 				called++
 			})},
 		},
-		FunctionDefinitionSection: []FunctionDefinition{{}, {}},
+		TypeSection:     []FunctionType{{}},
+		FunctionSection: []Index{0, 0},
 	}
 
 	me := &mockModuleEngine{
@@ -33,14 +34,19 @@ func TestModuleInstance_LookupFunction(t *testing.T) {
 	m := &ModuleInstance{Engine: me}
 
 	t.Run("host", func(t *testing.T) {
-		gf, ok := m.LookupFunction(nil, 0, 0).(*lookedUpGoFunction)
+		table := &TableInstance{References: []Reference{0x10, 0x20}}
+		gf, ok := m.LookupFunction(table, 0, 0).(*lookedUpGoFunction)
 		require.True(t, ok)
 		require.Nil(t, gf.lookedUpModule) // GoFunction doesn't need looked up module.
 		require.Equal(t, &hostModule.FunctionDefinitionSection[0], gf.def)
 		err := gf.CallWithStack(context.Background(), nil)
 		require.NoError(t, err)
 
-		gmf, ok := m.LookupFunction(nil, 0, 1).(*lookedUpGoFunction)
+		owner, ref := gf.FunctionReference()
+		require.Equal(t, hostModule, owner.Source)
+		require.Equal(t, Reference(0x10), ref)
+
+		gmf, ok := m.LookupFunction(table, 0, 1).(*lookedUpGoFunction)
 		require.True(t, ok)
 		require.Equal(t, m, gmf.lookedUpModule)
 		require.Equal(t, hostModule.CodeSection[1].GoFunc, gmf.g)

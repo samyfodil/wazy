@@ -206,12 +206,12 @@ func TestModuleEngine_ResolveImportedFunction(t *testing.T) {
 			buf := m.opaque[begin+nativeapi.FunctionInstanceSize*tc.index:]
 			actualExecutable := binary.LittleEndian.Uint64(buf)
 			actualOpaquePtr := binary.LittleEndian.Uint64(buf[8:])
-			actualTypeID := binary.LittleEndian.Uint64(buf[16:])
+			actualTypeID := binary.LittleEndian.Uint32(buf[16:])
 			expExecutable := uint64(uintptr(unsafe.Pointer(tc.executable)))
 			expOpaquePtr := uint64(uintptr(unsafe.Pointer(tc.op)))
 			require.Equal(t, expExecutable, actualExecutable)
 			require.Equal(t, expOpaquePtr, actualOpaquePtr)
-			require.Equal(t, uint64(tc.expTypeID), actualTypeID)
+			require.Equal(t, uint32(tc.expTypeID), actualTypeID)
 		})
 	}
 }
@@ -268,12 +268,12 @@ func TestModuleEngine_ResolveImportedFunction_recursive(t *testing.T) {
 			buf := m.opaque[begin+nativeapi.FunctionInstanceSize*tc.index:]
 			actualExecutable := binary.LittleEndian.Uint64(buf)
 			actualOpaquePtr := binary.LittleEndian.Uint64(buf[8:])
-			actualTypeID := binary.LittleEndian.Uint64(buf[16:])
+			actualTypeID := binary.LittleEndian.Uint32(buf[16:])
 			expExecutable := uint64(uintptr(unsafe.Pointer(tc.executable)))
 			expOpaquePtr := uint64(uintptr(unsafe.Pointer(tc.op)))
 			require.Equal(t, expExecutable, actualExecutable)
 			require.Equal(t, expOpaquePtr, actualOpaquePtr)
-			require.Equal(t, uint64(tc.expTypeID), actualTypeID)
+			require.Equal(t, uint32(tc.expTypeID), actualTypeID)
 		})
 	}
 }
@@ -349,13 +349,14 @@ func TestModuleEngine_ResolveImportedFunction_multilevel(t *testing.T) {
 			buf := m.opaque[begin+nativeapi.FunctionInstanceSize*tc.index:]
 			actualExecutable := binary.LittleEndian.Uint64(buf)
 			actualOpaquePtr := binary.LittleEndian.Uint64(buf[8:])
-			actualTypeID := binary.LittleEndian.Uint64(buf[16:])
+			actualTypeID := binary.LittleEndian.Uint32(buf[16:])
 			expExecutable := uint64(uintptr(unsafe.Pointer(tc.executable)))
 			expOpaquePtr := uint64(uintptr(unsafe.Pointer(tc.op)))
 			require.Equal(t, expExecutable, actualExecutable)
 			require.Equal(t, expOpaquePtr, actualOpaquePtr)
-			require.Equal(t, uint64(tc.expTypeID), actualTypeID)
+			require.Equal(t, uint32(tc.expTypeID), actualTypeID)
 			require.Equal(t, tc.expImportedFunction, m.importedFunctions[tc.index])
+			require.Equal(t, tc.expImportedFunction.indexInModule, binary.LittleEndian.Uint32(buf[20:]))
 		})
 	}
 }
