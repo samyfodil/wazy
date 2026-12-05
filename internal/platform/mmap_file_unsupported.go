@@ -1,16 +1,9 @@
-//go:build !unix || darwin
+//go:build !unix && !(windows && go1.27)
 
-// Where the code is copied rather than mapped, and why:
-//
-//   - macOS: mapping a cache file executable works, but the first process to
-//     do so for a given file waited over a second for it, as long as
-//     compiling a mid-sized module, and the mapping saved no resident memory
-//     (measured on an M4, macOS 26).
-//   - Windows: a file view (PAGE_EXECUTE_READ) works too, but Windows refuses
-//     to delete or replace a file while any view of it is open, and the view
-//     lives until the garbage collector finalizes the module. Removing a
-//     cache directory, which applications and tests routinely do, would fail
-//     long after every module was closed.
+// Windows maps only when built with Go 1.27 or later: before it, os.RemoveAll
+// asked for FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK, which refuses to
+// delete a file with an executable view, so removing a cache directory failed
+// until the garbage collector finalized every module mapped from it.
 
 package platform
 
