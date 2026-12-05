@@ -28,12 +28,17 @@ const (
 // pages, so the garbage collector still frees it. Leaving MAP_STACK on the
 // pages after they are freed is harmless: they stay ordinary read-write memory.
 func MakeStack(n int) []byte {
-	size := max(n, stackMinLarge)
-	size = (size + stackSpanAlign - 1) &^ (stackSpanAlign - 1)
+	size := StackSize(n)
 	buf := make([]byte, size)
 	if _, err := unix.MmapPtr(-1, 0, unsafe.Pointer(&buf[0]), uintptr(size),
 		unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON|unix.MAP_FIXED|unix.MAP_STACK); err != nil {
 		panic(err)
 	}
 	return buf
+}
+
+// StackSize is the length of the buffer MakeStack(n) returns: n rounded up to
+// whole spans of a large heap object.
+func StackSize(n int) int {
+	return (max(n, stackMinLarge) + stackSpanAlign - 1) &^ (stackSpanAlign - 1)
 }

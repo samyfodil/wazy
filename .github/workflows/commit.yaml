@@ -365,7 +365,9 @@ jobs:
           environment_variables: WAZYCLI WAZY_SPECTEST_REQUIRE_CASES
           sync_files: false
           shutdown_vm: false
-          run: "true"
+          # OpenBSD caps a login's data at 1.5 GiB, which the spec tests outgrow; raised here, the cap
+          # is lifted for the next login, the one that runs the tests.
+          run: ${{ matrix.os.name == 'openbsd' && 'sudo sed -i -e s/datasize-max=1536M/datasize-max=infinity/ -e s/datasize-cur=1536M/datasize-cur=infinity/ /etc/login.conf' || 'true' }}
 
       - name: Discard the VM that did not boot
         if: steps.boot.outcome == 'failure'
@@ -384,7 +386,7 @@ jobs:
           environment_variables: WAZYCLI WAZY_SPECTEST_REQUIRE_CASES
           sync_files: false
           shutdown_vm: false
-          run: "true"
+          run: ${{ matrix.os.name == 'openbsd' && 'sudo sed -i -e s/datasize-max=1536M/datasize-max=infinity/ -e s/datasize-cur=1536M/datasize-cur=infinity/ /etc/login.conf' || 'true' }}
 
       - name: Run built test binaries
         uses: cross-platform-actions/action@v0.32.0
