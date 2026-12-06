@@ -24,7 +24,8 @@ Sometimes the guest awaits something *your Go code* has not finished: a database
 HTTP response. Register that import with `component.WithAsyncImport` rather than `WithImport`, so
 the canonical lowering knows the call may not return immediately. The `AsyncHostFunc` it takes is
 handed an `*component.AsyncCall` and may return without resolving it — the result is delivered
-later, from any goroutine, with `call.Resolve`:
+later, from any goroutine, with `call.Resolve`. A guest may also lower it synchronously, as it may
+any async function; that call blocks until the import resolves:
 
 ```go
 release := make(chan struct{})
@@ -95,12 +96,12 @@ parallelism inside one component.
 async export, a thread-spawning component, a five-thread map-reduce over one shared array, and the
 `CallAsync` flow above end to end.
 
-## Scope
+## WASI 0.3 host interfaces
 
-What runs is the Component Model **async ABI**. The reworked WASI 0.3 host-interface worlds —
-`wasi:io`, `wasi:sockets` and `wasi:http` at 0.3 — land once that specification settles, and no
-`wasm32-wasip3` target exists yet, here or anywhere. Guests today target `wasm32-wasip2` and use
-the async ABI through it.
+`imports/wasip3` hosts the WASI 0.3 interfaces on this ABI: `wasi:cli`, `wasi:clocks`,
+`wasi:random`, `wasi:filesystem` and `wasi:http`, with `wasip3.Run` for a command and
+`wasip3.Handler` for a `wasi:http/handler` component. A command built by rustc's `wasm32-wasip3`
+target runs as it is. `wasi:sockets` at 0.3 is not hosted yet.
 
 ## Conformance
 

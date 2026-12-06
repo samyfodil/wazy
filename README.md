@@ -100,6 +100,7 @@ The library you need exists only in Rust or C, or the code you must run is your 
 | WASI 0.1 &nbsp;(`wasip1`) | ✅ |
 | WASI 0.2 · Component Model &nbsp;(`wasip2`) | ✅ |
 | WASI 0.3 async ABI &nbsp;(`stream`, `future`, tasks, threads) | ✅ |
+| WASI 0.3 host interfaces &nbsp;(`wasip3`) | ✅ |
 
 Core Wasm 3.0 means all eight proposals it folded in: tail calls, extended const, exception handling, typed function references, relaxed SIMD, multiple memories, memory64 and garbage collection. Turn them on together with `api.CoreFeaturesV3`; the default stays `api.CoreFeaturesV2`.
 
@@ -143,7 +144,23 @@ wazy runs the [WASI 0.3][wasi] async ABI: components that suspend, await, and re
 - **Streams, futures, task lifecycle** — `stream<T>`/`future<T>` with rendezvous copy and per-element `own<R>` transfer, sync and async read/write; subtasks, cancellation, backpressure, context-local storage, borrow scopes that hold across async calls.
 - **`thread.*`** — a cooperative fiber runtime (`thread.new-indirect`, `yield`, `suspend`, `yield-then-resume`) on that same primitive.
 
-Goroutines and channels back futures, streams and threads, so a parked guest costs one goroutine. You call an async export exactly like a synchronous one — the scheduler runs underneath and `Call` returns when the task completes — while `CallAsync` returns a pending call another goroutine resolves. [`examples/component`](examples/component) runs an async export, a thread-spawning component and a five-thread map-reduce over one shared array. <sub>What runs is the Component Model **async ABI**, the machinery WASI 0.3 is built on; the reworked 0.3 host-interface worlds (`wasi:io`/`wasi:sockets`/`wasi:http` 0.3) land once that spec settles, and no `wasm32-wasip3` target exists yet, here or anywhere.</sub>
+Goroutines and channels back futures, streams and threads, so a parked guest costs one goroutine. You call an async export exactly like a synchronous one — the scheduler runs underneath and `Call` returns when the task completes — while `CallAsync` returns a pending call another goroutine resolves. [`examples/component`](examples/component) runs an async export, a thread-spawning component and a five-thread map-reduce over one shared array.
+
+`imports/wasip3` hosts the WASI 0.3 interfaces on top of it: `wasi:cli`, `wasi:clocks`, `wasi:random`, `wasi:filesystem` and `wasi:http` (`wasi:sockets` 0.3 is not hosted yet). 0.3 has no `wasi:io`: stdio, file contents and HTTP bodies are `stream<u8>`, and results that arrive later are `future`s. A command built by rustc's `wasm32-wasip3` target runs as it is:
+
+```go
+inst, err := component.Instantiate(ctx, r, wasm, wasip3.With(wasip3.Config{
+	Stdout: os.Stdout, Args: os.Args[1:],
+	FS:     wazy.NewFSConfig().WithReadOnlyDirMount("./data", "/data"),
+})...)
+if err != nil {
+	return err
+}
+defer inst.Close(ctx)
+err = wasip3.Run(ctx, inst)
+```
+
+`wasip3.Handler(inst)` serves a `wasi:http/handler@0.3` component as an `http.Handler`, request and response bodies streamed both ways, trailers included.
 
 ## Host functions, typed and allocation-free
 
