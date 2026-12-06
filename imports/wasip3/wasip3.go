@@ -1,5 +1,6 @@
-// Package wasip3 is a host for the WASI 0.3 interfaces: wasi:cli, wasi:clocks
-// and wasi:random. A wasm32-wasip3 command runs end to end on it:
+// Package wasip3 is a host for the WASI 0.3 interfaces: wasi:cli,
+// wasi:clocks, wasi:random, wasi:filesystem and wasi:http. A wasm32-wasip3
+// command runs end to end on it:
 //
 //	inst, err := component.Instantiate(ctx, r, wasm, wasip3.With(wasip3.Config{
 //		Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin, Args: os.Args[1:],
@@ -10,6 +11,10 @@
 // WASI 0.3 replaces wasi:io's streams and pollables with the component model's
 // own stream<T> and future<T>, so stdio here is a stream<u8> each way and a
 // wait is an async import that completes when its timer fires.
+//
+// Config.FS preopens directories for wasi:filesystem; Config.HTTPClient sends
+// wasi:http/client requests, and Handler serves a wasi:http/handler component
+// as an http.Handler.
 package wasip3
 
 import (
@@ -21,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/samyfodil/wazy"
 	"github.com/samyfodil/wazy/component"
 	"github.com/samyfodil/wazy/sys"
 )
@@ -48,6 +54,10 @@ type Config struct {
 	// HTTPClient sends the guest's wasi:http requests; nil is
 	// http.DefaultClient.
 	HTTPClient *http.Client
+	// FS is the directories the guest's wasi:filesystem preopens: a
+	// wazy.NewFSConfig() with mounts, WithReadOnlyDirMount among them. Nil
+	// preopens none.
+	FS wazy.FSConfig
 }
 
 // versions are the WASI 0.3 releases whose interfaces this host serves: an
@@ -68,8 +78,10 @@ func (h *host) options() []component.Option {
 		component.WithHostState(handlerKey{}, &handlerState{x: h.http}),
 	}
 	opts = append(opts, h.http.dtors()...)
+	opts = append(opts, h.fs.dtor())
 	for _, v := range versions {
 		opts = append(opts, h.httpOptions(v)...)
+		opts = append(opts, h.fsOptions(v)...)
 		opts = append(opts, h.cliOptions(v)...)
 		opts = append(opts, h.clockOptions(v)...)
 		opts = append(opts, randomOptions(v)...)
@@ -115,6 +127,7 @@ type host struct {
 	start time.Time
 	stdin *stdinReader
 	http  *httpHost
+	fs    *fsHost
 }
 
 func newHost(cfg Config) *host {
@@ -129,6 +142,7 @@ func newHost(cfg Config) *host {
 	}
 	h := &host{cfg: cfg, start: time.Now(), stdin: &stdinReader{r: cfg.Stdin}}
 	h.http = &httpHost{h: h}
+	h.fs = &fsHost{h: h, mounts: mountsOf(cfg.FS)}
 	return h
 }
 
