@@ -394,6 +394,56 @@ func (c *Component) importedInstanceType(instIdx uint32, resolve func(uint32) (T
 	return InstanceDesc{}, false
 }
 
+// ImportedResourceName is the resource that name, a type export of the
+// imported instance at component instance index instIdx, denotes: the
+// export that introduced it, followed through `eq` exports. A WIT alias
+// such as wasi:http's `type trailers = fields` is exported as `eq` of
+// fields, and names the same resource. Any other name is returned as is.
+func (c *Component) ImportedResourceName(instIdx uint32, name string) string {
+	inst, ok := c.importedInstanceType(instIdx, c.ResolveType)
+	if !ok {
+		return name
+	}
+	return inst.ResourceName(name)
+}
+
+// ResourceName is name, a type export of d, followed through `eq` exports to
+// the export that introduced the type: see Component.ImportedResourceName.
+func (d InstanceDesc) ResourceName(name string) string {
+	if _, eq := d.Exports[name]; !eq {
+		return name
+	}
+	// The export declarations by the local type index each one adds.
+	type slot struct {
+		name string
+		eq   bool
+		of   uint32
+	}
+	var slots []slot
+	at := -1
+	for _, decl := range d.Decls {
+		switch {
+		case decl.Kind == TypeDeclType, decl.Kind == TypeDeclAlias && decl.Alias.Sort == 0x03:
+			slots = append(slots, slot{})
+		case (decl.Kind == TypeDeclExport || decl.Kind == TypeDeclImport) && decl.Desc.Sort == 0x03:
+			if decl.Name == name {
+				at = len(slots)
+			}
+			slots = append(slots, slot{name: decl.Name, eq: decl.Desc.Eq, of: decl.Desc.Index})
+		}
+	}
+	for range len(slots) {
+		if at < 0 || at >= len(slots) || slots[at].name == "" {
+			return name
+		}
+		if !slots[at].eq {
+			return slots[at].name
+		}
+		at = int(slots[at].of)
+	}
+	return name
+}
+
 // unresolvedAliasError is resolveAlias's refusal of an export alias it
 // cannot follow. Its message is made only when asked for: every decode meets
 // one for each alias of an abstract resource (precomputeImportedAliases), and

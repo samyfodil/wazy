@@ -474,7 +474,9 @@ func effectiveResourceTypeIdx(comp *binary.Component, cfg *config, typeIdx uint3
 // "descriptor" (type ...)` produces (comp.ResolveType cannot follow this
 // alias structurally, per typespace.go's doc, but the alias's own Name +
 // InstanceIdx fields are enough to identify which import+name it targets
-// without needing the type's full structural definition). Reports ok=false
+// without needing the type's full structural definition). The name is the
+// resource's own: an alias of wasi:http's `trailers`, exported as `eq` of
+// `fields`, reports "fields". Reports ok=false
 // for anything else: a locally-defined (guest-owned) resource type, an
 // alias of some other shape, or a Component with no TypeSpace (e.g. a
 // hand-built test Component that never went through Decode).
@@ -494,7 +496,7 @@ func resolveImportedResourceName(comp *binary.Component, typeIdx uint32) (iface,
 	if err != nil {
 		return "", "", false
 	}
-	return ifaceName, al.Name, true
+	return ifaceName, comp.ImportedResourceName(al.InstanceIdx, al.Name), true
 }
 
 // aliasTarget is a resolved (instance index, export name) pair naming what an
