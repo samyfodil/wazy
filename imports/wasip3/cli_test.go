@@ -5,8 +5,10 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/samyfodil/wazy"
@@ -128,3 +130,51 @@ func TestWith_EachInstanceItsOwnHost(t *testing.T) {
 type switchWriter struct{ w *bytes.Buffer }
 
 func (s *switchWriter) Write(p []byte) (int, error) { return s.w.Write(p) }
+
+func runCat(t *testing.T, cfg Config) error {
+	t.Helper()
+	ctx := context.Background()
+	r := wazy.NewRuntime(ctx)
+	defer r.Close(ctx)
+	inst, err := component.Instantiate(ctx, r, cat3Wasm, With(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close(ctx)
+	return Run(ctx, inst)
+}
+
+// failAfter takes n bytes, then fails.
+type failAfter struct {
+	n    int
+	took int
+}
+
+func (f *failAfter) Write(p []byte) (int, error) {
+	if f.took+len(p) > f.n {
+		return 0, errors.New("disk full")
+	}
+	f.took += len(p)
+	return len(p), nil
+}
+
+// A stdout that fails, and a stdin that fails, fail the command once it
+// sees them; nothing hangs.
+func TestCLI3_StdioFails(t *testing.T) {
+	input := bytes.Repeat([]byte("z"), 1<<20)
+	out := &failAfter{n: 100_000}
+	if err := runCat(t, Config{Stdin: bytes.NewReader(input), Stdout: out}); err == nil {
+		t.Error("cat into a failing stdout succeeded")
+	}
+	if out.took == 0 {
+		t.Error("nothing reached stdout before it failed")
+	}
+	var got bytes.Buffer
+	in := io.MultiReader(bytes.NewReader(input[:5000]), iotest.ErrReader(errors.New("unplugged")))
+	if err := runCat(t, Config{Stdin: in, Stdout: &got}); err == nil {
+		t.Error("cat from a failing stdin succeeded")
+	}
+	if got.Len() != 5000 {
+		t.Errorf("stdout got %d bytes of the 5000 read before stdin failed", got.Len())
+	}
+}

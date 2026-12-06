@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -44,6 +45,9 @@ type Config struct {
 	WallClock func() time.Time
 	// Location is the guest's timezone; nil is none.
 	Location *time.Location
+	// HTTPClient sends the guest's wasi:http requests; nil is
+	// http.DefaultClient.
+	HTTPClient *http.Client
 }
 
 // versions are the WASI 0.3 releases whose interfaces this host serves: an
@@ -59,8 +63,13 @@ func With(cfg Config) []component.Option {
 }
 
 func (h *host) options() []component.Option {
-	opts := []component.Option{component.WithInstanceHook(func(in *component.Instance) { h.inst = in })}
+	opts := []component.Option{
+		component.WithInstanceHook(func(in *component.Instance) { h.inst = in }),
+		component.WithHostState(handlerKey{}, &handlerState{x: h.http}),
+	}
+	opts = append(opts, h.http.dtors()...)
 	for _, v := range versions {
+		opts = append(opts, h.httpOptions(v)...)
 		opts = append(opts, h.cliOptions(v)...)
 		opts = append(opts, h.clockOptions(v)...)
 		opts = append(opts, randomOptions(v)...)
@@ -105,6 +114,7 @@ type host struct {
 
 	start time.Time
 	stdin *stdinReader
+	http  *httpHost
 }
 
 func newHost(cfg Config) *host {
@@ -117,7 +127,9 @@ func newHost(cfg Config) *host {
 	if cfg.WallClock == nil {
 		cfg.WallClock = time.Now
 	}
-	return &host{cfg: cfg, start: time.Now(), stdin: &stdinReader{r: cfg.Stdin}}
+	h := &host{cfg: cfg, start: time.Now(), stdin: &stdinReader{r: cfg.Stdin}}
+	h.http = &httpHost{h: h}
+	return h
 }
 
 func iface(pkg, name, version string) string { return "wasi:" + pkg + "/" + name + "@" + version }

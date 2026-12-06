@@ -21,6 +21,11 @@ const (
 )
 
 func callWait(t *testing.T, ctx context.Context, d time.Duration, cancel bool) (uint32, time.Duration, error) {
+	return callWaitOf(t, ctx, d, cancel, false)
+}
+
+// callWaitOf calls wait-until with d as the instant when until is set.
+func callWaitOf(t *testing.T, ctx context.Context, d time.Duration, cancel, until bool) (uint32, time.Duration, error) {
 	t.Helper()
 	r := wazy.NewRuntime(context.Background())
 	defer r.Close(context.Background())
@@ -30,7 +35,7 @@ func callWait(t *testing.T, ctx context.Context, d time.Duration, cancel bool) (
 	}
 	defer inst.Close(context.Background())
 	start := time.Now()
-	out, err := inst.Call(ctx, "wait", uint64(d), cancel)
+	out, err := inst.Call(ctx, "wait", uint64(d), cancel, until)
 	took := time.Since(start)
 	if err != nil {
 		return 0, took, err
@@ -74,5 +79,24 @@ func TestWaitFor_ContextEnds(t *testing.T) {
 	_, took, err := callWait(t, ctx, time.Hour, false)
 	if !errors.Is(err, context.DeadlineExceeded) || took > 10*time.Second {
 		t.Fatalf("wait-for(1h) under a 50ms context = %v after %v, want the deadline", err, took)
+	}
+}
+
+// The monotonic clock starts when the instance is made, so an instant 50ms on
+// is at most 50ms away, and the start is already past.
+func TestWaitUntil(t *testing.T) {
+	got, _, err := callWaitOf(t, context.Background(), 50*time.Millisecond, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != subtaskReturned {
+		t.Fatalf("wait-until(50ms) = %d, want %d (waited)", got, subtaskReturned)
+	}
+	got, _, err = callWaitOf(t, context.Background(), 0, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 100+subtaskReturned {
+		t.Fatalf("wait-until(0) = %d, want %d (returned at once)", got, 100+subtaskReturned)
 	}
 }

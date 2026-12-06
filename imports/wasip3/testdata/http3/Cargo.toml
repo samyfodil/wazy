@@ -1,0 +1,10 @@
+[package]
+name = "http3"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wasip3 = { version = "=0.11.0", features = ["async-spawn"] }
