@@ -367,7 +367,7 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 		fd, resolve = synthFuncDesc(hi.params, hi.results)
 	}
 
-	paramPlans, err := buildHostParamPlans(fd, resolve)
+	paramPlans, err := buildHostParamPlans(fd, resolve, !hi.delegate)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("component/instance: async import %q func %q params: %w", iface, funcName, err)
 	}
@@ -649,7 +649,7 @@ func liftAsyncHostArgsSpilled(in *Instance, plans []hostParamPlan, tupleDesc bin
 				}
 			}
 		}
-		v, err = resolveHandleArg(in, resources, nil, resolve, pp.pt, v)
+		v, err = resolveHandleArg(in, pp.space(in), resources, nil, resolve, pp.pt, v)
 		if err == nil && pp.nest != nil {
 			v, err = pp.nest.lift(in, resources, v)
 		}
@@ -701,7 +701,7 @@ func liftAsyncHostArgsPlanned(in *Instance, plans []hostParamPlan, resolve abi.R
 				}
 			}
 		}
-		v, err = resolveHandleArg(in, resources, nil, resolve, pp.pt, v)
+		v, err = resolveHandleArg(in, pp.space(in), resources, nil, resolve, pp.pt, v)
 		if err == nil && pp.nest != nil {
 			v, err = pp.nest.lift(in, resources, v)
 		}

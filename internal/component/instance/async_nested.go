@@ -37,19 +37,26 @@ func isAsyncValue(t binary.TypeDesc) bool {
 type asyncNest struct {
 	t       binary.TypeDesc
 	resolve abi.Resolver
+	// tags is whether t names resources by their table tags, as a host
+	// declares them, rather than by the component's type indices.
+	tags bool
 }
 
-func newAsyncNest(t binary.TypeDesc, resolve abi.Resolver) *asyncNest {
+func newAsyncNest(t binary.TypeDesc, resolve abi.Resolver, tags bool) *asyncNest {
 	if t == nil || !typeContainsAsyncValueNested(t, resolve, 0) {
 		return nil
 	}
-	return &asyncNest{t: t, resolve: resolve}
+	return &asyncNest{t: t, resolve: resolve, tags: tags}
 }
 
 // lift lifts each nested value of v out of the guest's table, for the host.
 func (n *asyncNest) lift(in *Instance, table *handleTable, v abi.Value) (abi.Value, error) {
 	return walkNested(v, n.t, n.resolve, 0, asyncLeaves, func(t binary.TypeDesc, v abi.Value) (abi.Value, error) {
-		return liftAsyncValue(in, table, n.resolve, t, v)
+		space := in
+		if n.tags {
+			space = nil
+		}
+		return liftAsyncValue(in, space, table, n.resolve, t, v)
 	})
 }
 
@@ -65,7 +72,7 @@ func (n *asyncNest) lower(table *handleTable, v abi.Value) (abi.Value, error) {
 // trapping unless it is idle, not in a waitable set, and of the element type
 // resolve gives td; lift_error_context reads the error context, the guest
 // keeping its handle.
-func liftAsyncValue(in *Instance, table *handleTable, resolve abi.Resolver, td binary.TypeDesc, v abi.Value) (abi.Value, error) {
+func liftAsyncValue(in, space *Instance, table *handleTable, resolve abi.Resolver, td binary.TypeDesc, v abi.Value) (abi.Value, error) {
 	h, ok := v.(uint32)
 	if !ok {
 		return nil, fmt.Errorf("%s: expected a uint32 handle, got %T", td.Kind(), v)
@@ -76,7 +83,7 @@ func liftAsyncValue(in *Instance, table *handleTable, resolve abi.Resolver, td b
 		if err != nil {
 			return nil, err
 		}
-		shared, err := takeReadableStreamEnd(in, table, elem, resolve, h)
+		shared, err := takeReadableStreamEnd(space, table, elem, resolve, h)
 		if err != nil {
 			return nil, err
 		}
@@ -86,7 +93,7 @@ func liftAsyncValue(in *Instance, table *handleTable, resolve abi.Resolver, td b
 		if err != nil {
 			return nil, err
 		}
-		shared, err := takeReadableFutureEnd(in, table, elem, resolve, h)
+		shared, err := takeReadableFutureEnd(space, table, elem, resolve, h)
 		if err != nil {
 			return nil, err
 		}

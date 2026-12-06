@@ -264,7 +264,7 @@ func TestLiftHostArgsSpilled_RoundTrip(t *testing.T) {
 		want[i] = uint32(1000 + i)
 	}
 	fd, resolve := synthFuncDesc(params, nil)
-	plans, err := buildHostParamPlans(fd, resolve)
+	plans, err := buildHostParamPlans(fd, resolve, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +388,7 @@ func TestLiftHostArgsPlanned_ReusedBuffer(t *testing.T) {
 		binary.PrimitiveDesc{Prim: "string"},
 		binary.PrimitiveDesc{Prim: "u32"},
 	}, nil)
-	plans, err := buildHostParamPlans(fd, resolve)
+	plans, err := buildHostParamPlans(fd, resolve, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +457,7 @@ func BenchmarkLiftHostArgs(b *testing.B) {
 		}
 	})
 	b.Run("precomputedPlan", func(b *testing.B) {
-		plans, err := buildHostParamPlans(fd, resolve)
+		plans, err := buildHostParamPlans(fd, resolve, true)
 		if err != nil {
 			b.Fatal(err)
 		}

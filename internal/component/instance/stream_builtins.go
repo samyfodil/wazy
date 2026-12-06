@@ -28,67 +28,7 @@ func sideName(side endSide) string {
 	return "readable"
 }
 
-// elemContainsResourceHandle walks t for an own/borrow at any depth -- the
-// Phase 2 bind-time ceiling on a stream/future ELEMENT type (design doc
-// §1.4's "Bind-time fail-loud ceiling": own-in-element needs per-element
-// table transfer this milestone doesn't build; borrow is a spec assert).
-// Deliberately separate from typeContainsResource (instance.go), which also
-// matches stream/future/error-context themselves -- a different question
-// (does resolveArgHandlesDepth need to walk this param) from "does this
-// ELEMENT type carry a resource handle".
-func elemContainsResourceHandle(t binary.TypeDesc, resolve abi.Resolver, depth int) bool {
-	if depth > maxResourceWalkDepth {
-		return false
-	}
-	switch d := t.(type) {
-	case binary.OwnDesc, binary.BorrowDesc:
-		return true
-	case binary.ListDesc:
-		return elemRefContainsResourceHandle(&d.Element, resolve, depth)
-	case binary.FixedListDesc:
-		return elemRefContainsResourceHandle(&d.Element, resolve, depth)
-	case binary.MapDesc:
-		return elemRefContainsResourceHandle(&d.Key, resolve, depth) || elemRefContainsResourceHandle(&d.Value, resolve, depth)
-	case binary.OptionDesc:
-		return elemRefContainsResourceHandle(&d.Element, resolve, depth)
-	case binary.RecordDesc:
-		for i := range d.Fields {
-			if elemRefContainsResourceHandle(&d.Fields[i].Type, resolve, depth) {
-				return true
-			}
-		}
-	case binary.TupleDesc:
-		for i := range d.Elements {
-			if elemRefContainsResourceHandle(&d.Elements[i], resolve, depth) {
-				return true
-			}
-		}
-	case binary.VariantDesc:
-		for i := range d.Cases {
-			if d.Cases[i].Type != nil && elemRefContainsResourceHandle(d.Cases[i].Type, resolve, depth) {
-				return true
-			}
-		}
-	case binary.ResultDesc:
-		if d.Ok != nil && elemRefContainsResourceHandle(d.Ok, resolve, depth) {
-			return true
-		}
-		if d.Err != nil && elemRefContainsResourceHandle(d.Err, resolve, depth) {
-			return true
-		}
-	}
-	return false
-}
-
-func elemRefContainsResourceHandle(ref *binary.TypeRef, resolve abi.Resolver, depth int) bool {
-	t, err := resolveTypeRef(ref, resolve)
-	if err != nil {
-		return false
-	}
-	return elemContainsResourceHandle(t, resolve, depth+1)
-}
-
-// elemContainsBorrowHandle is elemContainsResourceHandle's borrow-only twin
+// elemContainsBorrowHandle walks t for a borrow at any depth
 // (Feature 3, docs/component-model-async-final3-fable.md §3.2): the spec
 // unconditionally disallows a borrow anywhere in a stream/future element
 // type (a borrow's lifetime cannot outlive the call that lent it, which a

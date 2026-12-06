@@ -755,7 +755,7 @@ func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, reso
 	// below skips them entirely (see liftHostArgsPlanned/lowerHostResultsPlanned)
 	// -- the guest->host WASI path is the highest-frequency ABI direction and was
 	// the only one still re-deriving all of this every call.
-	paramPlans, err := buildHostParamPlans(fd, resolve)
+	paramPlans, err := buildHostParamPlans(fd, resolve, !hi.delegate)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("component/instance: import %q func %q params: %w", iface, funcName, err)
 	}
@@ -1029,12 +1029,24 @@ type hostParamPlan struct {
 	isBorrow bool
 	borrowRT uint32     // valid when isBorrow
 	nest     *asyncNest // the streams, futures and error contexts nested in pt
+	// tags is whether pt names resources by their table tags, as a host
+	// declares them, rather than by the component's type indices.
+	tags bool
+}
+
+// space is the instance whose type indices pt names resources by, or nil
+// when it names them by tag.
+func (pp *hostParamPlan) space(in *Instance) *Instance {
+	if pp.tags {
+		return nil
+	}
+	return in
 }
 
 // buildHostParamPlans precomputes the per-param lift plan for fd. Errors
 // (type-resolve / flatten) surface here at bind time, exactly where
 // flattenRefs already validates the same params.
-func buildHostParamPlans(fd binary.FuncDesc, resolve abi.Resolver) ([]hostParamPlan, error) {
+func buildHostParamPlans(fd binary.FuncDesc, resolve abi.Resolver, tags bool) ([]hostParamPlan, error) {
 	plans := make([]hostParamPlan, len(fd.Params))
 	for i := range fd.Params {
 		pt, err := resolveTypeRef(&fd.Params[i].Type, resolve)
@@ -1045,7 +1057,7 @@ func buildHostParamPlans(fd binary.FuncDesc, resolve abi.Resolver) ([]hostParamP
 		if err != nil {
 			return nil, fmt.Errorf("param %d: %w", i, err)
 		}
-		pp := hostParamPlan{pt: pt, flat: flat, usesMem: usesMemory(pt, resolve), nest: newAsyncNest(pt, resolve)}
+		pp := hostParamPlan{pt: pt, flat: flat, usesMem: usesMemory(pt, resolve), nest: newAsyncNest(pt, resolve, tags), tags: tags}
 		if bd, ok := pt.(binary.BorrowDesc); ok {
 			pp.isBorrow, pp.borrowRT = true, bd.ResourceType
 		}
@@ -1060,7 +1072,7 @@ func buildHostParamPlans(fd binary.FuncDesc, resolve abi.Resolver) ([]hostParamP
 // liftHostArgsPlanned; the hot guest->host wrapper builds the plans once at bind
 // time instead (see buildHostWrapper).
 func liftHostArgs(in *Instance, fd binary.FuncDesc, resolve abi.Resolver, stack []uint64, mod api.Module, resources *handleTable) ([]abi.Value, []lentHandle, error) {
-	plans, err := buildHostParamPlans(fd, resolve)
+	plans, err := buildHostParamPlans(fd, resolve, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1111,7 +1123,7 @@ func liftHostArgsPlanned(in *Instance, plans []hostParamPlan, resolve abi.Resolv
 				}
 			}
 		}
-		v, err = resolveHandleArg(in, resources, nil, resolve, pp.pt, v)
+		v, err = resolveHandleArg(in, pp.space(in), resources, nil, resolve, pp.pt, v)
 		if err == nil && pp.nest != nil {
 			v, err = pp.nest.lift(in, resources, v)
 		}
@@ -1164,7 +1176,7 @@ func liftHostArgsSpilled(in *Instance, plans []hostParamPlan, tupleDesc binary.T
 				}
 			}
 		}
-		v, err = resolveHandleArg(in, resources, nil, resolve, pp.pt, v)
+		v, err = resolveHandleArg(in, pp.space(in), resources, nil, resolve, pp.pt, v)
 		if err == nil && pp.nest != nil {
 			v, err = pp.nest.lift(in, resources, v)
 		}
@@ -1197,7 +1209,7 @@ type lentHandle struct {
 // only pure resource-handle unit tests (no stream/future args) ever hit.
 // resolve is the resolver pt came from -- the host's, for an import declared
 // with its own type table -- and resolves a stream/future's element type.
-func resolveHandleArg(in *Instance, resources *handleTable, canon func(uint32) uint32, resolve abi.Resolver, pt binary.TypeDesc, v abi.Value) (abi.Value, error) {
+func resolveHandleArg(in, space *Instance, resources *handleTable, canon func(uint32) uint32, resolve abi.Resolver, pt binary.TypeDesc, v abi.Value) (abi.Value, error) {
 	tag := func(rt uint32) uint32 {
 		if canon != nil {
 			return canon(rt)
@@ -1246,7 +1258,7 @@ func resolveHandleArg(in *Instance, resources *handleTable, canon func(uint32) u
 				return nil, fmt.Errorf("stream arg: element type: %w", eerr)
 			}
 		}
-		shared, err := takeReadableStreamEnd(in, resources, elemDesc, resolve, h)
+		shared, err := takeReadableStreamEnd(space, resources, elemDesc, resolve, h)
 		if err != nil {
 			return nil, fmt.Errorf("stream arg: %w", err)
 		}
@@ -1264,7 +1276,7 @@ func resolveHandleArg(in *Instance, resources *handleTable, canon func(uint32) u
 				return nil, fmt.Errorf("future arg: element type: %w", eerr)
 			}
 		}
-		shared, err := takeReadableFutureEnd(in, resources, elemDesc, resolve, h)
+		shared, err := takeReadableFutureEnd(space, resources, elemDesc, resolve, h)
 		if err != nil {
 			return nil, fmt.Errorf("future arg: %w", err)
 		}
@@ -1414,7 +1426,7 @@ func buildHostResultPlan(fd binary.FuncDesc, resolve abi.Resolver) (hostResultPl
 	if err != nil {
 		return plan, fmt.Errorf("result: %w", err)
 	}
-	plan.nest = newAsyncNest(rt, resolve)
+	plan.nest = newAsyncNest(rt, resolve, false)
 	step, err := abi.CompileLower(rt, resolve)
 	if err != nil {
 		return plan, fmt.Errorf("result: %w", err)

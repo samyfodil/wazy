@@ -938,8 +938,14 @@ func sameElemType(as elemSpace, a binary.TypeDesc, bs elemSpace, b binary.TypeDe
 }
 
 func sameResource(as elemSpace, a uint32, bs elemSpace, b uint32) bool {
+	if as.in != nil {
+		a = as.in.handleTag(a)
+	}
+	if bs.in != nil {
+		b = bs.in.handleTag(b)
+	}
 	if as.in != nil && bs.in != nil {
-		return as.in.originOf(as.in.canonTag(a)) == bs.in.originOf(bs.in.canonTag(b))
+		return as.in.originOf(a) == bs.in.originOf(b)
 	}
 	return a == b
 }

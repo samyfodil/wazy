@@ -212,46 +212,6 @@ func TestFutureReader_GetTwicePanics(t *testing.T) {
 	requirePanicContains(t, "more than once", func() { fr.Get(func(CopyResult, abi.Value) {}) })
 }
 
-// ---- elemContainsResourceHandle: full structural coverage ----
-
-func TestElemContainsResourceHandle_AllShapes(t *testing.T) {
-	resolve := func(idx uint32) binary.TypeDesc {
-		switch idx {
-		case 0:
-			return binary.OwnDesc{ResourceType: 1}
-		}
-		return nil
-	}
-	ownRef := binary.TypeRef{TypeIndex: uintPtr(0)}
-	cases := []struct {
-		name string
-		t    binary.TypeDesc
-		want bool
-	}{
-		{"own", binary.OwnDesc{ResourceType: 1}, true},
-		{"borrow", binary.BorrowDesc{ResourceType: 1}, true},
-		{"list", binary.ListDesc{Element: ownRef}, true},
-		{"fixed-length list", binary.FixedListDesc{Element: ownRef, Length: 2}, true},
-		{"option", binary.OptionDesc{Element: ownRef}, true},
-		{"record", binary.RecordDesc{Fields: []binary.RecordField{{Name: "f", Type: ownRef}}}, true},
-		{"tuple", binary.TupleDesc{Elements: []binary.TypeRef{ownRef}}, true},
-		{"variant", binary.VariantDesc{Cases: []binary.VariantCase{{Name: "c", Type: &ownRef}}}, true},
-		{"result-ok", binary.ResultDesc{Ok: &ownRef}, true},
-		{"result-err", binary.ResultDesc{Err: &ownRef}, true},
-		{"plain", binary.PrimitiveDesc{Prim: "u32"}, false},
-		{"list-plain", binary.ListDesc{Element: binary.TypeRef{Primitive: "u32"}}, false},
-	}
-	for _, c := range cases {
-		if got := elemContainsResourceHandle(c.t, resolve, 0); got != c.want {
-			t.Errorf("%s: elemContainsResourceHandle = %v, want %v", c.name, got, c.want)
-		}
-	}
-	// depth guard
-	if elemContainsResourceHandle(binary.OwnDesc{}, resolve, maxResourceWalkDepth+1) {
-		t.Error("depth guard should stop recursion and report false")
-	}
-}
-
 func uintPtr(v uint32) *uint32 { return &v }
 
 // ---- typeContainsAsyncValueNested: nested vs top-level ----
@@ -419,20 +379,20 @@ func TestComposition_StreamFutureSeams(t *testing.T) {
 
 func TestResolveHandleArg_StreamFutureErrorContext_ErrorPaths(t *testing.T) {
 	tbl := newHandleTable()
-	if _, err := resolveHandleArg(nil, tbl, nil, nil, binary.StreamDesc{}, "not-uint32"); err == nil {
+	if _, err := resolveHandleArg(nil, nil, tbl, nil, nil, binary.StreamDesc{}, "not-uint32"); err == nil {
 		t.Fatal("expected a trap: non-uint32 stream arg")
 	}
-	if _, err := resolveHandleArg(nil, tbl, nil, nil, binary.FutureDesc{}, "not-uint32"); err == nil {
+	if _, err := resolveHandleArg(nil, nil, tbl, nil, nil, binary.FutureDesc{}, "not-uint32"); err == nil {
 		t.Fatal("expected a trap: non-uint32 future arg")
 	}
-	if _, err := resolveHandleArg(nil, tbl, nil, nil, binary.PrimitiveDesc{Prim: "error-context"}, "not-uint32"); err == nil {
+	if _, err := resolveHandleArg(nil, nil, tbl, nil, nil, binary.PrimitiveDesc{Prim: "error-context"}, "not-uint32"); err == nil {
 		t.Fatal("expected a trap: non-uint32 error-context arg")
 	}
 	// Unknown handle.
-	if _, err := resolveHandleArg(nil, tbl, nil, nil, binary.StreamDesc{}, uint32(999)); err == nil {
+	if _, err := resolveHandleArg(nil, nil, tbl, nil, nil, binary.StreamDesc{}, uint32(999)); err == nil {
 		t.Fatal("expected a trap: unknown stream handle")
 	}
-	if _, err := resolveHandleArg(nil, tbl, nil, nil, binary.PrimitiveDesc{Prim: "error-context"}, uint32(999)); err == nil {
+	if _, err := resolveHandleArg(nil, nil, tbl, nil, nil, binary.PrimitiveDesc{Prim: "error-context"}, uint32(999)); err == nil {
 		t.Fatal("expected a trap: unknown error-context handle")
 	}
 }
@@ -881,13 +841,6 @@ func TestNewStream_WithConcreteElement(t *testing.T) {
 		t.Fatalf("u8 element facts: sz=%d align=%d numeric=%v", shared.elemSz, shared.align, shared.numeric)
 	}
 	_ = sw
-}
-
-func TestElemRefContainsResourceHandle_ResolveError(t *testing.T) {
-	badRef := binary.TypeRef{} // neither Primitive nor TypeIndex set: resolveTypeRef errors
-	if elemRefContainsResourceHandle(&badRef, nil, 0) {
-		t.Fatal("an unresolvable ref must report false (fail-open at this leaf), not panic")
-	}
 }
 
 // TestSharedStream_WriteThenSecondWrite_PendingAlreadyDrained exercises the

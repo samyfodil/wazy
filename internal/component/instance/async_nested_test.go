@@ -71,7 +71,7 @@ func TestAsyncNest(t *testing.T) {
 		{"tuple", 9, []abi.Value{s, uint32(1)}},
 		{"some(some)", 10, abi.Some{Value: s}},
 	} {
-		n := newAsyncNest(types[c.t], resolve)
+		n := newAsyncNest(types[c.t], resolve, false)
 		if n == nil {
 			t.Fatalf("%s: no nest", c.name)
 		}
@@ -87,7 +87,7 @@ func TestAsyncNest(t *testing.T) {
 			t.Errorf("%s: %#v round-trips to %#v", c.name, c.v, lifted)
 		}
 	}
-	if newAsyncNest(binary.ListDesc{Element: u32}, resolve) != nil || newAsyncNest(types[0], resolve) != nil || newAsyncNest(nil, resolve) != nil {
+	if newAsyncNest(binary.ListDesc{Element: u32}, resolve, false) != nil || newAsyncNest(types[0], resolve, false) != nil || newAsyncNest(nil, resolve, false) != nil {
 		t.Error("a type with nothing nested has no nest")
 	}
 
@@ -109,7 +109,7 @@ func TestAsyncNest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, err := liftAsyncValue(in, in.resources, resolve, binary.PrimitiveDesc{Prim: "error-context"}, h); err != nil || v.(*ErrorContext).DebugMessage() != "made" {
+	if v, err := liftAsyncValue(in, in, in.resources, resolve, binary.PrimitiveDesc{Prim: "error-context"}, h); err != nil || v.(*ErrorContext).DebugMessage() != "made" {
 		t.Fatalf("a string lowers to a new error context: %v", err)
 	}
 	sh, _ := lowerAsyncValue(in.resources, binary.StreamDesc{Element: &u8}, s.shared)
@@ -128,7 +128,7 @@ func TestAsyncNest(t *testing.T) {
 		{"future mismatch", binary.FutureDesc{Element: &u8}, fh, "future element type mismatch"},
 		{"not an error-context", binary.PrimitiveDesc{Prim: "error-context"}, uint32(999), "handle 999 is not an error-context"},
 	} {
-		if _, err := liftAsyncValue(in, in.resources, resolve, c.td, c.v); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := liftAsyncValue(in, in, in.resources, resolve, c.td, c.v); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("lift %s: %v", c.name, err)
 		}
 	}

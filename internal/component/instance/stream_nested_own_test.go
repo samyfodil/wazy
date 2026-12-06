@@ -160,3 +160,98 @@ func TestFuture_NestedHostOwnGuestToHost(t *testing.T) {
 		t.Fatal("the guest's handle still names its resource after the future moved it")
 	}
 }
+
+//go:embed testdata/resource_export_alias.wasm
+var resourceExportAliasWasm []byte
+
+// A resource's builtins tag its handles alike whichever of its names they are given.
+func TestResource_ExportAliasNamesTheSameResource(t *testing.T) {
+	ctx := context.Background()
+	r := wazy.NewRuntime(ctx)
+	defer r.Close(ctx)
+	inst, err := Instantiate(ctx, r, resourceExportAliasWasm)
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	defer inst.Close(ctx)
+	out, err := inst.Call(ctx, "run")
+	if err != nil {
+		t.Fatalf("Call(run): %v", err)
+	}
+	if out[0] != uint32(42) {
+		t.Fatalf("run = %v, want 42", out[0])
+	}
+}
+
+//go:embed testdata/async/future_host_own_import.wasm
+var futureHostOwnImportWasm []byte
+
+// A future holding an own of a host resource crosses host imports declared in the host's own types, where a
+// resource is named by its tag, each way: the guest writes one the host's import reads, and reads one the
+// host created.
+func TestFuture_NestedHostOwnThroughHostTypes(t *testing.T) {
+	const tag, rep = 9, 7
+	ctx := context.Background()
+	r := wazy.NewRuntime(ctx)
+	defer r.Close(ctx)
+
+	// Host types: 0 future<1>, 1 result<2, u8>, 2 option<3>, 3 own<fields>.
+	idx := func(i uint32) cbinary.TypeRef { return cbinary.TypeRef{TypeIndex: &i} }
+	types := []cbinary.TypeDesc{
+		cbinary.FutureDesc{Element: &[]cbinary.TypeRef{idx(1)}[0]},
+		cbinary.ResultDesc{Ok: &[]cbinary.TypeRef{idx(2)}[0], Err: &cbinary.TypeRef{Primitive: "u8"}},
+		cbinary.OptionDesc{Element: idx(3)},
+		cbinary.OwnDesc{ResourceType: tag},
+	}
+	resolve := func(i uint32) cbinary.TypeDesc { return types[i] }
+
+	var got abi.Value
+	res := CopyResult(^uint32(0))
+	sink := WithImportCustom("acme:api/host", "sink", func(_ context.Context, args []abi.Value) ([]abi.Value, error) {
+		reader, ok := args[0].(*FutureReader)
+		if !ok {
+			t.Fatalf("sink arg is %T, want *FutureReader", args[0])
+		}
+		reader.Get(func(r CopyResult, v abi.Value) { res, got = r, v })
+		return nil, nil
+	}, cbinary.FuncDesc{Params: []cbinary.FuncParam{{Name: "f", Type: idx(0)}}}, resolve)
+	make := WithImport("acme:api/host", "make", func(context.Context, []abi.Value) ([]abi.Value, error) {
+		return []abi.Value{uint32(rep)}, nil
+	}, nil, []cbinary.TypeDesc{cbinary.OwnDesc{ResourceType: tag}})
+	var dropped []uint32
+	dtor := WithHostResourceDtor(tag, func(_ context.Context, rep uint32) error {
+		dropped = append(dropped, rep)
+		return nil
+	})
+	inst, err := Instantiate(ctx, r, futureHostOwnImportWasm, sink, make, dtor, WithResourceTag("acme:api/host", "fields", tag))
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	defer inst.Close(ctx)
+
+	if _, err := inst.Call(ctx, "run"); err != nil {
+		t.Fatalf("Call(run): %v", err)
+	}
+	if res != CopyCompleted {
+		t.Fatalf("sink's Get = %v, want CopyCompleted", res)
+	}
+	if rv, ok := got.(abi.ResultValue); !ok || rv.IsErr || rv.Payload != uint32(rep) {
+		t.Fatalf("sink got %#v, want ok(some(%d))", got, rep)
+	}
+
+	w, reader, err := inst.NewFutureOf(&[]cbinary.TypeRef{idx(1)}[0], resolve)
+	if err != nil {
+		t.Fatalf("NewFutureOf: %v", err)
+	}
+	w.Set(abi.ResultValue{Payload: uint32(rep + 1)}, func(CopyResult) {})
+	out, err := inst.Call(ctx, "take", reader)
+	if err != nil {
+		t.Fatalf("Call(take): %v", err)
+	}
+	if out[0] != uint32(1) {
+		t.Fatalf("take read option case %v, want 1 (some)", out[0])
+	}
+	if len(dropped) != 1 || dropped[0] != rep+1 {
+		t.Fatalf("dropped %v, want [%d]: the guest's handle did not name the host's resource", dropped, rep+1)
+	}
+}

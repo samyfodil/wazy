@@ -823,7 +823,7 @@ func computeBoundExportABI(fd binary.FuncDesc, resolve abi.Resolver, enc abi.Enc
 			return m
 		}
 		m.resultType = rt
-		m.resultNest = newAsyncNest(rt, resolve)
+		m.resultNest = newAsyncNest(rt, resolve, false)
 		m.resultUsesMemory = usesMemory(rt, resolve)
 		m.resultHasOwn = typeContainsResource(rt, resolve, 0)
 		flatKinds, err := abi.Flatten(rt, resolve)
@@ -1054,7 +1054,7 @@ func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth
 		if in.isGuestResource == nil || !in.isGuestResource(rt) {
 			return in.lendHostBorrow(v, rt, scope)
 		}
-		return resolveHandleArg(in, in.resources, in.resCanon, in.resolve, t, v)
+		return resolveHandleArg(in, in, in.resources, in.resCanon, in.resolve, t, v)
 
 	case binary.StreamDesc:
 		// A stream<T> Call/CallAsync arg arrives as the *sharedStream
@@ -2526,7 +2526,7 @@ func (in *Instance) takeAsyncResult(rt binary.TypeDesc, val abi.Value, nest *asy
 	var err error
 	switch {
 	case isAsyncValue(rt):
-		val, err = liftAsyncValue(in, in.resources, in.resolve, rt, val)
+		val, err = liftAsyncValue(in, in, in.resources, in.resolve, rt, val)
 	case nest != nil:
 		val, err = nest.lift(in, in.resources, val)
 	}

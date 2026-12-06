@@ -553,7 +553,7 @@ func taskReturnHostFuncGraph(in *Instance, canon binary.Canon) (hostFuncDef, err
 		if err != nil {
 			return hostFuncDef{}, fmt.Errorf("component/instance: task.return: resolve result type: %w", err)
 		}
-		resultType, resultNest = rt, newAsyncNest(rt, resolve)
+		resultType, resultNest = rt, newAsyncNest(rt, resolve, false)
 		if flatKinds, err = abi.Flatten(rt, resolve); err != nil {
 			return hostFuncDef{}, fmt.Errorf("component/instance: task.return: flatten result type: %w", err)
 		}
