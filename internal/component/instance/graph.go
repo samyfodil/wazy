@@ -2061,7 +2061,12 @@ func computeCanonHostFunc(
 				return hostFuncDef{}, "", fmt.Errorf("import %q func %q is lowered with the async option, but was registered via WithImport; register it with WithAsyncImport instead", iface, fname)
 			}
 			if !isAsyncLower && hi.fn == nil {
-				return hostFuncDef{}, "", fmt.Errorf("import %q func %q is lowered synchronously, but was registered via WithAsyncImport; register it with WithImport instead", iface, fname)
+				// An async func may be lowered without the async option: the
+				// caller then blocks until the call resolves.
+				h := *hi
+				h.fn = syncOverAsync(in, fmt.Sprintf("host import %q %q", iface, fname), hi.asyncFn)
+				hi = &h
+				in.mayBlockSync = true
 			}
 
 			memMod, reallocFn, enc, merr := canonMemoryAndRealloc(canon, coreMemTarget, coreFuncTarget)

@@ -241,6 +241,41 @@ func (ac *AsyncCall) Defer(fn func()) {
 	ac.in.sched.enqueueVoid(fn)
 }
 
+// syncOverAsync is fn for a caller that lowered it synchronously: the call
+// blocks its task until fn resolves, as a sync stream.read does. Nothing can
+// cancel it, as the caller holds no subtask handle.
+func syncOverAsync(in *Instance, name string, fn AsyncHostFunc) HostFunc {
+	return func(ctx context.Context, args []abi.Value) ([]abi.Value, error) {
+		var out []abi.Value
+		done := false
+		st := &subtask{resolveFn: func(vals []abi.Value) error {
+			out, done = vals, true
+			return nil
+		}}
+		ac := &st.ac
+		ac.in, ac.st = in, st
+		ac.call.Store(acRunning)
+		if err := fn(ctx, args, ac); err != nil {
+			return nil, err
+		}
+		if c, ok := ac.finish(); ok {
+			if err := in.applyQueued(c); err != nil {
+				return nil, err
+			}
+		}
+		if done {
+			return out, nil
+		}
+		ready := func() bool { return done }
+		if blk := requireNotSyncImplicit(in, name); blk != nil {
+			blk.block(ready)
+		} else if err := in.sched.drive(ready); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+}
+
 // asyncResolveCfg is the bind-time half of a host-import subtask's resolve:
 // one per async-lowered import binding, built once in buildAsyncHostWrapper
 // (amortized), shared by every call through that binding. Immutable after
@@ -328,12 +363,6 @@ func (st *subtask) applyResolve(vals []abi.Value) error {
 // invoked the import (mirroring HostFunc).
 type AsyncHostFunc func(ctx context.Context, args []abi.Value, call *AsyncCall) error
 
-// WithAsyncImport registers fn for a component import that guests lower with
-// the async option (CanonOpt kind 0x06). iface/name/params/results have the
-// same meaning as WithImport's. Binding an async-lowered import to a
-// WithImport-registered fn (or a sync-lowered import to a
-// WithAsyncImport-registered fn) fails loud at bind time -- see graph.go's
-// computeCanonHostFunc.
 // WithAsyncImportCustom is WithAsyncImport with a caller-built FuncDesc and
 // Resolver, as WithImportCustom is WithImport's: the only form that can
 // express a nested composite.
@@ -343,6 +372,12 @@ func WithAsyncImportCustom(iface, name string, fn AsyncHostFunc, fd binary.FuncD
 	}
 }
 
+// WithAsyncImport registers fn for a component import that guests lower with
+// the async option (CanonOpt kind 0x06). iface/name/params/results have the
+// same meaning as WithImport's. A guest may also lower it synchronously, as
+// it may any async func: that call blocks until fn resolves. An async-lowered
+// import bound to a WithImport-registered fn fails at bind time -- see
+// graph.go's computeCanonHostFunc.
 func WithAsyncImport(iface, name string, fn AsyncHostFunc, params, results []binary.TypeDesc) Option {
 	return func(c *config) {
 		c.imports[mkImportKey(iface, name)] = &hostImport{asyncFn: fn, params: params, results: results}
