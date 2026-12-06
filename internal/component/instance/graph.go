@@ -369,9 +369,18 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		}
 	}
 	// Host-provided resources: the embedder's Go destructor runs when the guest
-	// drops an own<R> of a host resource.
+	// drops an own<R> of a host resource. Run from a guest's resource.drop, it
+	// is host code inside a call, which may use streams and futures as a host
+	// import may.
 	for tag, fn := range cfg.hostResDtors {
-		resources.registerDtor(tag, fn)
+		resources.registerDtor(tag, func(ctx context.Context, rep uint32) error {
+			if in.activeTask == nil {
+				return fn(ctx, rep)
+			}
+			in.inHostCall++
+			defer func() { in.inHostCall-- }()
+			return fn(ctx, rep)
+		})
 	}
 	// Give the table the WIT names behind the tags, so a handle error names
 	// the resource the guest asked for instead of an internal number.
