@@ -191,6 +191,10 @@ type Module interface {
 	// ExportedGlobal a global exported from this module or nil if it wasn't.
 	ExportedGlobal(name string) Global
 
+	// ExportedTag returns an exception tag exported from this module or nil if it wasn't. A module that
+	// imports the tag shares it, so it names the same tag there.
+	ExportedTag(name string) Tag
+
 	// CloseWithExitCode releases resources allocated for this Module. Use a non-zero exitCode parameter to indicate a
 	// failure to ExportedFunction callers.
 	//
@@ -524,6 +528,47 @@ type GoFunc func(ctx context.Context, stack []uint64)
 // Call implements GoFunction.Call.
 func (f GoFunc) Call(ctx context.Context, stack []uint64) {
 	f(ctx, stack)
+}
+
+// Tag is an exception tag: what a catch clause matches a thrown exception against, and the types of the values
+// the exception carries. Tags are compared by identity, never by type: a module that imports a tag shares the
+// exporter's, and two tags declared alike are different tags.
+//
+// # Notes
+//
+//   - This is an interface for decoupling, not third-party implementations.
+//     All implementations are in wazy.
+type Tag interface {
+	// ParamTypes are the types of the values an exception of this tag carries, in order.
+	ParamTypes() []ValueType
+
+	internalapi.WazyOnly
+}
+
+// Exception is a WebAssembly exception outside wasm.
+//
+// A call an exception escapes returns an error that errors.As finds the Exception in. The same exception
+// escaping again, after guest code caught it by reference and threw it again, is the same Exception.
+//
+// A host function throws an exception by panicking with it: the guest that called the function receives it
+// at the call, where a try_table catches it as it catches one the guest threw. wazy.NewException makes one,
+// and an Exception a call returned can be thrown again.
+//
+// # Notes
+//
+//   - This is an interface for decoupling, not third-party implementations.
+//     All implementations are in wazy.
+type Exception interface {
+	error
+
+	// Tag is the tag the exception was thrown with.
+	Tag() Tag
+
+	// Params are the values the exception carries, one per type in Tag().ParamTypes() and two for a v128,
+	// its low half first. The slice must not be modified.
+	Params() []uint64
+
+	internalapi.WazyOnly
 }
 
 // Global is a WebAssembly 1.0 (20191205) global exported from an instantiated module (wazy.Runtime InstantiateModule).

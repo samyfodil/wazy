@@ -137,6 +137,11 @@ func (s *stackTrace) FromRecovered(recovered interface{}) error {
 		return fmt.Errorf("wasm error: %w\nwasm stack trace:\n\t%s", wasmErr, stack)
 	}
 
+	// An exception nothing caught is reported as the trap it once was, and is still there for errors.As.
+	if exn, ok := recovered.(api.Exception); ok {
+		return fmt.Errorf("wasm error: %w\nwasm stack trace:\n\t%s", exn, stack)
+	}
+
 	// A call its context ended reports that the way a trap does.
 	if err, ok := recovered.(error); ok && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		return fmt.Errorf("wasm error: %w\nwasm stack trace:\n\t%s", err, stack)

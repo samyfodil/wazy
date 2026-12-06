@@ -42,6 +42,9 @@ type (
 		// guarded by mux. See codeRange.
 		codeRanges []codeRange
 		mux        sync.RWMutex
+		// catches is whether any module compiled here has a try_table, so an exception a host function
+		// throws could be caught: calls to host functions recover only then.
+		catches atomic.Bool
 		// sharedFunctions is compiled functions shared by all modules.
 		sharedFunctions *sharedFunctions
 		// setFinalizer defaults to runtime.SetFinalizer, but overridable for tests.
@@ -1124,6 +1127,12 @@ func (e *engine) DeleteCompiledModule(m *wasm.Module) {
 // been collected go first: their code is unmapped, and a new mapping may reuse its addresses. The engine's
 // mux is held.
 func (e *engine) addCodeRange(code []byte, cm *compiledModule) {
+	for _, t := range cm.ehTables {
+		if len(t) > 0 {
+			e.catches.Store(true)
+			break
+		}
+	}
 	e.codeRanges = slices.DeleteFunc(e.codeRanges, func(r codeRange) bool { return r.cm.Value() == nil })
 	start := uintptr(unsafe.Pointer(&code[0]))
 	i := sort.Search(len(e.codeRanges), func(i int) bool { return e.codeRanges[i].start > start })

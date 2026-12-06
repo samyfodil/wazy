@@ -3901,15 +3901,16 @@ func (c *Compiler) lowerCurrentOpcode() {
 		// Reload memory pointers invalidated by the Go call.
 		c.reloadAfterCall()
 
-		// We can now store each param directly into Exception.Params using the pointer
-		// stored into execCtx.exceptionParamsPtr.
+		// We can now store each param directly into Exception.Values using the pointer
+		// stored into execCtx.exceptionParamsPtr: a word each, two for a v128.
 		if len(throwParams) > 0 {
 			paramsPtr := builder.AllocateInstruction().
 				AsLoad(c.execCtxPtrValue,
 					nativeapi.ExecutionContextOffsetExceptionParamsPtr.U32(),
 					ssa.TypeI64,
 				).Insert(builder).Return()
-			for i, v := range throwParams {
+			var offset uint32
+			for _, v := range throwParams {
 				switch v.Type() {
 				case ssa.TypeF32:
 					v = builder.AllocateInstruction().AsBitcast(v, ssa.TypeI32).Insert(builder).Return()
@@ -3917,8 +3918,9 @@ func (c *Compiler) lowerCurrentOpcode() {
 					v = builder.AllocateInstruction().AsBitcast(v, ssa.TypeI64).Insert(builder).Return()
 				}
 				builder.AllocateInstruction().
-					AsStore(ssa.OpcodeStore, v, paramsPtr, uint32(i)*8).
+					AsStore(ssa.OpcodeStore, v, paramsPtr, offset).
 					Insert(builder)
+				offset += exceptionValueSize(v.Type())
 			}
 		}
 
@@ -6464,11 +6466,20 @@ type catchClause struct {
 	labelIdx uint32
 }
 
+// exceptionValueSize is how many bytes of an Exception's Values a param of type t takes: a word, or two for
+// a v128.
+func exceptionValueSize(t ssa.Type) uint32 {
+	if t == ssa.TypeV128 {
+		return 16
+	}
+	return 8
+}
+
 // loadExceptionParams loads the exception params from the caught Exception's
-// Params slice. The dispatch loop sets execCtx.exceptionParamsPtr to the
+// Values slice. The dispatch loop sets execCtx.exceptionParamsPtr to the
 // slice's backing-array pointer after matching a handler. We load that pointer
-// and then read each param from [ptr + i*8], mirroring the stores emitted by
-// the throw lowering. Float params were bitcast to integers at the throw site,
+// and then read each param from where the throw lowering stored it: a word
+// each, two for a v128. Float params were bitcast to integers at the throw site,
 // so we load as integer and bitcast back to the original type.
 func (c *Compiler) loadExceptionParams(tagType *wasm.FunctionType) []ssa.Value {
 	if len(tagType.Params) == 0 {
@@ -6484,8 +6495,8 @@ func (c *Compiler) loadExceptionParams(tagType *wasm.FunctionType) []ssa.Value {
 		).Insert(builder).Return()
 
 	var values []ssa.Value
-	for i, vt := range tagType.Params {
-		offset := uint32(i) * 8
+	var offset uint32
+	for _, vt := range tagType.Params {
 		ssaType := WasmTypeToSSAType(vt)
 		switch ssaType {
 		case ssa.TypeF32:
@@ -6508,6 +6519,7 @@ func (c *Compiler) loadExceptionParams(tagType *wasm.FunctionType) []ssa.Value {
 				Insert(builder).Return()
 			values = append(values, val)
 		}
+		offset += exceptionValueSize(ssaType)
 	}
 	return values
 }
