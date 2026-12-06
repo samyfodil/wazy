@@ -58,7 +58,7 @@ func TestLiftAsyncHostArgsSpilled_RoundTrip(t *testing.T) {
 		want[i] = uint32(2000 + i)
 	}
 	fd, resolve := synthFuncDesc(params, nil)
-	plans, err := buildHostParamPlans(fd, resolve)
+	plans, err := buildHostParamPlans(fd, resolve, true)
 	if err != nil {
 		t.Fatal(err)
 	}

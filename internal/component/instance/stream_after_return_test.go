@@ -164,11 +164,11 @@ func TestTakeAsyncResult(t *testing.T) {
 }
 
 // NewStreamOf and NewFutureOf resolve the element in the host's own space,
-// refusing one it cannot resolve or that holds a resource; the reader they
+// refusing one it cannot resolve or that holds a borrow; the reader they
 // return goes to a guest as an argument like the identity NewStream does.
 func TestNewStreamOf(t *testing.T) {
 	in := &Instance{sched: &sched{}, resources: newHandleTable()}
-	host := []binary.TypeDesc{binary.ListDesc{Element: binary.TypeRef{Primitive: "string"}}, binary.OwnDesc{ResourceType: 1}}
+	host := []binary.TypeDesc{binary.ListDesc{Element: binary.TypeRef{Primitive: "string"}}, binary.OwnDesc{ResourceType: 1}, binary.BorrowDesc{ResourceType: 1}}
 	resolve := func(i uint32) binary.TypeDesc {
 		if int(i) < len(host) {
 			return host[i]
@@ -203,13 +203,16 @@ func TestNewStreamOf(t *testing.T) {
 	for name, err := range map[string]error{
 		"stream unresolved": second(in.NewStreamOf(idx(9), resolve)),
 		"future unresolved": second(in.NewFutureOf(idx(9), resolve)),
-		"stream resource":   second(in.NewStreamOf(idx(1), resolve)),
-		"future resource":   second(in.NewFutureOf(idx(1), resolve)),
+		"stream borrow":     second(in.NewStreamOf(idx(2), resolve)),
+		"future borrow":     second(in.NewFutureOf(idx(2), resolve)),
 		"no resolver":       second(in.NewStreamOf(idx(0), nil)),
 	} {
 		if err == nil {
 			t.Errorf("%s: no error", name)
 		}
+	}
+	if _, _, err := in.NewFutureOf(idx(1), resolve); err != nil {
+		t.Errorf("own: %v", err)
 	}
 }
 

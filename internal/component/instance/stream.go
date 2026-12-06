@@ -63,18 +63,15 @@ type guestBuffer struct {
 	numeric bool            // noneOrNumberType(elem) -- the memmove fast path
 
 	// inst is the owning Instance -- its handle table + resource-type
-	// canonicalizer, needed only for ownElem's per-element transfer below.
+	// canonicalizer, needed only for the own transfer below.
 	// nil for a host-driven copy that never allocates a guestBuffer with a
 	// resource element (guestBuffer is always instance-owned in practice;
 	// nil is defensive, not a real call shape).
 	inst *Instance
 
-	// ownElem is non-nil exactly when elem is a TOP-LEVEL own<R> (Feature 3,
-	// docs/component-model-async-final3-fable.md §3.4) -- the per-element
-	// transfer arm in read/write below. nil for every other element shape
-	// (including a bare stream/future and every numeric/non-resource
-	// element), so those keep today's exact byte-for-byte behavior.
-	ownElem *binary.OwnDesc
+	// owns is whether elem holds an own<R>, at the top level or below it:
+	// read and write move each one between the two sides' handle tables.
+	owns bool
 
 	ptr      uint32 // advances elemSz per element copied
 	length   uint32
@@ -110,11 +107,33 @@ func newGuestBuffer(inst *Instance, memMod api.Module, realloc abi.Realloc, reso
 			return nil, fmt.Errorf("stream/future buffer pointer out of bounds of memory: ptr=%d length=%d elemSz=%d mem_len=%d", ptr, length, elemSz, len(mem))
 		}
 	}
-	var ownElem *binary.OwnDesc
-	if od, ok := elem.(binary.OwnDesc); ok {
-		ownElem = &od
+	_, owns := elem.(binary.OwnDesc)
+	owns = owns || elem != nil && nestedHandleIn(elem, resolve, 0)
+	return &guestBuffer{memMod: memMod, realloc: realloc, resolve: resolve, elem: elem, elemSz: elemSz, numeric: numeric, inst: inst, owns: owns, ptr: ptr, length: length}, nil
+}
+
+// moveOwns returns v, an element, with move applied to each own<R> in it,
+// given R's tag in the owning instance and the handle or rep.
+func (b *guestBuffer) moveOwns(v abi.Value, move func(tag, x uint32) (uint32, error)) (abi.Value, error) {
+	visit := func(t binary.TypeDesc, v abi.Value) (abi.Value, error) {
+		od, ok := t.(binary.OwnDesc)
+		if !ok {
+			return nil, fmt.Errorf("%s in a stream/future element", t.Kind())
+		}
+		x, ok := v.(uint32)
+		if !ok {
+			return nil, fmt.Errorf("own<%d>: expected a uint32, got %T", od.ResourceType, v)
+		}
+		y, err := move(b.inst.handleTag(od.ResourceType), x)
+		if err != nil {
+			return nil, fmt.Errorf("own<%d>: %w", od.ResourceType, err)
+		}
+		return y, nil
 	}
-	return &guestBuffer{memMod: memMod, realloc: realloc, resolve: resolve, elem: elem, elemSz: elemSz, numeric: numeric, inst: inst, ownElem: ownElem, ptr: ptr, length: length}, nil
+	if _, ok := b.elem.(binary.OwnDesc); ok {
+		return visit(b.elem, v)
+	}
+	return walkHandles(v, b.elem, b.resolve, 0, visit)
 }
 
 func (b *guestBuffer) remain() uint32     { return b.length - b.progress }
@@ -139,26 +158,17 @@ func (b *guestBuffer) read(n uint32) ([]abi.Value, error) {
 		if err != nil {
 			return nil, fmt.Errorf("stream/future buffer read: element %d: %w", i, err)
 		}
-		// Feature 3 (docs/component-model-async-final3-fable.md §3.4): an
-		// own<R> element is loaded as a bare uint32 HANDLE in THIS
-		// (writer's) table (abi.Load's own-as-i32 mapping) -- reduce it to
-		// the host-level rep intermediate here, at rendezvous time, exactly
-		// where the reference's Buffer lift step does it. TakeOwn removes
-		// the handle from the writer's table (ownership transfers to
-		// whichever side calls write() with the returned rep) and enforces
-		// the usual own/lend invariants -- a lent-out handle traps mid-copy,
-		// leaving elements 0..i-1 already transferred (reference-matching
-		// partial-transfer behavior).
-		if b.ownElem != nil {
-			h, ok := v.(uint32)
-			if !ok {
-				return nil, fmt.Errorf("stream/future buffer read: element %d: own<%d>: expected a uint32 handle, got %T", i, b.ownElem.ResourceType, v)
+		// Each own<R> in the element is loaded as a handle in THIS (writer's)
+		// table (abi.Load's own-as-i32 mapping) and reduced to its rep here,
+		// at rendezvous time, where the reference's Buffer lift does it.
+		// TakeOwn removes the handle (ownership transfers to whichever side
+		// calls write() with the rep) and enforces the own/lend invariants --
+		// a lent-out handle traps mid-copy, leaving what came before it
+		// transferred, as the reference does.
+		if b.owns {
+			if v, err = b.moveOwns(v, b.inst.resources.TakeOwn); err != nil {
+				return nil, fmt.Errorf("stream/future buffer read: element %d: %w", i, err)
 			}
-			rep, terr := b.inst.resources.TakeOwn(b.inst.canonTag(b.ownElem.ResourceType), h)
-			if terr != nil {
-				return nil, fmt.Errorf("stream/future buffer read: element %d: own<%d>: %w", i, b.ownElem.ResourceType, terr)
-			}
-			v = rep
 		}
 		out[i] = v
 		b.ptr += b.elemSz
@@ -185,17 +195,13 @@ func (b *guestBuffer) write(vs []abi.Value) error {
 		return fmt.Errorf("stream/future buffer write: %w", err)
 	}
 	for i, v := range vs {
-		// Feature 3: the mirror of read's transfer arm above -- v is the
-		// host-level rep intermediate (either just TakeOwn-reduced by the
-		// writer-side read() in the SAME rendezvous copy, or a host-supplied
-		// rep for a host<->guest stream); mint a fresh own handle in THIS
-		// (reader's) table before storing it as the guest-visible i32.
-		if b.ownElem != nil {
-			rep, ok := v.(uint32)
-			if !ok {
-				return fmt.Errorf("stream/future buffer write: element %d: own<%d>: expected a uint32 rep, got %T", i, b.ownElem.ResourceType, v)
+		// The mirror of read's transfer: each own<R> in v is a rep (from the
+		// writer-side read() in the same rendezvous copy, or from the host),
+		// for which a fresh own handle is minted in THIS (reader's) table.
+		if b.owns {
+			if v, err = b.moveOwns(v, func(tag, rep uint32) (uint32, error) { return b.inst.resources.NewOwn(tag, rep), nil }); err != nil {
+				return fmt.Errorf("stream/future buffer write: element %d: %w", i, err)
 			}
-			v = b.inst.resources.NewOwn(b.inst.canonTag(b.ownElem.ResourceType), rep)
 		}
 		// Rebind mem from the store: an element with an indirect payload
 		// (string, list, a record containing one) allocates, and an allocation
@@ -292,7 +298,7 @@ type sharedStream struct {
 	// (e.g. an OwnDesc's ResourceType) are relative to -- the instance that
 	// executed the `canon stream.new` that created this sharedStream. nil
 	// for a HOST-created stream (host streams carry no resource-identity
-	// concern -- see stream.go's guestBuffer.ownElem doc). Needed only for
+	// concern: NewStream refuses an element holding one). Needed only for
 	// elemTypesCompatible's resource-identity compare (Feature 3,
 	// docs/component-model-async-final3-fable.md §3.3): a plain
 	// reflect.DeepEqual on elem false-mismatches an own<R> descriptor whose

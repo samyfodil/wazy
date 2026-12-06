@@ -94,7 +94,7 @@ type FutureReader struct {
 
 // resolveNewElem computes elemSz/align/numeric for elem exactly as the
 // stream.new/future.new bind path does (stream_builtins.go's
-// resolveStreamOrFutureElem), applying the same no-resource-in-element bind
+// resolveStreamOrFutureElem), applying the same no-borrow-in-element bind
 // refusal, but starting from a caller-supplied binary.TypeDesc instead of a
 // canon.TypeIdx (there is no canon here -- NewStream/NewFuture are called
 // directly by host Go code).
@@ -102,8 +102,8 @@ func resolveNewElem(resolve abi.Resolver, elem binary.TypeDesc) (elemSz, align u
 	if elem == nil {
 		return 0, 0, true, nil
 	}
-	if elemContainsResourceHandle(elem, resolve, 0) {
-		return 0, 0, false, fmt.Errorf("stream/future element type contains an own/borrow resource handle, which is not supported by this milestone")
+	if elemContainsBorrowHandle(elem, resolve, 0) {
+		return 0, 0, false, fmt.Errorf("stream/future element type contains a borrow handle, which the component-model spec disallows")
 	}
 	elemSz, err = abi.Size(elem, resolve)
 	if err != nil {
@@ -124,7 +124,7 @@ func resolveNewElem(resolve abi.Resolver, elem binary.TypeDesc) (elemSz, align u
 // result (host_import.go's allocHandleResult does the same). elem is nil for
 // a bare stream.
 func (in *Instance) NewStream(elem binary.TypeDesc) (*StreamWriter, abi.Value, error) {
-	return in.newStream(elem, in.resolve)
+	return in.newStream(elem, in.resolve, in)
 }
 
 // NewStreamOf is NewStream for an element type named in the host's own type
@@ -137,19 +137,21 @@ func (in *Instance) NewStreamOf(elem *binary.TypeRef, resolve abi.Resolver) (*St
 	if err != nil {
 		return nil, nil, err
 	}
-	w, _, err := in.newStream(d, resolve)
+	w, _, err := in.newStream(d, resolve, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	return w, &StreamReader{in: in, shared: w.shared, state: copyIdle}, nil
 }
 
-func (in *Instance) newStream(elem binary.TypeDesc, resolve abi.Resolver) (*StreamWriter, abi.Value, error) {
+// space is the instance whose type indices elem names resources by, or nil
+// when it names them by tag, as a host's own types do.
+func (in *Instance) newStream(elem binary.TypeDesc, resolve abi.Resolver, space *Instance) (*StreamWriter, abi.Value, error) {
 	elemSz, align, numeric, err := resolveNewElem(resolve, elem)
 	if err != nil {
 		return nil, nil, err
 	}
-	shared := &sharedStream{elem: elem, elemSz: elemSz, align: align, numeric: numeric, elemResolve: resolve}
+	shared := &sharedStream{elem: elem, elemSz: elemSz, align: align, numeric: numeric, elemIn: space, elemResolve: resolve}
 	w := &StreamWriter{in: in, shared: shared, state: copyIdle}
 	shared.hostWriter = w
 	return w, shared, nil
@@ -157,7 +159,7 @@ func (in *Instance) newStream(elem binary.TypeDesc, resolve abi.Resolver) (*Stre
 
 // NewFuture is NewStream's future twin.
 func (in *Instance) NewFuture(elem binary.TypeDesc) (*FutureWriter, abi.Value, error) {
-	return in.newFuture(elem, in.resolve)
+	return in.newFuture(elem, in.resolve, in)
 }
 
 // NewFutureOf is NewStreamOf's future twin.
@@ -166,19 +168,19 @@ func (in *Instance) NewFutureOf(elem *binary.TypeRef, resolve abi.Resolver) (*Fu
 	if err != nil {
 		return nil, nil, err
 	}
-	w, _, err := in.newFuture(d, resolve)
+	w, _, err := in.newFuture(d, resolve, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	return w, &FutureReader{in: in, shared: w.shared, state: copyIdle}, nil
 }
 
-func (in *Instance) newFuture(elem binary.TypeDesc, resolve abi.Resolver) (*FutureWriter, abi.Value, error) {
+func (in *Instance) newFuture(elem binary.TypeDesc, resolve abi.Resolver, space *Instance) (*FutureWriter, abi.Value, error) {
 	elemSz, align, numeric, err := resolveNewElem(resolve, elem)
 	if err != nil {
 		return nil, nil, err
 	}
-	shared := &sharedFuture{elem: elem, elemSz: elemSz, align: align, numeric: numeric, elemResolve: resolve}
+	shared := &sharedFuture{elem: elem, elemSz: elemSz, align: align, numeric: numeric, elemIn: space, elemResolve: resolve}
 	w := &FutureWriter{in: in, shared: shared, state: copyIdle}
 	shared.hostWriter = w
 	return w, shared, nil

@@ -28,67 +28,7 @@ func sideName(side endSide) string {
 	return "readable"
 }
 
-// elemContainsResourceHandle walks t for an own/borrow at any depth -- the
-// Phase 2 bind-time ceiling on a stream/future ELEMENT type (design doc
-// §1.4's "Bind-time fail-loud ceiling": own-in-element needs per-element
-// table transfer this milestone doesn't build; borrow is a spec assert).
-// Deliberately separate from typeContainsResource (instance.go), which also
-// matches stream/future/error-context themselves -- a different question
-// (does resolveArgHandlesDepth need to walk this param) from "does this
-// ELEMENT type carry a resource handle".
-func elemContainsResourceHandle(t binary.TypeDesc, resolve abi.Resolver, depth int) bool {
-	if depth > maxResourceWalkDepth {
-		return false
-	}
-	switch d := t.(type) {
-	case binary.OwnDesc, binary.BorrowDesc:
-		return true
-	case binary.ListDesc:
-		return elemRefContainsResourceHandle(&d.Element, resolve, depth)
-	case binary.FixedListDesc:
-		return elemRefContainsResourceHandle(&d.Element, resolve, depth)
-	case binary.MapDesc:
-		return elemRefContainsResourceHandle(&d.Key, resolve, depth) || elemRefContainsResourceHandle(&d.Value, resolve, depth)
-	case binary.OptionDesc:
-		return elemRefContainsResourceHandle(&d.Element, resolve, depth)
-	case binary.RecordDesc:
-		for i := range d.Fields {
-			if elemRefContainsResourceHandle(&d.Fields[i].Type, resolve, depth) {
-				return true
-			}
-		}
-	case binary.TupleDesc:
-		for i := range d.Elements {
-			if elemRefContainsResourceHandle(&d.Elements[i], resolve, depth) {
-				return true
-			}
-		}
-	case binary.VariantDesc:
-		for i := range d.Cases {
-			if d.Cases[i].Type != nil && elemRefContainsResourceHandle(d.Cases[i].Type, resolve, depth) {
-				return true
-			}
-		}
-	case binary.ResultDesc:
-		if d.Ok != nil && elemRefContainsResourceHandle(d.Ok, resolve, depth) {
-			return true
-		}
-		if d.Err != nil && elemRefContainsResourceHandle(d.Err, resolve, depth) {
-			return true
-		}
-	}
-	return false
-}
-
-func elemRefContainsResourceHandle(ref *binary.TypeRef, resolve abi.Resolver, depth int) bool {
-	t, err := resolveTypeRef(ref, resolve)
-	if err != nil {
-		return false
-	}
-	return elemContainsResourceHandle(t, resolve, depth+1)
-}
-
-// elemContainsBorrowHandle is elemContainsResourceHandle's borrow-only twin
+// elemContainsBorrowHandle walks t for a borrow at any depth
 // (Feature 3, docs/component-model-async-final3-fable.md §3.2): the spec
 // unconditionally disallows a borrow anywhere in a stream/future element
 // type (a borrow's lifetime cannot outlive the call that lent it, which a
@@ -201,21 +141,13 @@ func resolveStreamOrFutureElem(comp *binary.Component, resolve abi.Resolver, isF
 	if err != nil {
 		return nil, 0, 0, false, fmt.Errorf("element type: %w", err)
 	}
-	// Feature 3 (docs/component-model-async-final3-fable.md §3.2): a
-	// TOP-LEVEL own<R> element is allowed -- the per-element transfer below
-	// (guestBuffer.read/write) mints/takes it in the writer's/reader's own
-	// handle table at rendezvous time, exactly the reference's Buffer
-	// lift/lower semantics. A borrow anywhere is still rejected (spec:
-	// invalid in a stream/future element type, its scoped lifetime can't
-	// survive an async, unbounded-duration transfer). own at depth > 0
-	// (e.g. stream<record{own R}>) is still rejected too -- a real,
-	// documented deferral: this milestone's transfer only walks the
-	// TOP-LEVEL value, not arbitrary nested own leaves.
+	// An own<R> element, or one holding an own<R> at any depth, is allowed:
+	// guestBuffer.read/write move each one between the writer's and the
+	// reader's handle tables at rendezvous time, as the reference's Buffer
+	// lift/lower does. A borrow anywhere is not (spec: its scoped lifetime
+	// can't survive an async, unbounded-duration transfer).
 	if elemContainsBorrowHandle(elem, resolve, 0) {
 		return nil, 0, 0, false, fmt.Errorf("stream/future element type contains a borrow handle, which the component-model spec disallows")
-	}
-	if _, isOwn := elem.(binary.OwnDesc); !isOwn && elemContainsResourceHandle(elem, resolve, 0) {
-		return nil, 0, 0, false, fmt.Errorf("stream/future element type contains an own/borrow resource handle, which is not supported by this milestone")
 	}
 	elemSz, err = abi.Size(elem, resolve)
 	if err != nil {

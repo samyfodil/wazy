@@ -607,11 +607,14 @@ func TestErrorContext_NewDebugMessageDrop(t *testing.T) {
 
 // ---- Instance.NewStream / NewFuture and the host API ----
 
-func TestNewStream_ResourceInElementRefused(t *testing.T) {
+// The host's stream or future may carry an own, but never a borrow.
+func TestNewStream_ResourceInElement(t *testing.T) {
 	in := &Instance{sched: &sched{}}
-	_, _, err := in.NewStream(binary.OwnDesc{ResourceType: 0})
-	if err == nil {
-		t.Fatal("expected refusal: resource handle in stream element")
+	if _, _, err := in.NewStream(binary.BorrowDesc{ResourceType: 0}); err == nil {
+		t.Fatal("expected refusal: borrow handle in stream element")
+	}
+	if _, _, err := in.NewFuture(binary.OwnDesc{ResourceType: 0}); err != nil {
+		t.Fatalf("own handle in future element: %v", err)
 	}
 }
 

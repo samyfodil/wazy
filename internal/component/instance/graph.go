@@ -825,6 +825,7 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		in.resCanon, in.resourceOrigin = n.resCanon, n.resourceOrigin
 	}
 	in.comp = comp
+	in.resTag = func(rt uint32) uint32 { return resourceTag(comp, cfg, rt) }
 	in.coreModuleCount = coreModuleCount
 	in.wasiCalls = wasiCalls
 	in.hostState = cfg.hostState
@@ -2374,10 +2375,7 @@ func resourceCanonHostFuncGraph(comp *binary.Component, cfg *config, in *Instanc
 			return hostFuncDef{}, fmt.Errorf("component/instance: inline export %q: canon type %d is not a resource type (got %T)", name, canon.TypeIdx, td)
 		}
 	}
-	typeIdx := effectiveResourceTypeIdx(comp, cfg, canon.TypeIdx)
-	if resCanon := cfg.resCanon(); resCanon != nil { // composition: tag by the global id siblings agree on
-		typeIdx = resCanon(canon.TypeIdx)
-	}
+	typeIdx := resourceTag(comp, cfg, canon.TypeIdx)
 
 	switch canon.Kind {
 	case 0x02: // resource.new: rep:i32 -> handle:i32
@@ -3226,4 +3224,18 @@ func bindInstanceExportGraph(comp *binary.Component, cfg *config, exp binary.Exp
 		exports[diagName] = be
 	}
 	return nil, nil
+}
+
+// resourceTag is the handle table tag of resource type index rt in comp's
+// types: in a composition the global id siblings agree on; for an imported
+// resource, the tag the host registered for it; for one comp defines, its
+// definition index, whichever of its names (the definition, an export) rt is.
+func resourceTag(comp *binary.Component, cfg *config, rt uint32) uint32 {
+	if canon := cfg.resCanon(); canon != nil {
+		return canon(rt)
+	}
+	if tag := effectiveResourceTypeIdx(comp, cfg, rt); tag != rt {
+		return tag
+	}
+	return comp.ResourceDefIndex(rt)
 }
