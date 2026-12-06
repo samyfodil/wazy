@@ -316,3 +316,75 @@ func TestExceptionV128Params(t *testing.T) {
 		})
 	}
 }
+
+// TestEscapedExceptionKeepsItsPayload lets an exception carrying an exnref escape, collects, and has the host
+// throw it again: the exnref it carries must still name the exception it named.
+func TestEscapedExceptionKeepsItsPayload(t *testing.T) {
+	ctx := context.Background()
+	exnref := wasm.ValueTypeExnref
+	blockExnref := exnref.Kind()
+	bin := binaryencoding.EncodeModule(&wasm.Module{
+		TypeSection: []wasm.FunctionType{
+			{},                                 // 0: $inner, env.throw, wrap
+			{Params: []wasm.ValueType{exnref}}, // 1: $outer
+			{Params: []wasm.ValueType{wasm.ValueTypeI32}},  // 2: churn
+			{Results: []wasm.ValueType{wasm.ValueTypeI32}}, // 3: unwrap
+		},
+		ImportSection:   []wasm.Import{{Type: wasm.ExternTypeFunc, Module: "env", Name: "throw", DescFunc: 0}},
+		TagSection:      []wasm.Tag{{Type: 0}, {Type: 1}},
+		FunctionSection: []wasm.Index{0, 2, 3},
+		CodeSection: []wasm.Code{
+			// wrap: block (result exnref) try_table (catch_ref $inner 0) throw $inner end unreachable end throw $outer
+			{Body: []byte{
+				wasm.OpcodeBlock, blockExnref, wasm.OpcodeTryTable, 0x40, 1, wasm.CatchKindCatchRef, 0, 0,
+				wasm.OpcodeThrow, 0, wasm.OpcodeEnd, wasm.OpcodeUnreachable, wasm.OpcodeEnd,
+				wasm.OpcodeThrow, 1, wasm.OpcodeEnd,
+			}},
+			// churn(n): n exnrefs made and dropped, enough to collect
+			{Body: []byte{
+				wasm.OpcodeLoop, 0x40,
+				wasm.OpcodeBlock, blockExnref, wasm.OpcodeTryTable, 0x40, 1, wasm.CatchKindCatchAllRef, 0,
+				wasm.OpcodeThrow, 0, wasm.OpcodeEnd, wasm.OpcodeUnreachable, wasm.OpcodeEnd, wasm.OpcodeDrop,
+				wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Const, 1, wasm.OpcodeI32Sub, wasm.OpcodeLocalTee, 0,
+				wasm.OpcodeBrIf, 0, wasm.OpcodeEnd, wasm.OpcodeEnd,
+			}},
+			// unwrap: catch $outer from env.throw, then throw_ref its exnref inside a try_table catching $inner:
+			// 1 if that catches it
+			{LocalTypes: []wasm.ValueType{exnref}, Body: []byte{
+				wasm.OpcodeBlock, blockExnref, wasm.OpcodeTryTable, 0x40, 1, wasm.CatchKindCatch, 1, 0,
+				wasm.OpcodeCall, 0, wasm.OpcodeEnd, wasm.OpcodeUnreachable, wasm.OpcodeEnd, wasm.OpcodeLocalSet, 0,
+				wasm.OpcodeBlock, 0x40, wasm.OpcodeTryTable, 0x40, 1, wasm.CatchKindCatch, 0, 0,
+				wasm.OpcodeLocalGet, 0, wasm.OpcodeThrowRef, wasm.OpcodeEnd, wasm.OpcodeI32Const, 0, wasm.OpcodeReturn,
+				wasm.OpcodeEnd, wasm.OpcodeI32Const, 1, wasm.OpcodeEnd,
+			}},
+		},
+		ExportSection: []wasm.Export{
+			{Name: "wrap", Type: wasm.ExternTypeFunc, Index: 1},
+			{Name: "churn", Type: wasm.ExternTypeFunc, Index: 2},
+			{Name: "unwrap", Type: wasm.ExternTypeFunc, Index: 3},
+		},
+	})
+	for name, cfg := range identityConfigs() {
+		t.Run(name, func(t *testing.T) {
+			r := NewRuntimeWithConfig(ctx, cfg)
+			defer r.Close(ctx)
+			var again api.Exception
+			_, err := r.NewHostModuleBuilder("env").NewFunctionBuilder().
+				WithGoFunction(api.GoFunc(func(context.Context, []uint64) { panic(again) }), nil, nil).
+				Export("throw").Instantiate(ctx)
+			require.NoError(t, err)
+			mod, err := r.Instantiate(ctx, bin)
+			require.NoError(t, err)
+
+			_, err = mod.ExportedFunction("wrap").Call(ctx)
+			again = escaped(t, err)
+			live := mod.(*wasm.ModuleInstance).GCLiveObjects()
+			_, err = mod.ExportedFunction("churn").Call(ctx, 5000)
+			require.NoError(t, err)
+			require.True(t, mod.(*wasm.ModuleInstance).GCLiveObjects() < live+5000, "nothing was collected")
+			res, err := mod.ExportedFunction("unwrap").Call(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), res[0])
+		})
+	}
+}

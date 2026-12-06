@@ -1,7 +1,9 @@
 package wasm
 
 import (
+	"slices"
 	"unsafe"
+	"weak"
 
 	"github.com/samyfodil/wazy/api"
 	"github.com/samyfodil/wazy/internal/internalapi"
@@ -86,8 +88,8 @@ const ExnRefNull uint64 = 0
 //
 // The handle carries its slot's generation, so one kept past a collection that
 // reclaimed it names nothing, and `throw_ref` on it traps rather than reaching
-// whatever took the slot over. Only wasm can keep an exnref alive: one handed
-// to the host outlives nothing.
+// whatever took the slot over. Only wasm, or an exception that escaped to the
+// host carrying it (see Escape), keeps an exnref alive.
 type ExceptionTable struct {
 	s *Store
 }
@@ -101,6 +103,25 @@ func (t ExceptionTable) Ref(exn *Exception) uint64 {
 		t.s.RequestGC()
 	}
 	return ref
+}
+
+// Escape keeps the references exn carries alive for as long as the host holds exn, which escaped a call: the
+// host may throw it again, and nothing else on the store reaches them.
+func (t ExceptionTable) Escape(exn *Exception) {
+	if !slices.ContainsFunc(exn.Values, IsGCHeapRef) {
+		return
+	}
+	p := weak.Make(exn)
+	g := &t.s.gc
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if slices.Contains(g.escaped, p) {
+		return
+	}
+	if len(g.escaped) == cap(g.escaped) {
+		g.escaped = slices.DeleteFunc(g.escaped, func(p weak.Pointer[Exception]) bool { return p.Value() == nil })
+	}
+	g.escaped = append(g.escaped, p)
 }
 
 // Lookup returns the exception an exnref names, or false if it names none.

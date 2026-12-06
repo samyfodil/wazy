@@ -334,6 +334,9 @@ func (ce *callEngine) callWithUnwind(ctx context.Context, m *wasm.ModuleInstance
 				}
 				if v, ok := r.(restorable); ok && v.canRestore(ce, callerFrameCount) {
 					v.doRestore(ce, callerFrameCount)
+					// A host function's panic skipped the LeaveGo after its call, leaving this execution
+					// parked for collections while it runs on.
+					ce.gcExec.LeaveGo()
 					caught = true
 					return
 				}
@@ -1488,6 +1491,9 @@ func (ce *callEngine) recoverOnCall(ctx context.Context, m *wasm.ModuleInstance,
 	// An exception that reached the top level uncaught is the call's error.
 	if t, ok := v.(*thrownException); ok {
 		v = t.exception
+	}
+	if exn, ok := v.(*wasm.Exception); ok {
+		m.ExceptionTable().Escape(exn)
 	}
 
 	builder := wasmdebug.NewErrorBuilder()

@@ -1,8 +1,10 @@
 package wasm
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/samyfodil/wazy/api"
 )
@@ -110,6 +112,9 @@ type gcController struct {
 	collecting atomic.Bool
 	// wanted is set by an allocation that crossed the threshold and cleared when a collection starts.
 	wanted atomic.Bool
+	// escaped holds the exceptions that escaped a call carrying references, which are roots while the host
+	// still holds the exception. Guarded by mu. See ExceptionTable.Escape.
+	escaped []weak.Pointer[Exception]
 }
 
 func (g *gcController) init() {
@@ -418,6 +423,16 @@ func (s *Store) collectGarbageLocked() {
 		return
 	}
 	s.scanModuleRootsLocked(mark)
+	s.gc.escaped = slices.DeleteFunc(s.gc.escaped, func(p weak.Pointer[Exception]) bool {
+		exn := p.Value()
+		if exn == nil {
+			return true
+		}
+		for _, w := range exn.Values {
+			mark(w)
+		}
+		return false
+	})
 
 	for len(pending) > 0 {
 		o := pending[len(pending)-1]

@@ -664,6 +664,9 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			panic(s)
 		}
 		if r != nil {
+			if exn, ok := r.(*wasm.Exception); ok {
+				m.ExceptionTable().Escape(exn)
+			}
 			type listenerForAbort struct {
 				def api.FunctionDefinition
 				lsn api.FunctionListener
