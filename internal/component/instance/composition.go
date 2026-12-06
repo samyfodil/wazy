@@ -789,6 +789,15 @@ func importedTypeIndex(comp *binary.Component, importName string) (uint32, bool)
 	return 0, false
 }
 
+// handleTag is the table tag of the handles to resource type index rt in in's
+// types; an Instance built without a component tags by canonTag.
+func (in *Instance) handleTag(rt uint32) uint32 {
+	if in.resTag != nil {
+		return in.resTag(rt)
+	}
+	return in.canonTag(rt)
+}
+
 // canonTag applies a component's resource-type canonicalizer (identity if nil).
 func (in *Instance) canonTag(idx uint32) uint32 {
 	if in.resCanon != nil {

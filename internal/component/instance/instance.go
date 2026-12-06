@@ -248,6 +248,11 @@ type Instance struct {
 	// resource canons.
 	resCanon func(uint32) uint32
 
+	// resTag is the table tag of the handles to resource type index rt, as
+	// this component's types name it: what its resource builtins, and a host
+	// import's results, tag them with. See handleTag.
+	resTag func(rt uint32) uint32
+
 	// resourceOrigin maps a canonicalized (post-resCanon) local resource tag
 	// this instance IMPORTS to the resourceIdentity of the sub-instance that
 	// ultimately DEFINES it -- populated (only for resources actually

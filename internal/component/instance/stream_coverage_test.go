@@ -657,10 +657,9 @@ func TestResolveStreamOrFutureElem_BorrowRefused(t *testing.T) {
 	})
 }
 
-// TestResolveStreamOrFutureElem_NestedOwnRefused: own<T> below the TOP
-// LEVEL (e.g. a record field) is still a real, documented deferral -- this
-// milestone's per-element transfer only walks the top-level value.
-func TestResolveStreamOrFutureElem_NestedOwnRefused(t *testing.T) {
+// TestResolveStreamOrFutureElem_NestedOwnAllowed: an own<T> below the top
+// level (here a record field) is allowed, like one at the top.
+func TestResolveStreamOrFutureElem_NestedOwnAllowed(t *testing.T) {
 	recRef := binary.TypeRef{TypeIndex: uintPtr(0)}
 	comp := &binary.Component{Types: []binary.Type{
 		{Kind: "stream", Descriptor: binary.StreamDesc{Element: &recRef}},
@@ -675,8 +674,12 @@ func TestResolveStreamOrFutureElem_NestedOwnRefused(t *testing.T) {
 		}
 		return nil
 	}
-	if _, _, _, _, err := resolveStreamOrFutureElem(comp, resolve, false, 0); err == nil {
-		t.Fatal("expected refusal: own<T> nested inside a stream element record field")
+	_, elemSz, _, numeric, err := resolveStreamOrFutureElem(comp, resolve, false, 0)
+	if err != nil {
+		t.Fatalf("own<T> nested inside a stream element record field: %v", err)
+	}
+	if elemSz != 4 || numeric {
+		t.Fatalf("elemSz %d, numeric %v; want 4, false", elemSz, numeric)
 	}
 }
 

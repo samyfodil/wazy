@@ -825,6 +825,15 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		in.resCanon, in.resourceOrigin = n.resCanon, n.resourceOrigin
 	}
 	in.comp = comp
+	in.resTag = func(rt uint32) uint32 {
+		if canon := cfg.resCanon(); canon != nil {
+			return canon(rt)
+		}
+		if tag := effectiveResourceTypeIdx(comp, cfg, rt); tag != rt {
+			return tag
+		}
+		return comp.ResourceDefIndex(rt)
+	}
 	in.coreModuleCount = coreModuleCount
 	in.wasiCalls = wasiCalls
 	in.hostState = cfg.hostState
