@@ -3936,10 +3936,10 @@ func Test_pathOpen(t *testing.T) {
 			fs:            readFS,
 			fdflags:       wasip1.FD_APPEND,
 			path:          func(t *testing.T) (file string) { return appendName },
-			expectedErrno: wasip1.ErrnoNosys,
+			expectedErrno: wasip1.ErrnoRofs,
 			expectedLog: `
 ==> wasi_snapshot_preview1.path_open(fd=3,dirflags=,path=append,oflags=,fs_rights_base=,fs_rights_inheriting=,fdflags=APPEND)
-<== (opened_fd=,errno=ENOSYS)
+<== (opened_fd=,errno=EROFS)
 `,
 		},
 		{
@@ -3963,11 +3963,11 @@ func Test_pathOpen(t *testing.T) {
 			name:          "sysfs.ReadFS O_CREAT",
 			fs:            readFS,
 			oflags:        wasip1.O_CREAT,
-			expectedErrno: wasip1.ErrnoNosys,
+			expectedErrno: wasip1.ErrnoRofs,
 			path:          func(*testing.T) string { return "creat" },
 			expectedLog: `
 ==> wasi_snapshot_preview1.path_open(fd=3,dirflags=,path=creat,oflags=CREAT,fs_rights_base=,fs_rights_inheriting=,fdflags=)
-<== (opened_fd=,errno=ENOSYS)
+<== (opened_fd=,errno=EROFS)
 `,
 		},
 		{
@@ -3992,11 +3992,11 @@ func Test_pathOpen(t *testing.T) {
 			name:          "sysfs.ReadFS O_CREAT O_TRUNC",
 			fs:            readFS,
 			oflags:        wasip1.O_CREAT | wasip1.O_TRUNC,
-			expectedErrno: wasip1.ErrnoNosys,
+			expectedErrno: wasip1.ErrnoRofs,
 			path:          func(t *testing.T) (file string) { return joinPath(dirName, "O_CREAT-O_TRUNC") },
 			expectedLog: `
 ==> wasi_snapshot_preview1.path_open(fd=3,dirflags=,path=dir/O_CREAT-O_TRUNC,oflags=CREAT|TRUNC,fs_rights_base=,fs_rights_inheriting=,fdflags=)
-<== (opened_fd=,errno=ENOSYS)
+<== (opened_fd=,errno=EROFS)
 `,
 		},
 		{
@@ -4055,11 +4055,47 @@ func Test_pathOpen(t *testing.T) {
 			name:          "sysfs.ReadFS O_TRUNC",
 			fs:            readFS,
 			oflags:        wasip1.O_TRUNC,
-			expectedErrno: wasip1.ErrnoNosys,
+			expectedErrno: wasip1.ErrnoRofs,
 			path:          func(*testing.T) string { return "trunc" },
 			expectedLog: `
 ==> wasi_snapshot_preview1.path_open(fd=3,dirflags=,path=trunc,oflags=TRUNC,fs_rights_base=,fs_rights_inheriting=,fdflags=)
-<== (opened_fd=,errno=ENOSYS)
+<== (opened_fd=,errno=EROFS)
+`,
+		},
+		{
+			// Read rights alone make O_TRUNC an O_RDONLY open, which a
+			// read-only mount must refuse all the same: on Linux it truncates.
+			name:          "sysfs.ReadFS O_TRUNC RIGHT_FD_READ",
+			fs:            readFS,
+			oflags:        wasip1.O_TRUNC,
+			rights:        wasip1.RIGHT_FD_READ,
+			expectedErrno: wasip1.ErrnoRofs,
+			path: func(t *testing.T) string {
+				t.Cleanup(func() { require.Equal(t, truncContents, readFile(t, dir, truncName)) })
+				return truncName
+			},
+			expectedLog: `
+==> wasi_snapshot_preview1.path_open(fd=3,dirflags=,path=trunc,oflags=TRUNC,fs_rights_base=FD_READ,fs_rights_inheriting=,fdflags=)
+<== (opened_fd=,errno=EROFS)
+`,
+		},
+		{
+			// Likewise O_CREAT: the mount must not gain a file.
+			name:          "sysfs.ReadFS O_CREAT RIGHT_FD_READ",
+			fs:            readFS,
+			oflags:        wasip1.O_CREAT,
+			rights:        wasip1.RIGHT_FD_READ,
+			expectedErrno: wasip1.ErrnoRofs,
+			path: func(t *testing.T) string {
+				t.Cleanup(func() {
+					_, err := os.Stat(joinPath(dir, "creat-read"))
+					require.True(t, os.IsNotExist(err))
+				})
+				return "creat-read"
+			},
+			expectedLog: `
+==> wasi_snapshot_preview1.path_open(fd=3,dirflags=,path=creat-read,oflags=CREAT,fs_rights_base=FD_READ,fs_rights_inheriting=,fdflags=)
+<== (opened_fd=,errno=EROFS)
 `,
 		},
 		{
