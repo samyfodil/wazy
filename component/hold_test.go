@@ -3,6 +3,7 @@ package component_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,5 +98,93 @@ func TestHold_PostedErrorFailsTheCall(t *testing.T) {
 	close(release)
 	if _, err := inst.Call(context.Background(), "run-async"); !errors.Is(err, boom) {
 		t.Fatalf("Call = %v, want %v", err, boom)
+	}
+}
+
+func TestDrive(t *testing.T) {
+	inst := instantiateHold(t, make(chan struct{}), resolve42)
+	ctx := context.Background()
+	if err := inst.Drive(ctx, func() bool { return true }); err != nil {
+		t.Fatalf("Drive, done at once: %v", err)
+	}
+	if err := inst.Drive(ctx, func() bool { return false }); err == nil || !strings.Contains(err.Error(), "deadlock") {
+		t.Fatalf("Drive with nothing to run = %v, want a deadlock", err)
+	}
+
+	post := inst.Hold()
+	finished := false
+	time.AfterFunc(10*time.Millisecond, func() { post(func() error { finished = true; return nil }) })
+	if err := inst.Drive(ctx, func() bool { return finished }); err != nil || !finished {
+		t.Fatalf("Drive until held work finished = %v (finished %v)", err, finished)
+	}
+
+	boom := errors.New("boom")
+	post = inst.Hold()
+	go post(func() error { return boom })
+	if err := inst.Drive(ctx, func() bool { return false }); !errors.Is(err, boom) {
+		t.Fatalf("Drive = %v, want the posted %v", err, boom)
+	}
+
+	post = inst.Hold()
+	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if err := inst.Drive(short, func() bool { return false }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Drive under an ending context = %v, want the deadline", err)
+	}
+	post(func() error { return nil })
+	if err := inst.Drive(ctx, func() bool { return true }); err != nil {
+		t.Fatalf("Drive after the context ended: %v", err)
+	}
+}
+
+// Drive is for between calls: a host call inside the instance is refused.
+func TestDrive_FromInside(t *testing.T) {
+	ctx := context.Background()
+	r := wazy.NewRuntime(ctx)
+	defer r.Close(ctx)
+	var inst *component.Instance
+	var inside error
+	in, err := component.Instantiate(ctx, r, awaitImportWasm,
+		component.WithInstanceHook(func(i *component.Instance) { inst = i }),
+		component.WithAsyncImport("get", "",
+			func(ctx context.Context, _ []component.Value, call *component.AsyncCall) error {
+				inside = inst.Drive(ctx, func() bool { return true })
+				go inst.Hold()(func() error {
+					call.Resolve([]component.Value{uint32(1)})
+					return nil
+				})
+				return nil
+			},
+			nil, []component.TypeDesc{component.PrimitiveDesc{Prim: "u32"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close(ctx)
+	if _, err := in.Call(ctx, "run-async"); err != nil {
+		t.Fatal(err)
+	}
+	if inside == nil || !strings.Contains(inside.Error(), "inside the instance") {
+		t.Fatalf("Drive from a host call = %v, want a refusal", inside)
+	}
+}
+
+// Once a guest traps, Drive refuses the instance as a call does.
+func TestDrive_AfterTrap(t *testing.T) {
+	ctx := context.Background()
+	r := wazy.NewRuntime(ctx)
+	defer r.Close(ctx)
+	in, err := component.Instantiate(ctx, r, awaitImportWasm,
+		component.WithAsyncImport("get", "",
+			func(context.Context, []component.Value, *component.AsyncCall) error { return errors.New("host failed") },
+			nil, []component.TypeDesc{component.PrimitiveDesc{Prim: "u32"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close(ctx)
+	if _, err := in.Call(ctx, "run-async"); err == nil {
+		t.Fatal("a failing import did not fail the call")
+	}
+	if err := in.Drive(ctx, func() bool { return true }); err == nil || !strings.Contains(err.Error(), "cannot enter") {
+		t.Fatalf("Drive after a trap = %v, want a refusal", err)
 	}
 }

@@ -2,6 +2,8 @@ package instance
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 
 	"github.com/samyfodil/wazy/internal/component/abi"
 	"github.com/samyfodil/wazy/internal/component/binary"
@@ -114,6 +116,42 @@ func WithInstanceOptions(fn func() []Option) Option {
 // that was waiting. A host whose work outlives a cancelled context should
 // post an fn returning the context's error.
 func (in *Instance) Hold() (post func(fn func() error)) { return in.sched.hold() }
+
+// Drive runs the instance -- its guests' parked work and the host's held
+// work -- until done reports true, as a call does while it waits. A guest
+// whose export returned before it finished, as an HTTP handler that streams
+// its body after returning the response, carries on here. Call it between
+// calls, not from a host call. It fails once nothing left to run can make
+// done true, with what a guest trapped with, or with ctx's error once ctx
+// ends.
+func (in *Instance) Drive(ctx context.Context, done func() bool) error {
+	if in.sched.pumping || in.inHostCall > 0 || in.activeTask != nil {
+		return errors.New("component/instance: Drive called from inside the instance")
+	}
+	if in.sched.lockdown {
+		return in.cannotEnter("Drive")
+	}
+	var finished atomic.Bool
+	stop := context.AfterFunc(ctx, func() {
+		in.sched.hold()(func() error {
+			if finished.Load() {
+				return nil
+			}
+			return ctx.Err()
+		})
+	})
+	defer func() {
+		finished.Store(true)
+		stop()
+	}()
+	if err := in.sched.drive(done); err != nil {
+		if errors.Is(err, errAsyncDeadlock) {
+			return errors.New("component/instance: Drive: deadlock: nothing left to run can finish what the host waits for")
+		}
+		return err
+	}
+	return nil
+}
 
 // HostState returns the value registered under key by WithHostState, or nil.
 func (in *Instance) HostState(key any) any {
