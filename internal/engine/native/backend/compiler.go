@@ -90,7 +90,8 @@ type Compiler interface {
 	// register-to-register copy. It must be called before any user of value is lowered.
 	AliasVReg(value, src ssa.Value)
 
-	// TypeOf returns the ssa.Type of the given virtual register.
+	// TypeOf returns the ssa.Type of the given virtual register: of the widest value it holds, which
+	// is the width a move, a spill or a copy of it must keep.
 	TypeOf(regalloc.VReg) ssa.Type
 
 	// MatchInstr returns true if the given definition is from an instruction with the given opcode, the current group ID,
@@ -369,9 +370,14 @@ func (c *compiler) VRegOf(value ssa.Value) regalloc.VReg {
 	return c.ssaValueToVRegs[value.ID()]
 }
 
-// AliasVReg implements Compiler.AliasVReg.
+// AliasVReg implements Compiler.AliasVReg. The register then holds both values, so it takes the wider
+// type: a temporary copied from it takes that type, and an i64 operation on the copy writes all 64 bits.
 func (c *compiler) AliasVReg(value, src ssa.Value) {
-	c.ssaValueToVRegs[value.ID()] = c.ssaValueToVRegs[src.ID()]
+	r := c.ssaValueToVRegs[src.ID()]
+	c.ssaValueToVRegs[value.ID()] = r
+	if t := value.Type(); t.Size() > c.ssaTypeOfVRegID[r.ID()].Size() {
+		c.ssaTypeOfVRegID[r.ID()] = t
+	}
 }
 
 // Format implements Compiler.Format.
