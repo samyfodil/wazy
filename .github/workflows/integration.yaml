@@ -272,3 +272,35 @@ jobs:
 
       - name: Run test binaries
         run: go test -tags libsodium ./internal/integration_test/libsodium -bench=. -benchtime=1x
+
+  unkernel:
+    name: unkernel (${{ matrix.os.name }}, ${{ matrix.os.arch }})
+    runs-on: ${{ matrix.os.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - version: ubuntu-24.04
+            name: Ubuntu
+            arch: amd64
+          - version: macos-15
+            name: macOS
+            arch: arm64
+
+    steps:
+      - name: Checkout wazy
+        uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: examples/unkernel/go.sum
+
+      - name: Fetch unkernel.wasm
+        run: make build.unkernel
+
+      - name: Boot it
+        working-directory: examples/unkernel
+        env:
+          WAZY_SPECTEST_REQUIRE_CASES: "1"  # the kernel was just fetched; skipping means it was not
+        run: go test -race -timeout 30m ./...

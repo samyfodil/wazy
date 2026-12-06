@@ -19,6 +19,9 @@ The following example projects can help you practice WebAssembly with wazy:
 * [multiple-results](multiple-results) - how to return more than one result
   from WebAssembly or Go-defined functions.
 * [multiple-runtimes](multiple-runtimes) - how to share compilation caches across multiple runtimes.
+* [unkernel](unkernel) - how to boot Linux compiled to WebAssembly: a host for
+  [unkernel](https://github.com/pithings/unkernel) that runs each kernel task on
+  a goroutine and installs the modules its JIT compiles into the kernel's table.
 * [wasi](../imports/wasi_snapshot_preview1/example) - how to use I/O in your
   WebAssembly modules using WASI (WebAssembly System Interface).
 
