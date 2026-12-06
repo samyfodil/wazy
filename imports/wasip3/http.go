@@ -303,10 +303,7 @@ func (x *httpHost) newMessage(tbl *table[*message], tag uint32, isRequest bool) 
 		if !ok {
 			return nil, fmt.Errorf("wasi:http: trailers is %T, not a future", args[2])
 		}
-		sentW, sentR, err := x.h.inst.NewFutureOf(&t.outcome, t.tbl.Resolver())
-		if err != nil {
-			return nil, err
-		}
+		sentW, sentR := newFuture(x.h.inst, &t.outcome, t.tbl.Resolver())
 		b := &body{trailers: trailers, sent: sentW}
 		if args[1] != nil {
 			if b.stream, ok = args[1].(*component.StreamReader); !ok {
@@ -358,17 +355,11 @@ func (x *httpHost) consumeBody(tbl *table[*message], tag uint32) component.HostF
 			})
 			stream := component.Value(b.stream)
 			if b.stream == nil {
-				w, r, err := x.h.inst.NewStreamOf(&t.u8, nil)
-				if err != nil {
-					return nil, err
-				}
+				w, r := newStream(x.h.inst, &t.u8, nil)
 				w.Close()
 				stream = r
 			}
-			tw, tr, err := x.h.inst.NewFutureOf(&t.trailers, t.tbl.Resolver())
-			if err != nil {
-				return nil, err
-			}
+			tw, tr := newFuture(x.h.inst, &t.trailers, t.tbl.Resolver())
 			b.trailers.Get(func(res component.CopyResult, v component.Value) {
 				b.trailers.Close()
 				if v == nil && res == component.CopyDropped {
@@ -380,83 +371,32 @@ func (x *httpHost) consumeBody(tbl *table[*message], tag uint32) component.HostF
 			return []component.Value{[]component.Value{stream, tr}}, nil
 		}
 		done.Get(func(component.CopyResult, component.Value) { done.Close() })
-		sw, sr, err := x.h.inst.NewStreamOf(&t.u8, nil)
-		if err != nil {
-			return nil, err
-		}
-		tw, tr, err := x.h.inst.NewFutureOf(&t.trailers, t.tbl.Resolver())
-		if err != nil {
-			return nil, err
-		}
-		p := &bodyPump{x: x, r: b.r, w: sw, trailers: tw, hostTrails: b.hostTrails}
-		p.fill()
+		sw, sr := newStream(x.h.inst, &t.u8, nil)
+		tw, tr := newFuture(x.h.inst, &t.trailers, t.tbl.Resolver())
+		p := &pump{inst: x.h.inst, read: b.r.Read, w: sw, end: func(err error) {
+			b.r.Close()
+			x.sendTrailers(tw, b.hostTrails, err)
+		}}
+		p.start()
 		return []component.Value{[]component.Value{sr, tr}}, nil
 	}
 }
 
-// bodyPump writes a body the host received to a guest's stream, then its
-// trailers to the guest's future.
-type bodyPump struct {
-	x          *httpHost
-	r          io.ReadCloser
-	w          *component.StreamWriter
-	trailers   *component.FutureWriter
-	hostTrails func() http.Header
-	buf        []byte
-}
-
-func (p *bodyPump) fill() {
-	post := p.x.h.inst.Hold()
-	go func() {
-		if p.buf == nil {
-			p.buf = make([]byte, stdioChunk)
-		}
-		n, err := p.r.Read(p.buf)
-		post(func() error {
-			if n > 0 {
-				p.offer(p.buf[:n], err)
-			} else {
-				p.end(err)
-			}
-			return nil
-		})
-	}()
-}
-
-func (p *bodyPump) offer(chunk []byte, err error) {
-	p.w.WriteBytes(chunk, func(res component.CopyResult, n uint32) {
-		switch {
-		case res == component.CopyDropped:
-			p.r.Close()
-			settle(p.trailers, component.ResultValue{})
-		case int(n) < len(chunk):
-			p.offer(chunk[n:], err)
-		case err != nil:
-			p.end(err)
-		default:
-			p.fill()
-		}
-	})
-}
-
-func (p *bodyPump) end(err error) {
-	p.w.Close()
-	p.r.Close()
-	if err != nil && err != io.EOF {
-		settle(p.trailers, errResult(errorCodeOf(err)))
+// sendTrailers completes a received body's trailers future: with how
+// reading it failed, or with the trailers that came after it.
+func (x *httpHost) sendTrailers(tw *component.FutureWriter, trailers func() http.Header, err error) {
+	if err != nil {
+		settle(tw, errResult(errorCodeOf(err)))
 		return
 	}
-	var tr http.Header
-	if p.hostTrails != nil {
-		tr = p.hostTrails()
-	}
+	tr := trailers()
 	if len(tr) == 0 {
-		settle(p.trailers, component.ResultValue{})
+		settle(tw, component.ResultValue{})
 		return
 	}
 	// The future's own<fields> is a rep here: the copy to the guest mints its
 	// handle.
-	settle(p.trailers, component.ResultValue{Payload: p.x.fields.add(fieldsOf(tr, true))})
+	settle(tw, component.ResultValue{Payload: x.fields.add(fieldsOf(tr, true))})
 }
 
 // errorCodeOf is the error-code for a failed exchange.
@@ -502,7 +442,8 @@ func (x *httpHost) send(ctx context.Context, args []component.Value, call *compo
 		req.Trailer = http.Header{}
 		x.sendBody(b, pw, req.Trailer)
 	} else {
-		x.sendTrailersOnly(b)
+		// A bodyless request's trailers have nowhere to go.
+		x.takeTrailers(b, nil, func(bool) {})
 	}
 	client := x.h.cfg.HTTPClient
 	if client == nil {
@@ -556,78 +497,53 @@ func (c cancelOnClose) Close() error {
 	return err
 }
 
-// sendBody copies the guest's body into pw, a chunk at a time off the
-// scheduler, then its trailers into trailer, and reports how it went on the
-// future request.new returned.
+// sendBody copies the guest's body into pw, each write off the scheduler,
+// then its trailers into trailer, and reports how it went on the future
+// request.new returned.
 func (x *httpHost) sendBody(b *body, pw *io.PipeWriter, trailer http.Header) {
-	buf := make([]byte, stdioChunk)
-	var next func(component.CopyResult, uint32)
-	finish := func(err error) {
+	drainAsync(b.stream, func(p []byte, done func(error)) {
+		post := x.h.inst.Hold()
+		go func() {
+			_, err := pw.Write(p)
+			post(func() error {
+				done(err)
+				return nil
+			})
+		}()
+	}, func(err error) {
 		if err != nil {
 			pw.CloseWithError(err)
 			settle(b.sent, errResult(internalError(err.Error())))
 			return
 		}
-		b.trailers.Get(func(_ component.CopyResult, v component.Value) {
-			b.trailers.Close()
-			rv, _ := v.(component.ResultValue)
-			if rv.IsErr {
+		x.takeTrailers(b, func(h http.Header) {
+			for k, vs := range h {
+				trailer[k] = vs
+			}
+		}, func(failed bool) {
+			if failed {
 				pw.CloseWithError(errors.New("the guest failed the body"))
-				settle(b.sent, component.ResultValue{})
 				return
 			}
-			if rep, ok := rv.Payload.(uint32); ok {
-				if f, ok := x.fields.remove(rep); ok {
-					for k, vs := range f.header() {
-						trailer[k] = vs
-					}
-				}
-			}
 			pw.Close()
-			settle(b.sent, component.ResultValue{})
 		})
-	}
-	next = func(res component.CopyResult, n uint32) {
-		if n == 0 {
-			if res == component.CopyDropped {
-				finish(nil)
-			} else {
-				b.stream.ReadBytes(buf, next)
-			}
-			return
-		}
-		post := x.h.inst.Hold()
-		chunk := buf[:n]
-		go func() {
-			_, err := pw.Write(chunk)
-			post(func() error {
-				switch {
-				case err != nil:
-					b.stream.Close()
-					finish(err)
-				case res == component.CopyDropped:
-					finish(nil)
-				default:
-					b.stream.ReadBytes(buf, next)
-				}
-				return nil
-			})
-		}()
-	}
-	b.stream.ReadBytes(buf, next)
+	})
 }
 
-// sendTrailersOnly settles a bodyless request: its trailers, if any, have
-// nowhere to go.
-func (x *httpHost) sendTrailersOnly(b *body) {
+// takeTrailers takes a guest body's trailers off its future, hands them to
+// put, if any, and reports the body sent; then done runs, told whether the
+// guest failed the body instead. A nil put drops the trailers.
+func (x *httpHost) takeTrailers(b *body, put func(http.Header), done func(failed bool)) {
 	b.trailers.Get(func(_ component.CopyResult, v component.Value) {
 		b.trailers.Close()
-		if rv, ok := v.(component.ResultValue); ok {
-			if rep, ok := rv.Payload.(uint32); ok {
-				x.fields.remove(rep)
+		rv, _ := v.(component.ResultValue)
+		if rep, ok := rv.Payload.(uint32); ok && !rv.IsErr {
+			if f, ok := x.fields.remove(rep); ok && put != nil {
+				put(f.header())
 			}
 		}
 		settle(b.sent, component.ResultValue{})
+		done(rv.IsErr)
 	})
 }
 

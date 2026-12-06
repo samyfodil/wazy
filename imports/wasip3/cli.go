@@ -141,29 +141,17 @@ func (h *host) writeVia(st *stdioTypes, w io.Writer) component.HostFunc {
 		if !ok {
 			return nil, fmt.Errorf("write-via-stream: data is %T, not a stream", args[0])
 		}
-		fw, fr, err := h.inst.NewFutureOf(&st.outcome, st.tbl.Resolver())
-		if err != nil {
-			return nil, err
-		}
-		buf := make([]byte, stdioChunk)
-		var next func(component.CopyResult, uint32)
-		next = func(res component.CopyResult, n uint32) {
-			if n > 0 {
-				if _, err := w.Write(buf[:n]); err != nil {
-					if res != component.CopyDropped {
-						r.Close()
-					}
-					settle(fw, resultErrCode(errCodeIO))
-					return
-				}
-			}
-			if res == component.CopyDropped {
-				settle(fw, resultOk)
+		fw, fr := newFuture(h.inst, &st.outcome, st.tbl.Resolver())
+		drain(r, func(p []byte) error {
+			_, err := w.Write(p)
+			return err
+		}, func(err error) {
+			if err != nil {
+				settle(fw, resultErrCode(errCodeIO))
 				return
 			}
-			r.ReadBytes(buf, next)
-		}
-		r.ReadBytes(buf, next)
+			settle(fw, resultOk)
+		})
 		return []component.Value{fr}, nil
 	}
 }
@@ -201,68 +189,16 @@ func (s *stdinReader) read(p []byte) (int, error) {
 func (h *host) readStdin(st *stdioTypes) component.HostFunc {
 	return func(context.Context, []component.Value) ([]component.Value, error) {
 		u8 := component.Prim("u8")
-		sw, sr, err := h.inst.NewStreamOf(&u8, nil)
-		if err != nil {
-			return nil, err
-		}
-		fw, fr, err := h.inst.NewFutureOf(&st.outcome, st.tbl.Resolver())
-		if err != nil {
-			return nil, err
-		}
-		p := &stdinPump{h: h, w: sw, done: fw}
-		p.fill()
+		sw, sr := newStream(h.inst, &u8, nil)
+		fw, fr := newFuture(h.inst, &st.outcome, st.tbl.Resolver())
+		p := &pump{inst: h.inst, read: h.stdin.read, w: sw, end: func(err error) {
+			if err != nil {
+				settle(fw, resultErrCode(errCodeIO))
+				return
+			}
+			settle(fw, resultOk)
+		}}
+		p.start()
 		return []component.Value{[]component.Value{sr, fr}}, nil
 	}
-}
-
-type stdinPump struct {
-	h    *host
-	w    *component.StreamWriter
-	done *component.FutureWriter
-	buf  []byte
-}
-
-// fill reads the next chunk off the scheduler, then offers it to the guest.
-func (p *stdinPump) fill() {
-	post := p.h.inst.Hold()
-	go func() {
-		if p.buf == nil {
-			p.buf = make([]byte, stdioChunk)
-		}
-		n, err := p.h.stdin.read(p.buf)
-		post(func() error {
-			if n > 0 {
-				p.offer(p.buf[:n], err)
-				return nil
-			}
-			p.end(err)
-			return nil
-		})
-	}()
-}
-
-// offer writes chunk to the stream, then ends it with err or reads on.
-func (p *stdinPump) offer(chunk []byte, err error) {
-	p.w.WriteBytes(chunk, func(res component.CopyResult, n uint32) {
-		switch {
-		case res == component.CopyDropped:
-			settle(p.done, resultOk)
-		case int(n) < len(chunk):
-			p.offer(chunk[n:], err)
-		case err != nil:
-			p.end(err)
-		default:
-			p.fill()
-		}
-	})
-}
-
-// end closes the stream: cleanly at EOF, with error-code.io otherwise.
-func (p *stdinPump) end(err error) {
-	p.w.Close()
-	if err == nil || err == io.EOF {
-		settle(p.done, resultOk)
-		return
-	}
-	settle(p.done, resultErrCode(errCodeIO))
 }

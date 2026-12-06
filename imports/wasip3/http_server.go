@@ -130,50 +130,24 @@ func (x *httpHost) writeBody(ctx context.Context, inst *component.Instance, w ht
 			done = true
 			return
 		}
-		b.trailers.Get(func(_ component.CopyResult, v component.Value) {
-			b.trailers.Close()
-			rv, _ := v.(component.ResultValue)
-			if rv.IsErr {
-				settle(b.sent, component.ResultValue{})
-				done = true
-				return
+		x.takeTrailers(b, func(h http.Header) {
+			for k, vs := range h {
+				w.Header()[http.TrailerPrefix+k] = vs
 			}
-			if rep, ok := rv.Payload.(uint32); ok {
-				if f, ok := x.fields.remove(rep); ok {
-					for k, vs := range f.header() {
-						w.Header()[http.TrailerPrefix+k] = vs
-					}
-				}
-			}
-			settle(b.sent, component.ResultValue{})
-			done = true
-		})
+		}, func(bool) { done = true })
 	}
 	if b.stream == nil {
 		finish(nil)
 	} else {
-		buf := make([]byte, stdioChunk)
-		var next func(component.CopyResult, uint32)
-		next = func(res component.CopyResult, n uint32) {
-			if n > 0 {
-				if _, err := w.Write(buf[:n]); err != nil {
-					if res != component.CopyDropped {
-						b.stream.Close()
-					}
-					finish(err)
-					return
-				}
-				if flusher != nil {
-					flusher.Flush()
-				}
+		drain(b.stream, func(p []byte) error {
+			if _, err := w.Write(p); err != nil {
+				return err
 			}
-			if res == component.CopyDropped {
-				finish(nil)
-				return
+			if flusher != nil {
+				flusher.Flush()
 			}
-			b.stream.ReadBytes(buf, next)
-		}
-		b.stream.ReadBytes(buf, next)
+			return nil
+		}, finish)
 	}
 	if err := inst.Drive(ctx, func() bool { return done }); err != nil {
 		return fmt.Errorf("wasip3: the response body: %w", err)
