@@ -2,6 +2,7 @@ package sysfs
 
 import (
 	"io/fs"
+	"path"
 
 	"github.com/samyfodil/wazy/sys"
 )
@@ -10,22 +11,33 @@ type ReadFS struct {
 	sys.FS
 }
 
-// OpenFile implements the same method as documented on sys.FS
-func (r *ReadFS) OpenFile(path string, flag sys.Oflag, perm fs.FileMode) (sys.File, sys.Errno) {
-	// Mask the mutually exclusive bits as they determine write mode.
+// OpenFile implements the same method as documented on sys.FS. It refuses,
+// as open(2) on a read-only file system does, any open that would write: a
+// write mode, O_TRUNC, or O_CREAT of a file that does not exist.
+func (r *ReadFS) OpenFile(name string, flag sys.Oflag, perm fs.FileMode) (sys.File, sys.Errno) {
 	switch flag & (sys.O_RDONLY | sys.O_WRONLY | sys.O_RDWR) {
 	case sys.O_WRONLY, sys.O_RDWR:
-		// Return the correct error if a directory was opened for write.
 		if flag&sys.O_DIRECTORY != 0 {
 			return nil, sys.EISDIR
 		}
-		return nil, sys.ENOSYS
-	default: // sys.O_RDONLY (integer zero) so we are ok!
+		return nil, sys.EROFS
 	}
-
-	f, errno := r.FS.OpenFile(path, flag, perm)
-	if errno != 0 {
+	if flag&sys.O_TRUNC != 0 {
+		return nil, sys.EROFS
+	}
+	creat, excl := flag&sys.O_CREAT != 0, flag&sys.O_EXCL != 0
+	f, errno := r.FS.OpenFile(name, flag&^(sys.O_CREAT|sys.O_EXCL), perm)
+	switch {
+	case errno == sys.ENOENT && creat:
+		if _, errno := r.FS.Stat(path.Dir(name)); errno != 0 {
+			return nil, errno
+		}
+		return nil, sys.EROFS
+	case errno != 0:
 		return nil, errno
+	case creat && excl:
+		f.Close()
+		return nil, sys.EEXIST
 	}
 	return &readFile{f}, 0
 }

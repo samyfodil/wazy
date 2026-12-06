@@ -590,9 +590,8 @@ func TestWasiFS_MultipleMounts(t *testing.T) {
 	}
 
 	// The read-only mount refuses a write: open-at with the write flag never
-	// gets far enough to hand back a writable descriptor. sysfs.ReadFS
-	// answers a write-mode open with ENOSYS (the same errno preview1 reports
-	// for one), which fsErrorCode carries through as error-code::unsupported.
+	// gets far enough to hand back a writable descriptor, and reports
+	// error-code::read-only, as open(2) on a read-only file system does.
 	openAt := wasiFSFn(t, h, wasiIfaceFilesystemTypes, "[method]descriptor.open-at")
 	pkgRep := rootHandleRep(t, resources, dirs[2].([]abi.Value)[0].(uint32))
 	roResults, err := openAt(context.Background(), []abi.Value{
@@ -605,8 +604,8 @@ func TestWasiFS_MultipleMounts(t *testing.T) {
 	if !rv.IsErr {
 		t.Fatalf("open-at(create) on a read-only mount: got Ok(%#v), want Err", rv.Payload)
 	}
-	if code := rv.Payload.(uint32); code != wasiErrorCodeUnsupported {
-		t.Fatalf("open-at(create) on a read-only mount: got error-code %d, want unsupported (%d)", code, wasiErrorCodeUnsupported)
+	if code := rv.Payload.(uint32); code != wasiErrorCodeReadOnly {
+		t.Fatalf("open-at(create) on a read-only mount: got error-code %d, want read-only (%d)", code, wasiErrorCodeReadOnly)
 	}
 
 	// mkdir on the same mount is refused too, as EROFS -> read-only.
