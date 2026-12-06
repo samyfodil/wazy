@@ -50,9 +50,15 @@ type Config struct {
 // import names the one its guest was built against.
 var versions = []string{"0.3.0", "0.3.1", "0.3.2"}
 
-// With returns the options that implement WASI 0.3 for a component.
+// With returns the options that implement WASI 0.3 for a component. Each
+// instance they make has a host of its own.
 func With(cfg Config) []component.Option {
-	h := newHost(cfg)
+	return []component.Option{component.WithInstanceOptions(func() []component.Option {
+		return newHost(cfg).options()
+	})}
+}
+
+func (h *host) options() []component.Option {
 	opts := []component.Option{component.WithInstanceHook(func(in *component.Instance) { h.inst = in })}
 	for _, v := range versions {
 		opts = append(opts, h.cliOptions(v)...)

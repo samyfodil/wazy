@@ -75,6 +75,14 @@ func WithHostState(key, value any) Option {
 	return instance.WithHostState(key, value)
 }
 
+// WithInstanceOptions calls fn on each Instantiate given this option and
+// applies the options it returns: how a host keeps state of each instance's
+// own -- with WithInstanceHook among them to learn that instance -- when one
+// set of options instantiates many.
+func WithInstanceOptions(fn func() []Option) Option {
+	return instance.WithInstanceOptions(fn)
+}
+
 // WithInstanceHook hands fn each Instance built with this option as soon as
 // it exists, before any guest code runs: how a host import that returns a
 // stream or future it makes, or holds work open with Instance.Hold, finds its

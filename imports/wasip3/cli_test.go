@@ -93,3 +93,38 @@ func itoa(n int) string {
 		}
 	}
 }
+
+// One set of options makes instances that each have a host of their own.
+func TestWith_EachInstanceItsOwnHost(t *testing.T) {
+	ctx := context.Background()
+	r := wazy.NewRuntime(ctx)
+	defer r.Close(ctx)
+	var outA, outB bytes.Buffer
+	shared := &switchWriter{}
+	opts := With(Config{Stdout: shared, WallClock: func() time.Time { return time.Unix(1_700_000_000, 0) }})
+	a, err := component.Instantiate(ctx, r, cli3Wasm, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close(ctx)
+	b, err := component.Instantiate(ctx, r, cli3Wasm, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close(ctx)
+	shared.w = &outA
+	if err := Run(ctx, a); err != nil {
+		t.Fatalf("Run(a): %v", err)
+	}
+	shared.w = &outB
+	if err := Run(ctx, b); err != nil {
+		t.Fatalf("Run(b): %v", err)
+	}
+	if outA.Len() == 0 || outA.String() != outB.String() {
+		t.Fatalf("a wrote %.120q, b %.120q", outA.String(), outB.String())
+	}
+}
+
+type switchWriter struct{ w *bytes.Buffer }
+
+func (s *switchWriter) Write(p []byte) (int, error) { return s.w.Write(p) }

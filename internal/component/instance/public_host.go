@@ -91,6 +91,18 @@ func WithInstanceHook(fn func(*Instance)) Option {
 	}
 }
 
+// WithInstanceOptions calls fn on each Instantiate given this option and
+// applies the options it returns: how a host keeps state of each instance's
+// own -- with WithInstanceHook among them to learn that instance -- when one
+// set of options instantiates many.
+func WithInstanceOptions(fn func() []Option) Option {
+	return func(c *config) {
+		for _, o := range fn() {
+			o(c)
+		}
+	}
+}
+
 // Hold marks host work the guest may wait on that finishes on a goroutine of
 // the host's own: a timer, a read from a pipe, a network request. It returns
 // the work's post, which queues fn to run on the instance's scheduler, where
