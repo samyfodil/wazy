@@ -148,6 +148,13 @@ func (in *Instance) CallAsync(ctx context.Context, export string, args ...abi.Va
 	in.mailbox = nil
 	in.amu.Unlock()
 	in.asyncActive.Store(true)
+	in.sched.ext.mu.Lock()
+	in.sched.ext.wake = func() {
+		in.amu.Lock()
+		in.acond.Broadcast()
+		in.amu.Unlock()
+	}
+	in.sched.ext.mu.Unlock()
 
 	if err := gt.start(); err != nil {
 		in.finishAsync(p, nil, err)
@@ -182,6 +189,9 @@ func (in *Instance) pumpPending(p *PendingCall) error {
 			return nil
 		}
 		applied, err := in.drainMailbox()
+		if err == nil && !applied {
+			applied = in.sched.takeExt(false)
+		}
 		if err != nil {
 			in.finishAsync(p, nil, err)
 			in.reapParkedGoroutines()
@@ -212,6 +222,9 @@ func (in *Instance) finishAsync(p *PendingCall, result []abi.Value, err error) {
 	}
 	in.amu.Unlock()
 	in.asyncActive.Store(false)
+	in.sched.ext.mu.Lock()
+	in.sched.ext.wake = nil
+	in.sched.ext.mu.Unlock()
 }
 
 // Await blocks until the call resolves (or ctx is done), driving the scheduler
@@ -249,7 +262,7 @@ func (p *PendingCall) Await(ctx context.Context) ([]abi.Value, error) {
 
 	for {
 		in.amu.Lock()
-		for len(in.mailbox) == 0 && !p.closed && ctx.Err() == nil {
+		for len(in.mailbox) == 0 && !p.closed && ctx.Err() == nil && !in.sched.extPosted() {
 			in.acond.Wait()
 		}
 		if p.closed {

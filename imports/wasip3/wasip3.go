@@ -1,0 +1,117 @@
+// Package wasip3 is a host for the WASI 0.3 interfaces: wasi:cli, wasi:clocks
+// and wasi:random. A wasm32-wasip3 command runs end to end on it:
+//
+//	inst, err := component.Instantiate(ctx, r, wasm, wasip3.With(wasip3.Config{
+//		Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin, Args: os.Args[1:],
+//	})...)
+//	...
+//	err = wasip3.Run(ctx, inst)
+//
+// WASI 0.3 replaces wasi:io's streams and pollables with the component model's
+// own stream<T> and future<T>, so stdio here is a stream<u8> each way and a
+// wait is an async import that completes when its timer fires.
+package wasip3
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/samyfodil/wazy/component"
+	"github.com/samyfodil/wazy/sys"
+)
+
+// Config configures the host. Every field is optional.
+type Config struct {
+	// Stdout and Stderr receive the guest's output; nil discards it.
+	Stdout, Stderr io.Writer
+	// Stdin is what the guest reads; nil is empty.
+	Stdin io.Reader
+
+	// Args are the command-line arguments after the program name, which
+	// get-arguments reports as "wazy".
+	Args []string
+	// Env holds "KEY=VALUE" pairs, as os.Environ returns them. An entry
+	// with no "=" is skipped.
+	Env []string
+	// InitialCWD is what get-initial-cwd reports; empty is none.
+	InitialCWD string
+
+	// WallClock is the system clock; nil is time.Now.
+	WallClock func() time.Time
+	// Location is the guest's timezone; nil is none.
+	Location *time.Location
+}
+
+// versions are the WASI 0.3 releases whose interfaces this host serves: an
+// import names the one its guest was built against.
+var versions = []string{"0.3.0", "0.3.1", "0.3.2"}
+
+// With returns the options that implement WASI 0.3 for a component.
+func With(cfg Config) []component.Option {
+	h := newHost(cfg)
+	opts := []component.Option{component.WithInstanceHook(func(in *component.Instance) { h.inst = in })}
+	for _, v := range versions {
+		opts = append(opts, h.cliOptions(v)...)
+		opts = append(opts, h.clockOptions(v)...)
+		opts = append(opts, randomOptions(v)...)
+	}
+	return opts
+}
+
+// Run calls the wasi:cli/run export of a command instantiated with With. It
+// returns nil when the command succeeds, and a *sys.ExitError when it exits
+// with a status or run returns an error.
+func Run(ctx context.Context, inst *component.Instance) error {
+	name := ""
+	for _, e := range inst.InstanceExports() {
+		if strings.HasPrefix(e, "wasi:cli/run@0.3.") {
+			name = e
+			break
+		}
+	}
+	if name == "" {
+		return errors.New("wasip3: the component exports no wasi:cli/run@0.3")
+	}
+	res, err := inst.CallExport(ctx, name, "run")
+	if err != nil {
+		var exit *sys.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 0 {
+			return nil
+		}
+		return err
+	}
+	if len(res) != 1 {
+		return fmt.Errorf("wasip3: run returned %d results", len(res))
+	}
+	if rv, ok := res[0].(component.ResultValue); !ok || rv.IsErr {
+		return sys.NewExitError(1)
+	}
+	return nil
+}
+
+type host struct {
+	cfg  Config
+	inst *component.Instance
+
+	start time.Time
+	stdin *stdinReader
+}
+
+func newHost(cfg Config) *host {
+	if cfg.Stdout == nil {
+		cfg.Stdout = io.Discard
+	}
+	if cfg.Stderr == nil {
+		cfg.Stderr = io.Discard
+	}
+	if cfg.WallClock == nil {
+		cfg.WallClock = time.Now
+	}
+	return &host{cfg: cfg, start: time.Now(), stdin: &stdinReader{r: cfg.Stdin}}
+}
+
+func iface(pkg, name, version string) string { return "wasi:" + pkg + "/" + name + "@" + version }

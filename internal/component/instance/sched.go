@@ -1,6 +1,9 @@
 package instance
 
-import "errors"
+import (
+	"errors"
+	"sync"
+)
 
 // errAsyncDeadlock is the single-threaded translation of canon_lift's
 // sync-caller loop's trap_if(not candidates) (definitions.py ~2200): the
@@ -66,6 +69,79 @@ type sched struct {
 	// start function to an async lift must trap eagerly, before the
 	// callee's core code ever runs, only during this window.
 	instantiating bool
+
+	// ext is host work in flight on goroutines of the host's own (a timer,
+	// a read from a pipe) that will post a thunk here once it finishes.
+	ext extWork
+}
+
+// extWork counts host work running off the driving goroutine and queues what
+// it posts back. While any is held, a drive with nothing to run waits for a
+// post instead of trapping as deadlocked: the guest is waiting on the host,
+// not on itself.
+type extWork struct {
+	mu   sync.Mutex
+	cond *sync.Cond
+	held int
+	q    []func() error
+	// wake, when set, is told of every post: a CallAsync's Await waits on
+	// a condition of its own.
+	wake func()
+}
+
+// hold registers one piece of external work and returns its post, which
+// queues fn to run on the scheduler and ends the hold. Post exactly once.
+func (s *sched) hold() func(fn func() error) {
+	x := &s.ext
+	x.mu.Lock()
+	x.held++
+	x.mu.Unlock()
+	var once sync.Once
+	return func(fn func() error) {
+		once.Do(func() {
+			x.mu.Lock()
+			x.held--
+			x.q = append(x.q, fn)
+			if x.cond != nil {
+				x.cond.Signal()
+			}
+			wake := x.wake
+			x.mu.Unlock()
+			if wake != nil {
+				wake()
+			}
+		})
+	}
+}
+
+// takeExt moves posted work onto the run queue, first waiting for some while
+// external work is held if block is set. It reports whether any moved.
+func (s *sched) takeExt(block bool) bool {
+	x := &s.ext
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for block && len(x.q) == 0 && x.held > 0 {
+		if x.cond == nil {
+			x.cond = sync.NewCond(&x.mu)
+		}
+		x.cond.Wait()
+	}
+	if len(x.q) == 0 {
+		return false
+	}
+	for _, fn := range x.q {
+		s.enqueue(fn)
+	}
+	clear(x.q)
+	x.q = x.q[:0]
+	return true
+}
+
+// extPosted reports whether external work has posted something not yet taken.
+func (s *sched) extPosted() bool {
+	s.ext.mu.Lock()
+	defer s.ext.mu.Unlock()
+	return len(s.ext.q) > 0
 }
 
 // parkedTask is what sched can park/resume: a callback guestTask (its parked
@@ -198,7 +274,7 @@ func (s *sched) driveScoped(only *Instance, pred func() bool) error {
 		if err != nil {
 			return err
 		}
-		if !progressed {
+		if !progressed && !s.takeExt(true) {
 			return errAsyncDeadlock
 		}
 	}
@@ -220,7 +296,7 @@ func (s *sched) driveToQuiescence(pred func() bool) (done bool, err error) {
 		if e != nil {
 			return false, e
 		}
-		if !progressed {
+		if !progressed && !s.takeExt(false) {
 			return false, nil
 		}
 	}

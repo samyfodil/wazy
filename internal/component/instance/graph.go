@@ -363,6 +363,11 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		}
 	}
 	in := &Instance{resolve: resolve, resources: resources, hostResources: hostResources, mayEnter: true, mayLeave: true, sched: sh}
+	if cfg.nest == nil {
+		for _, hook := range cfg.instanceHooks {
+			hook(in)
+		}
+	}
 	// Host-provided resources: the embedder's Go destructor runs when the guest
 	// drops an own<R> of a host resource.
 	for tag, fn := range cfg.hostResDtors {

@@ -80,6 +80,29 @@ func WithHostState(key, value any) Option {
 	}
 }
 
+// WithInstanceHook registers fn to be handed each Instance built with this
+// option as soon as it exists, before any guest code runs: how a host
+// import that makes a stream or future to return, or holds work open with
+// Hold, finds its Instance. The Instance is not usable from fn itself, only
+// from the host calls that come after.
+func WithInstanceHook(fn func(*Instance)) Option {
+	return func(c *config) {
+		c.instanceHooks = append(c.instanceHooks, fn)
+	}
+}
+
+// Hold marks host work the guest may wait on that finishes on a goroutine of
+// the host's own: a timer, a read from a pipe, a network request. It returns
+// the work's post, which queues fn to run on the instance's scheduler, where
+// fn may resolve an AsyncCall or carry on a stream or future. Call post
+// exactly once, from any goroutine; later calls do nothing.
+//
+// Until it is called, a guest waiting with nothing else to run waits for it,
+// rather than trapping as deadlocked. An error fn returns fails the call
+// that was waiting. A host whose work outlives a cancelled context should
+// post an fn returning the context's error.
+func (in *Instance) Hold() (post func(fn func() error)) { return in.sched.hold() }
+
 // HostState returns the value registered under key by WithHostState, or nil.
 func (in *Instance) HostState(key any) any {
 	if in.hostState == nil {

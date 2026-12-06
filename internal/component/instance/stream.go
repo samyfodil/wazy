@@ -503,9 +503,17 @@ func (s *sharedStream) read(inst *Instance, dst copyBuffer, onCopy onCopyFn, onC
 //     realloc -- pointers are never carried across memories.
 func copyElements(numeric bool, dst, src copyBuffer, n uint32) error {
 	if numeric {
-		if dstG, ok := dst.(*guestBuffer); ok {
-			if srcG, ok2 := src.(*guestBuffer); ok2 {
-				return copyElementsMemmove(dstG, srcG, n)
+		switch d := dst.(type) {
+		case *guestBuffer:
+			switch s := src.(type) {
+			case *guestBuffer:
+				return copyElementsMemmove(d, s, n)
+			case *hostBytes:
+				return d.copyBytes(s.p[s.progress:s.progress+n], s, true)
+			}
+		case *hostBytes:
+			if s, ok := src.(*guestBuffer); ok {
+				return s.copyBytes(d.p[d.progress:d.progress+n], d, false)
 			}
 		}
 	}
@@ -562,6 +570,72 @@ func copyElementsMemmove(dst, src *guestBuffer, n uint32) error {
 	src.ptr += nb
 	dst.progress += n
 	src.progress += n
+	return nil
+}
+
+// copyBytes copies p into the buffer's memory when in is set, and out of it
+// otherwise, advancing both it and h, the host's side, by len(p). Only a
+// stream<u8> has a hostBytes side, so an element is a byte.
+func (b *guestBuffer) copyBytes(p []byte, h *hostBytes, in bool) error {
+	n := uint32(len(p))
+	if n == 0 {
+		return nil
+	}
+	mem, ok := memoryBytesOf(b.memMod)
+	if !ok {
+		return fmt.Errorf("stream copy: calling module has no memory")
+	}
+	if uint64(b.ptr)+uint64(n) > uint64(len(mem)) {
+		return fmt.Errorf("stream copy: bounds: ptr=%d n=%d mem_len=%d", b.ptr, n, len(mem))
+	}
+	if in {
+		copy(mem[b.ptr:], p)
+	} else {
+		copy(p, mem[b.ptr:b.ptr+n])
+	}
+	b.ptr += n
+	b.progress += n
+	h.progress += n
+	return nil
+}
+
+// hostBytes is a host buffer of a stream<u8>'s bytes: the source of a
+// WriteBytes or the destination of a ReadBytes. A copy with a guest moves the
+// bytes in one copy, where hostBuffer would box each.
+type hostBytes struct {
+	p        []byte
+	progress uint32
+}
+
+func (b *hostBytes) remain() uint32     { return uint32(len(b.p)) - b.progress }
+func (b *hostBytes) isZeroLength() bool { return len(b.p) == 0 }
+func (b *hostBytes) progressed() uint32 { return b.progress }
+
+// read and write serve a copy with another host end.
+func (b *hostBytes) read(n uint32) ([]abi.Value, error) {
+	if n > b.remain() {
+		return nil, fmt.Errorf("host stream buffer: read past the end (progress=%d n=%d have=%d)", b.progress, n, len(b.p))
+	}
+	vs := make([]abi.Value, n)
+	for i := range vs {
+		vs[i] = uint32(b.p[b.progress+uint32(i)])
+	}
+	b.progress += n
+	return vs, nil
+}
+
+func (b *hostBytes) write(vs []abi.Value) error {
+	if uint32(len(vs)) > b.remain() {
+		return fmt.Errorf("host stream buffer: write past capacity (progress=%d n=%d cap=%d)", b.progress, len(vs), len(b.p))
+	}
+	for i, v := range vs {
+		u, ok := v.(uint32)
+		if !ok {
+			return fmt.Errorf("host stream buffer: element %d is %T, not a u8", i, v)
+		}
+		b.p[b.progress+uint32(i)] = byte(u)
+	}
+	b.progress += uint32(len(vs))
 	return nil
 }
 

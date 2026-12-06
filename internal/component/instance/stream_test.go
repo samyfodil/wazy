@@ -696,3 +696,66 @@ func TestRequireSchedulable_PumpingAllowed(t *testing.T) {
 	in.sched.pumping = true
 	in.requireSchedulable("test op")
 }
+
+// WriteBytes and ReadBytes move a stream<u8>'s bytes between host ends, and
+// each pairs with the other kind of end.
+func TestStreamBytes_HostHost(t *testing.T) {
+	u8 := binary.TypeRef{Primitive: "u8"}
+	for _, c := range []struct {
+		name           string
+		bytesW, bytesR bool
+	}{{"bytes-bytes", true, true}, {"bytes-values", true, false}, {"values-bytes", false, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			in := &Instance{sched: &sched{}}
+			w, r, err := in.NewStreamOf(&u8, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.inHostCall++
+			defer func() { in.inHostCall-- }()
+			var got []byte
+			if c.bytesR {
+				p := make([]byte, 8)
+				r.ReadBytes(p, func(res CopyResult, n uint32) { got = append(got, p[:n]...) })
+			} else {
+				r.Read(8, func(res CopyResult, vals []abi.Value) {
+					for _, v := range vals {
+						got = append(got, byte(v.(uint32)))
+					}
+				})
+			}
+			var wrote uint32
+			if c.bytesW {
+				w.WriteBytes([]byte("hi!"), func(res CopyResult, n uint32) { wrote = n })
+			} else {
+				w.Write([]abi.Value{uint32('h'), uint32('i'), uint32('!')}, func(res CopyResult, n uint32) { wrote = n })
+			}
+			if string(got) != "hi!" || wrote != 3 {
+				t.Fatalf("read %q, wrote %d; want \"hi!\", 3", got, wrote)
+			}
+		})
+	}
+}
+
+func TestStreamBytes_RefusesOtherElements(t *testing.T) {
+	in := &Instance{sched: &sched{}}
+	u32 := binary.TypeRef{Primitive: "u32"}
+	w, r, err := in.NewStreamOf(&u32, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.inHostCall++
+	for name, f := range map[string]func(){
+		"WriteBytes": func() { w.WriteBytes([]byte{1}, func(CopyResult, uint32) {}) },
+		"ReadBytes":  func() { r.ReadBytes(make([]byte, 1), func(CopyResult, uint32) {}) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s on a stream<u32> did not panic", name)
+				}
+			}()
+			f()
+		}()
+	}
+}

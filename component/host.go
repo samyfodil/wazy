@@ -75,6 +75,14 @@ func WithHostState(key, value any) Option {
 	return instance.WithHostState(key, value)
 }
 
+// WithInstanceHook hands fn each Instance built with this option as soon as
+// it exists, before any guest code runs: how a host import that returns a
+// stream or future it makes, or holds work open with Instance.Hold, finds its
+// Instance. Use the Instance only from the host calls that come after.
+func WithInstanceHook(fn func(*Instance)) Option {
+	return instance.WithInstanceHook(fn)
+}
+
 // InstanceExports is re-exported on Instance itself; see
 // instance.Instance.InstanceExports. Listed here so the host-implementation
 // surface is documented in one place: it is how a host finds an exported

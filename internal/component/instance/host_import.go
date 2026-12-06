@@ -43,6 +43,10 @@ type config struct {
 	// needs this directly instead.
 	resourceHooks []func(*handleTable)
 
+	// instanceHooks are handed the root Instance as soon as it exists,
+	// before any guest code runs.
+	instanceHooks []func(*Instance)
+
 	// resourceTags maps (imported interface, exported resource name) --
 	// e.g. ("wasi:filesystem/types@0.2.3", "descriptor") -- to the
 	// ResourceType tag an Option's own<T>/borrow<T> declarations (WithImport/

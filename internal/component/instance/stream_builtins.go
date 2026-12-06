@@ -90,6 +90,28 @@ func elemRefContainsBorrowHandle(ref *binary.TypeRef, resolve abi.Resolver, dept
 	return elemContainsBorrowHandle(t, resolve, depth+1)
 }
 
+// copyRealloc builds a stream or future copy's Realloc. The parts that do
+// not change from call to call -- the realloc export and the memory accessor
+// -- are built once per calling module, not on every copy.
+type copyRealloc struct {
+	fn    api.Function
+	built bool
+	mod   api.Module
+	call  func(context.Context, uint32, uint32, uint32, uint32) (uint32, error)
+	mem   func() []byte
+}
+
+func (c *copyRealloc) get(ctx context.Context, m api.Module) abi.Realloc {
+	if !c.built || c.mod != m {
+		fn := c.fn
+		if fn == nil && m != nil {
+			fn = m.ExportedFunction("cabi_realloc")
+		}
+		c.built, c.mod, c.call, c.mem = true, m, coreReallocCall(fn), memAccessorOf(m)
+	}
+	return abi.Realloc{Ctx: ctx, Call: c.call, Mem: c.mem}
+}
+
 // resolveStreamOrFutureElem resolves canon.TypeIdx (which names the
 // stream<T>/future<T> TYPE ITSELF, confirmed against wasm-tools 1.253's
 // StreamNew{ty:0}/FutureNew{ty:1} encoding -- see
@@ -393,6 +415,7 @@ func streamCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 	if side == sideReadable {
 		name = "stream.read"
 	}
+	rc := &copyRealloc{fn: reallocFn}
 	fn := api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
 		requireMayLeave(in, name)
 		// The SYNC (non-async) variant needs requireNotSyncImplicit's
@@ -428,12 +451,7 @@ func streamCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 		// mod.ExportedFunction lookup -- and don't panic -- when m is nil
 		// (the calling module genuinely has none, or this canon carries no
 		// memory opt and the runtime caller supplied none).
-		var realloc abi.Realloc
-		if reallocFn != nil {
-			realloc = reallocOfFunc(ctx, reallocFn, m)
-		} else if m != nil {
-			realloc = reallocOf(ctx, m)
-		}
+		realloc := rc.get(ctx, m)
 		realloc.Encoding, realloc.MayLeave = enc, &in.mayLeave
 
 		buf, err := newGuestBuffer(in, m, realloc, in.resolve, elemDesc, elemSz, align, numeric, ptr, n)
@@ -548,6 +566,7 @@ func futureCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 	if side == sideReadable {
 		name = "future.read"
 	}
+	rc := &copyRealloc{fn: reallocFn}
 	fn := api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
 		requireMayLeave(in, name)
 		// See streamCopyHostFunc's identical early requireNotSyncImplicit classification.
@@ -575,12 +594,7 @@ func futureCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 		// mod.ExportedFunction lookup -- and don't panic -- when m is nil
 		// (the calling module genuinely has none, or this canon carries no
 		// memory opt and the runtime caller supplied none).
-		var realloc abi.Realloc
-		if reallocFn != nil {
-			realloc = reallocOfFunc(ctx, reallocFn, m)
-		} else if m != nil {
-			realloc = reallocOf(ctx, m)
-		}
+		realloc := rc.get(ctx, m)
 		realloc.Encoding, realloc.MayLeave = enc, &in.mayLeave
 
 		buf, err := newGuestBuffer(in, m, realloc, in.resolve, elemDesc, elemSz, align, numeric, ptr, 1)
