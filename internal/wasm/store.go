@@ -218,6 +218,7 @@ type (
 	// TagInstance represents an instantiated exception handling tag.
 	// Tags are compared by identity (pointer equality), not structural type equality.
 	TagInstance struct {
+		internalapi.WazyOnlyType
 		// Type is the function type of this tag (params only; results must be empty).
 		Type *FunctionType
 	}

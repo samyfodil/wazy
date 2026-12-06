@@ -585,6 +585,7 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 	c.inFlight = true
 
 	if nativeapi.StackGuardCheckEnabled {
+		c.eng = c.parent.parent.parent
 		// This build's stack is the one init() allocated and never recycles, so it is already stable to scan.
 		c.registerGC(paramResultStack)
 		defer func() {
@@ -838,8 +839,9 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			// while it does, so this is a parking point too: otherwise a collection would wait on an
 			// execution that is never going to reach a loop header.
 			c.gcExec.EnterGo()
-			if snapshotEnabled {
-				callGoFunctionWithSnapshotRecover(c, ctx, f, stack)
+			var exn *wasm.Exception
+			if snapshotEnabled || c.eng.catches.Load() {
+				exn = callGoFunctionRecover(c, ctx, f, stack)
 			} else {
 				f.Call(ctx, stack)
 			}
@@ -847,6 +849,10 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			c.afterHostCall(ctx)
 			// Back to the native code.
 			c.parkIfPaused()
+			if exn != nil {
+				c.throwFromHost(exn)
+				break
+			}
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
 		case nativeapi.ExitCodeCallGoFunctionWithListener:
@@ -862,17 +868,24 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			listener.Before(ctx, callerModule, def, s, c.stackIterator(true))
 			// Call into the Go function. As above, this is a parking point.
 			c.gcExec.EnterGo()
-			if snapshotEnabled {
-				callGoFunctionWithSnapshotRecover(c, ctx, f, s)
+			var exn *wasm.Exception
+			if snapshotEnabled || c.eng.catches.Load() {
+				exn = callGoFunctionRecover(c, ctx, f, s)
 			} else {
 				f.Call(ctx, s)
 			}
 			c.gcExec.LeaveGo()
-			// Call Listener.After.
-			listener.After(ctx, callerModule, def, s)
+			// Call Listener.After, unless the function threw.
+			if exn == nil {
+				listener.After(ctx, callerModule, def, s)
+			}
 			c.afterHostCall(ctx)
 			// Back to the native code.
 			c.parkIfPaused()
+			if exn != nil {
+				c.throwFromHost(exn)
+				break
+			}
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
 		case nativeapi.ExitCodeCallGoModuleFunction:
@@ -882,8 +895,9 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			stack := goCallStackView(c.execCtx.stackPointerBeforeGoCall)
 			// A host function can block for as long as it likes; see ExitCodeCallGoFunction above.
 			c.gcExec.EnterGo()
-			if snapshotEnabled {
-				callGoModuleFunctionWithSnapshotRecover(c, ctx, f, mod, stack)
+			var exn *wasm.Exception
+			if snapshotEnabled || c.eng.catches.Load() {
+				exn = callGoModuleFunctionRecover(c, ctx, f, mod, stack)
 			} else {
 				f.Call(ctx, mod, stack)
 			}
@@ -891,6 +905,10 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			c.afterHostCall(ctx)
 			// Back to the native code.
 			c.parkIfPaused()
+			if exn != nil {
+				c.throwFromHost(exn)
+				break
+			}
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
 		case nativeapi.ExitCodeCallGoModuleFunctionWithListener:
@@ -906,17 +924,24 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			listener.Before(ctx, callerModule, def, s, c.stackIterator(true))
 			// Call into the Go function. As above, this is a parking point.
 			c.gcExec.EnterGo()
-			if snapshotEnabled {
-				callGoModuleFunctionWithSnapshotRecover(c, ctx, f, callerModule, s)
+			var exn *wasm.Exception
+			if snapshotEnabled || c.eng.catches.Load() {
+				exn = callGoModuleFunctionRecover(c, ctx, f, callerModule, s)
 			} else {
 				f.Call(ctx, callerModule, s)
 			}
 			c.gcExec.LeaveGo()
-			// Call Listener.After.
-			listener.After(ctx, callerModule, def, s)
+			// Call Listener.After, unless the function threw.
+			if exn == nil {
+				listener.After(ctx, callerModule, def, s)
+			}
 			c.afterHostCall(ctx)
 			// Back to the native code.
 			c.parkIfPaused()
+			if exn != nil {
+				c.throwFromHost(exn)
+				break
+			}
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
 		case nativeapi.ExitCodeCallListenerBefore:
@@ -1054,11 +1079,11 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			tagIndex := int(s[0])
 			mod := c.callerModuleInstance()
 			tag := mod.Tags[tagIndex]
-			nParams := len(tag.Type.Params)
-			exn := &wasm.Exception{Tag: tag, Params: make([]uint64, nParams)}
+			nParams := tag.ValueCount()
+			exn := &wasm.Exception{TagInstance: tag, Values: make([]uint64, nParams)}
 			c.pendingException = exn // keeps exn reachable while compiled code writes params
 			if nParams > 0 {
-				c.execCtx.exceptionParamsPtr = uintptr(unsafe.Pointer(&exn.Params[0]))
+				c.execCtx.exceptionParamsPtr = uintptr(unsafe.Pointer(&exn.Values[0]))
 			}
 			// Return the exnref to compiled code via the stack slot. This is a handle into the store's table, not
 			// a pointer: guest code can hold an exnref for as long as it likes -- in a local, or an exnref-typed
@@ -1082,7 +1107,7 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 				panic(wasmruntime.ErrRuntimeNullReference)
 			}
 			if !c.handleThrow(exn) {
-				panic(wasmruntime.ErrRuntimeUncaughtException)
+				panic(exn)
 			}
 			// handleThrow already transferred control on a match (the
 			// destination PC/SP/FP are the matched landing pad's, not
@@ -1116,6 +1141,9 @@ func (c *callEngine) handleThrow(exn *wasm.Exception) bool {
 	eng := c.parent.parent.parent
 	resume := func(fr nativeapi.ThrowFrame, cm *compiledModule) bool {
 		fnIdx := cm.functionIndexOf(fr.ReturnAddress)
+		if int(fnIdx) >= len(cm.ehTables) { // a host module's trampoline
+			return false
+		}
 		entries := cm.ehTables[fnIdx]
 		for i := range entries {
 			e := &entries[i]
@@ -1123,14 +1151,14 @@ func (c *callEngine) handleThrow(exn *wasm.Exception) bool {
 				continue
 			}
 			c.pendingException = exn
-			if len(exn.Params) > 0 {
-				c.execCtx.exceptionParamsPtr = uintptr(unsafe.Pointer(&exn.Params[0]))
+			if len(exn.Values) > 0 {
+				c.execCtx.exceptionParamsPtr = uintptr(unsafe.Pointer(&exn.Values[0]))
 			}
 			// catch_ref/catch_all_ref read this as the exnref they push, and a landing pad with no matching
 			// clause rethrows it. A handle, for the same reason the throw path returns one: guest code may keep
 			// it past this call. See wasm.ExceptionTable.
 			c.execCtx.exceptionRef = uintptr(c.callerModuleInstance().ExceptionTable().Ref(exn))
-			c.execCtx.thrownTag = uintptr(unsafe.Pointer(exn.Tag))
+			c.execCtx.thrownTag = uintptr(unsafe.Pointer(exn.TagInstance))
 			c.execCtx.caughtExceptionClauseIdx = 1
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			sp, fp := resolveThrowTransferSPFP(fr, cm.functionFrameSizes[fnIdx])
@@ -1381,9 +1409,22 @@ func (s *snapshot) Error() string {
 		"exported function invocation than snapshot"
 }
 
-func snapshotRecoverFn(c *callEngine) {
+// throwFromHost raises exn, which a host function threw, at the call to the function: the nearest try_table
+// that catches it in this native stack segment receives it, and when none does the call fails with it.
+func (c *callEngine) throwFromHost(exn *wasm.Exception) {
+	if !c.handleThrow(exn) {
+		panic(exn)
+	}
+}
+
+// hostCallRecover is the defer of callGoFunctionRecover and callGoModuleFunctionRecover: it returns the
+// exception the host function threw, restores this call engine's own snapshots (see snapshot.Restore), and
+// lets anything else go on.
+func hostCallRecover(c *callEngine, exn **wasm.Exception) {
 	if r := recover(); r != nil {
-		if s, ok := r.(*snapshot); ok && s.c == c {
+		if e, ok := r.(*wasm.Exception); ok {
+			*exn = e
+		} else if s, ok := r.(*snapshot); ok && s.c == c {
 			s.doRestore()
 		} else {
 			panic(r)
@@ -1391,22 +1432,22 @@ func snapshotRecoverFn(c *callEngine) {
 	}
 }
 
-// callGoFunctionWithSnapshotRecover calls f.Call, guarded by a defer/recover
-// that catches this call engine's own snapshot restores (see snapshot.Restore
-// and snapshotRecoverFn). This is only invoked when the snapshotter is
-// enabled for the current call; the defer disqualifies this function itself
-// from inlining, but keeping it separate lets the (overwhelmingly common)
-// snapshotter-disabled path call f.Call directly and inline.
-func callGoFunctionWithSnapshotRecover(c *callEngine, ctx context.Context, f api.GoFunction, stack []uint64) {
-	defer snapshotRecoverFn(c)
+// callGoFunctionRecover calls f.Call, returning the exception it threw. It is used only when an exception
+// could be caught -- some compiled module has a try_table -- or the snapshotter is enabled for the current
+// call: the defer disqualifies this function itself from inlining, but keeping it separate lets the
+// (overwhelmingly common) plain path call f.Call directly and inline.
+func callGoFunctionRecover(c *callEngine, ctx context.Context, f api.GoFunction, stack []uint64) (exn *wasm.Exception) {
+	defer hostCallRecover(c, &exn)
 	f.Call(ctx, stack)
+	return nil
 }
 
-// callGoModuleFunctionWithSnapshotRecover is callGoFunctionWithSnapshotRecover
-// for api.GoModuleFunction, which additionally takes the caller's api.Module.
-func callGoModuleFunctionWithSnapshotRecover(c *callEngine, ctx context.Context, f api.GoModuleFunction, mod api.Module, stack []uint64) {
-	defer snapshotRecoverFn(c)
+// callGoModuleFunctionRecover is callGoFunctionRecover for api.GoModuleFunction, which additionally takes
+// the caller's api.Module.
+func callGoModuleFunctionRecover(c *callEngine, ctx context.Context, f api.GoModuleFunction, mod api.Module, stack []uint64) (exn *wasm.Exception) {
+	defer hostCallRecover(c, &exn)
 	f.Call(ctx, mod, stack)
+	return nil
 }
 
 // ScanGCRoots implements wasm.GCRoots.
@@ -1445,7 +1486,7 @@ func (c *callEngine) ScanGCRoots(visit func(uint64)) bool {
 	// the stack, so they are roots until it has.
 	visit(uint64(c.execCtx.exceptionRef))
 	if exn := c.pendingException; exn != nil {
-		for _, w := range exn.Params {
+		for _, w := range exn.Values {
 			visit(w)
 		}
 	}

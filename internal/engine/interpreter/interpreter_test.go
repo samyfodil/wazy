@@ -637,10 +637,10 @@ func TestMatchCatchClause_DoesNotWriteThroughExceptionParams(t *testing.T) {
 	tag := &wasm.TagInstance{}
 	exnRef := func(*wasm.Exception) uint64 { return 99 }
 	// Params deliberately has spare capacity and a sentinel behind it: appending
-	// the exnref straight onto exn.Params would clobber the sentinel, and the
+	// the exnref straight onto exn.Values would clobber the sentinel, and the
 	// exception stays live for a rethrow and for any outer handler.
 	backing := []uint64{1, 2, 3, 7}
-	exn := &wasm.Exception{Tag: tag, Params: backing[:3]}
+	exn := &wasm.Exception{TagInstance: tag, Values: backing[:3]}
 
 	matched, values := matchCatchClause(exnRef, wasm.CatchKindCatch, tag, exn)
 	require.True(t, matched)
@@ -649,7 +649,7 @@ func TestMatchCatchClause_DoesNotWriteThroughExceptionParams(t *testing.T) {
 	matched, values = matchCatchClause(exnRef, wasm.CatchKindCatchRef, tag, exn)
 	require.True(t, matched)
 	require.Equal(t, []uint64{1, 2, 3, 99}, values)
-	require.Equal(t, uint64(7), backing[3], "catch_ref wrote through exn.Params' backing array")
+	require.Equal(t, uint64(7), backing[3], "catch_ref wrote through exn.Values' backing array")
 
 	// A second handler must still see the original params.
 	matched, values = matchCatchClause(exnRef, wasm.CatchKindCatch, tag, exn)

@@ -110,6 +110,11 @@ func (m *Module) ExportedTable(string) api.Table {
 	return nil
 }
 
+// ExportedTag implements the same method as documented on api.Module. A Module exports no tags.
+func (m *Module) ExportedTag(string) api.Tag {
+	return nil
+}
+
 // Close implements the same method as documented on api.Closer.
 func (m *Module) Close(ctx context.Context) error {
 	return m.CloseWithExitCode(ctx, 0)

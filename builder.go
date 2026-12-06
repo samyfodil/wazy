@@ -179,6 +179,9 @@ type HostModuleBuilder interface {
 	// Emscripten's dynamic-linking builds import __cpp_exception and __c_longjmp
 	// from "env" this way, and emscripten.InstantiateForModule provides them.
 	//
+	// The instantiated module's ExportedTag returns the tag. A host function
+	// throws an exception of it by panicking with one from NewException.
+	//
 	// Exporting a tag requires api.CoreFeatureExceptionHandling. Exporting a tag
 	// under a name already given to another tag replaces it.
 	ExportTag(name string, params ...api.ValueType) HostModuleBuilder

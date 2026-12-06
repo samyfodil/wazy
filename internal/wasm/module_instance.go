@@ -208,6 +208,15 @@ func (m *ModuleInstance) ExportedTagType(name string) *FunctionType {
 	return m.Tags[exp.Index].Type
 }
 
+// ExportedTag implements the same method as documented on api.Module.
+func (m *ModuleInstance) ExportedTag(name string) api.Tag {
+	exp := m.export(name, ExternTypeTag)
+	if exp == nil {
+		return nil
+	}
+	return m.Tags[exp.Index]
+}
+
 // ExportedMemoryDefinitions implements the same method as documented on
 // api.Module.
 func (m *ModuleInstance) ExportedMemoryDefinitions() map[string]api.MemoryDefinition {

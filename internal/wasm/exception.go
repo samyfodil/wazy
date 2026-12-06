@@ -1,18 +1,54 @@
 package wasm
 
-import "unsafe"
+import (
+	"unsafe"
 
-// Exception represents a thrown WebAssembly exception.
+	"github.com/samyfodil/wazy/api"
+	"github.com/samyfodil/wazy/internal/internalapi"
+	"github.com/samyfodil/wazy/internal/wasmruntime"
+)
+
+// Exception represents a thrown WebAssembly exception. It is also the api.Exception a call an exception
+// escapes returns, and the one a host function throws, so an exception keeps its identity across every
+// crossing between wasm and the host.
 type Exception struct {
 	// obj is this exception's object on the store's managed heap, which every exnref naming it points at.
 	// It comes first so that Lookup can get from the object back to the exception, and lives here rather than
 	// as a field of GCObject so that struct and array objects stay in their size class. Its Type is nil,
 	// which is how an exception object is told from a struct or an array.
 	obj GCObject
-	// Tag is the tag instance that was thrown.
-	Tag *TagInstance
-	// Params holds the argument values matching the tag's function type params.
-	Params []uint64
+	internalapi.WazyOnlyType
+	// TagInstance is the tag instance that was thrown.
+	TagInstance *TagInstance
+	// Values holds the argument values matching the tag's function type params: see TagInstance.ValueCount.
+	Values []uint64
+}
+
+// Tag implements api.Exception.
+func (e *Exception) Tag() api.Tag { return e.TagInstance }
+
+// Params implements api.Exception.
+func (e *Exception) Params() []uint64 { return e.Values }
+
+// Error implements error. An exception is an error only once it escapes a call, uncaught.
+func (e *Exception) Error() string { return wasmruntime.ErrRuntimeUncaughtException.Error() }
+
+// Is makes an escaped exception the uncaught exception error it replaced.
+func (e *Exception) Is(target error) bool { return target == wasmruntime.ErrRuntimeUncaughtException }
+
+// ParamTypes implements api.Tag.
+func (t *TagInstance) ParamTypes() []api.ValueType { return ToApiValueType(t.Type.Params) }
+
+// ValueCount is the length of the Values of an exception of t: one word per param, two for a v128, its
+// low half first.
+func (t *TagInstance) ValueCount() int {
+	n := len(t.Type.Params)
+	for _, p := range t.Type.Params {
+		if p == ValueTypeV128 {
+			n++
+		}
+	}
+	return n
 }
 
 // ExnRefNull is the exnref a `ref.null exn` produces, and never names an
@@ -59,7 +95,7 @@ type ExceptionTable struct {
 // Ref returns a new exnref naming exn. It may ask the store for a collection,
 // which happens at the next safepoint, never here.
 func (t ExceptionTable) Ref(exn *Exception) uint64 {
-	exn.obj.Fields = exn.Params
+	exn.obj.Fields = exn.Values
 	ref, collect := t.s.GC.Alloc(&exn.obj)
 	if collect {
 		t.s.RequestGC()

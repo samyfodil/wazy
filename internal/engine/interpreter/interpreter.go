@@ -248,19 +248,19 @@ func (*callEngine) RequestPark() {}
 // matchCatchClause checks whether a single catch clause matches the given exception.
 // Returns whether it matched and the values to push onto the stack. The caller
 // only copies them onto the operand stack (see applyExceptionHandler) and never
-// retains or writes them, so a plain catch hands over exn.Params itself.
+// retains or writes them, so a plain catch hands over exn.Values itself.
 func matchCatchClause(exnRefOf func(*wasm.Exception) uint64, kind byte, clauseTag *wasm.TagInstance, exn *wasm.Exception) (matched bool, values []uint64) {
 	switch kind {
 	case wasm.CatchKindCatch:
-		if exn.Tag == clauseTag {
-			return true, exn.Params
+		if exn.TagInstance == clauseTag {
+			return true, exn.Values
 		}
 	case wasm.CatchKindCatchRef:
-		if exn.Tag == clauseTag {
+		if exn.TagInstance == clauseTag {
 			// Sized exactly: clone-then-append would grow and copy a second time.
-			values = make([]uint64, len(exn.Params)+1)
-			copy(values, exn.Params)
-			values[len(exn.Params)] = exnRefOf(exn)
+			values = make([]uint64, len(exn.Values)+1)
+			copy(values, exn.Values)
+			values[len(exn.Values)] = exnRefOf(exn)
 			return true, values
 		}
 	case wasm.CatchKindCatchAll:
@@ -329,6 +329,9 @@ func (ce *callEngine) callWithUnwind(ctx context.Context, m *wasm.ModuleInstance
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
+				if exn, ok := r.(*wasm.Exception); ok { // thrown by a host function
+					r = &thrownException{exception: exn}
+				}
 				if v, ok := r.(restorable); ok && v.canRestore(ce, callerFrameCount) {
 					v.doRestore(ce, callerFrameCount)
 					caught = true
@@ -1482,9 +1485,9 @@ func (ce *callEngine) recoverOnCall(ctx context.Context, m *wasm.ModuleInstance,
 		panic(s)
 	}
 
-	// If an exception reached the top level without being caught, convert it to an uncaught exception error.
-	if _, ok := v.(*thrownException); ok {
-		v = wasmruntime.ErrRuntimeUncaughtException
+	// An exception that reached the top level uncaught is the call's error.
+	if t, ok := v.(*thrownException); ok {
+		v = t.exception
 	}
 
 	builder := wasmdebug.NewErrorBuilder()
@@ -2660,12 +2663,12 @@ func (ce *callEngine) callNativeFunc(ctx context.Context, m *wasm.ModuleInstance
 			frame.pc = pc // sync: searchExceptionTable reads frame.pc; unwinding trace too
 			tagIndex := uint32(op.U1)
 			tag := moduleInst.Tags[tagIndex]
-			paramCount := len(tag.Type.Params)
+			paramCount := tag.ValueCount()
 			params := make([]uint64, paramCount)
 			for i := paramCount - 1; i >= 0; i-- {
 				params[i] = popValue()
 			}
-			exn := &wasm.Exception{Tag: tag, Params: params}
+			exn := &wasm.Exception{TagInstance: tag, Values: params}
 			if clause, values := searchExceptionTable(exn, frame); clause != nil {
 				ce.applyExceptionHandler(frame, clause, values)
 				pc = frame.pc // reload: handler set frame.pc to the catch target
