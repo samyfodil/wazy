@@ -197,3 +197,42 @@ func TestReadFS_Readlink(t *testing.T) {
 	testFS := &ReadFS{FS: writeable}
 	testReadlink(t, testFS, writeable)
 }
+
+// A read-only mount changes nothing on disk, whatever the open asks for: a
+// read-mode open with O_CREAT or O_TRUNC is still a write.
+func TestReadFS_OpenFileWrites(t *testing.T) {
+	tmpDir := t.TempDir()
+	require.NoError(t, os.WriteFile(joinPath(tmpDir, "f"), []byte("data"), 0o600))
+	testFS := &ReadFS{FS: DirFS(tmpDir)}
+
+	for _, tc := range []struct {
+		name  string
+		path  string
+		flag  sys.Oflag
+		errno sys.Errno
+	}{
+		{"write", "f", sys.O_WRONLY, sys.EROFS},
+		{"read-write", "f", sys.O_RDWR, sys.EROFS},
+		{"append, read-only", "f", sys.O_RDONLY | sys.O_APPEND, 0},
+		{"truncate", "f", sys.O_RDONLY | sys.O_TRUNC, sys.EROFS},
+		{"create", "new", sys.O_RDONLY | sys.O_CREAT, sys.EROFS},
+		{"create exclusive", "new", sys.O_RDONLY | sys.O_CREAT | sys.O_EXCL, sys.EROFS},
+		{"create, exists", "f", sys.O_RDONLY | sys.O_CREAT, 0},
+		{"create exclusive, exists", "f", sys.O_RDONLY | sys.O_CREAT | sys.O_EXCL, sys.EEXIST},
+		{"create, no parent", "nodir/new", sys.O_RDONLY | sys.O_CREAT, sys.ENOENT},
+		{"directory for write", ".", sys.O_WRONLY | sys.O_DIRECTORY, sys.EISDIR},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, errno := testFS.OpenFile(tc.path, tc.flag, 0o600)
+			require.EqualErrno(t, tc.errno, errno)
+			if errno == 0 {
+				require.EqualErrno(t, 0, f.Close())
+			}
+		})
+	}
+	b, err := os.ReadFile(joinPath(tmpDir, "f"))
+	require.NoError(t, err)
+	require.Equal(t, "data", string(b))
+	_, err = os.Stat(joinPath(tmpDir, "new"))
+	require.True(t, os.IsNotExist(err))
+}
