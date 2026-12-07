@@ -175,7 +175,7 @@ func TestSockCode(t *testing.T) {
 		err  error
 		want uint32
 	}{
-		{&net.OpError{Op: "set", Err: os.NewSyscallError("setsockopt", syscall.EOPNOTSUPP)}, sockNotSupported},
+		{&net.OpError{Op: "set", Err: os.NewSyscallError("setsockopt", errNotSupported)}, sockNotSupported},
 		{fmt.Errorf("x: %w", os.ErrDeadlineExceeded), sockTimeout},
 		{context.DeadlineExceeded, sockTimeout},
 		{net.ErrClosed, sockConnectionAborted},

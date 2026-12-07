@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -142,7 +141,7 @@ func TestErrorCodeOf(t *testing.T) {
 	}{
 		{&net.DNSError{Err: "no such host", Name: "x", IsNotFound: true}, "destination-not-found"},
 		{&net.DNSError{Err: "server misbehaving", Name: "x"}, "DNS-error"},
-		{fmt.Errorf("dial: %w", syscall.ECONNREFUSED), "connection-refused"},
+		{fmt.Errorf("dial: %w", errRefused), "connection-refused"},
 		{os.ErrDeadlineExceeded, "connection-timeout"},
 		{context.DeadlineExceeded, "connection-timeout"},
 		{&net.OpError{Op: "read", Err: errors.New("reset")}, "HTTP-protocol-error"},
