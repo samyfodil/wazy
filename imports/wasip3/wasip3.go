@@ -1,6 +1,6 @@
 // Package wasip3 is a host for the WASI 0.3 interfaces: wasi:cli,
-// wasi:clocks, wasi:random, wasi:filesystem and wasi:http. A wasm32-wasip3
-// command runs end to end on it:
+// wasi:clocks, wasi:random, wasi:filesystem, wasi:sockets and wasi:http. A
+// wasm32-wasip3 command runs end to end on it:
 //
 //	inst, err := component.Instantiate(ctx, r, wasm, wasip3.With(wasip3.Config{
 //		Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin, Args: os.Args[1:],
@@ -12,7 +12,8 @@
 // own stream<T> and future<T>, so stdio here is a stream<u8> each way and a
 // wait is an async import that completes when its timer fires.
 //
-// Config.FS preopens directories for wasi:filesystem; Config.HTTPClient sends
+// Config.FS preopens directories for wasi:filesystem; Config.AllowTCP and
+// Config.AllowUDP open the network to wasi:sockets; Config.HTTPClient sends
 // wasi:http/client requests, and Handler serves a wasi:http/handler component
 // as an http.Handler.
 package wasip3
@@ -22,7 +23,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -58,6 +61,22 @@ type Config struct {
 	// wazy.NewFSConfig() with mounts, WithReadOnlyDirMount among them. Nil
 	// preopens none.
 	FS wazy.FSConfig
+
+	// AllowTCP and AllowUDP let the guest make TCP and UDP sockets; either
+	// lets it resolve names. Without them each fails with access-denied.
+	AllowTCP, AllowUDP bool
+	// Dial makes a TCP socket's outgoing connections, from local if the
+	// guest bound the socket first and from any address if local is nil; nil
+	// dials with net.Dialer.
+	Dial func(ctx context.Context, network, address string, local net.Addr) (net.Conn, error)
+	// Listen binds a TCP socket; nil is net.ListenConfig.Listen without
+	// Multipath TCP, on which Linux sets no hop limit.
+	Listen func(network, address string) (net.Listener, error)
+	// ListenPacket binds a UDP socket; nil is net.ListenPacket.
+	ListenPacket func(network, address string) (net.PacketConn, error)
+	// ResolveIP looks up a name's addresses; nil is
+	// net.DefaultResolver.LookupNetIP.
+	ResolveIP func(ctx context.Context, name string) ([]netip.Addr, error)
 }
 
 // versions are the WASI 0.3 releases whose interfaces this host serves: an
@@ -79,9 +98,11 @@ func (h *host) options() []component.Option {
 	}
 	opts = append(opts, h.http.dtors()...)
 	opts = append(opts, h.fs.dtor())
+	opts = append(opts, h.net.dtors()...)
 	for _, v := range versions {
 		opts = append(opts, h.httpOptions(v)...)
 		opts = append(opts, h.fsOptions(v)...)
+		opts = append(opts, h.net.sockOptions(v)...)
 		opts = append(opts, h.cliOptions(v)...)
 		opts = append(opts, h.clockOptions(v)...)
 		opts = append(opts, randomOptions(v)...)
@@ -128,6 +149,7 @@ type host struct {
 	stdin *stdinReader
 	http  *httpHost
 	fs    *fsHost
+	net   *netHost
 }
 
 func newHost(cfg Config) *host {
@@ -143,6 +165,7 @@ func newHost(cfg Config) *host {
 	h := &host{cfg: cfg, start: time.Now(), stdin: &stdinReader{r: cfg.Stdin}}
 	h.http = &httpHost{h: h}
 	h.fs = &fsHost{h: h, mounts: mountsOf(cfg.FS)}
+	h.net = &netHost{h: h}
 	return h
 }
 

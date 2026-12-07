@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/samyfodil/wazy/component"
@@ -409,7 +408,7 @@ func errorCodeOf(err error) component.VariantValue {
 			return variant(errDestinationNotFound, nil)
 		}
 		return variant(errDNSError, []component.Value{nil, nil})
-	case errors.Is(err, syscall.ECONNREFUSED):
+	case sockCode(err).Disc == sockConnectionRefused:
 		return variant(errConnectionRefused, nil)
 	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
 		return variant(errConnectionTimeout, nil)

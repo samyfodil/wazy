@@ -98,10 +98,11 @@ async export, a thread-spawning component, a five-thread map-reduce over one sha
 
 ## WASI 0.3 host interfaces
 
-`imports/wasip3` hosts the WASI 0.3 interfaces on this ABI: `wasi:cli`, `wasi:clocks`,
-`wasi:random`, `wasi:filesystem` and `wasi:http`, with `wasip3.Run` for a command and
-`wasip3.Handler` for a `wasi:http/handler` component. A command built by rustc's `wasm32-wasip3`
-target runs as it is. `wasi:sockets` at 0.3 is not hosted yet.
+`imports/wasip3` hosts every WASI 0.3 interface on this ABI: `wasi:cli`, `wasi:clocks`,
+`wasi:random`, `wasi:filesystem`, `wasi:sockets` and `wasi:http`, with `wasip3.Run` for a command
+and `wasip3.Handler` for a `wasi:http/handler` component. A command built by rustc's
+`wasm32-wasip3` target runs as it is. Sockets are off until `Config.AllowTCP` or
+`Config.AllowUDP` turns them on.
 
 ## Conformance
 
