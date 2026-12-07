@@ -77,6 +77,22 @@ func TestContextGetSetRoundTrip(t *testing.T) {
 		t.Fatalf("context.get returned %#x, want 0xCAFE", getStack[0])
 	}
 
+	// An i32 is its low 32 bits, whatever the slot holds above them: get
+	// returns what the guest set, not what the stack slot carried.
+	setDef.fn.Call(context.Background(), nil, []uint64{0x76c1_0010_e770})
+	getDef.fn.Call(context.Background(), nil, getStack)
+	if getStack[0] != 0x10e770 {
+		t.Fatalf("context.get after an i32 set with high bits = %#x, want 0x10e770", getStack[0])
+	}
+	set64, err := contextSetHostFuncGraph(in, binary.Canon{CoreValType: 0x7e, Slot: 1})
+	if err != nil {
+		t.Fatalf("contextSetHostFuncGraph(i64): %v", err)
+	}
+	set64.fn.Call(context.Background(), nil, []uint64{0x76c1_0010_e770})
+	if tk.ctxStorage[1] != 0x76c1_0010_e770 {
+		t.Fatalf("i64 ctxStorage[1] = %#x, want all 64 bits", tk.ctxStorage[1])
+	}
+
 	// Slot 0 was never set: still zero.
 	getDef0, err := contextGetHostFuncGraph(in, binary.Canon{CoreValType: 0x7f, Slot: 0})
 	if err != nil {

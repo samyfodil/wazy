@@ -484,7 +484,8 @@ func TestThreadNewIndirectHostFunc_SpawnsSuspendedThread(t *testing.T) {
 	in := &Instance{sched: &sched{}, mayLeave: true, activeTask: tsk}
 	def := bindThreadFuncTableNewIndirect(t, in, mod)
 
-	stack := []uint64{0, 42} // fi=0 ($ok), c=42
+	// c=42, with junk above the i32 that the thread must not be handed.
+	stack := []uint64{0, 0xdead_0000_0000 | 42} // fi=0 ($ok)
 	def.fn.Call(context.Background(), nil, stack)
 	idx := uint32(stack[0])
 	if idx == 0 {
