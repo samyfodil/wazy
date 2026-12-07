@@ -74,7 +74,7 @@ func TestHTTP3_Fetch(t *testing.T) {
 			return
 		}
 		w.WriteHeader(202)
-		io.WriteString(w, strings.Repeat("u", 300_000))
+		_, _ = io.WriteString(w, strings.Repeat("u", 300_000))
 	}))
 	defer up.Close()
 	srv := serveHTTP3(t, Config{})
@@ -105,7 +105,7 @@ func TestHTTP3_Proxy(t *testing.T) {
 		w.Header().Set("Trailer", "X-Up")
 		w.Header().Set("X-Head", "h")
 		w.WriteHeader(203)
-		io.WriteString(w, "from upstream")
+		_, _ = io.WriteString(w, "from upstream")
 		w.Header().Set("X-Up", "t")
 	}))
 	defer up.Close()
