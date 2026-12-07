@@ -2242,22 +2242,64 @@ func wasiOutgoingSendSig() (component.FuncDesc, component.Resolver) {
 // shared with wasi:filesystem and wasi:http, whose reps come from disjoint
 // ranges, so deleting an absent key is the correct no-op rather than an error.
 //
-// Closing the underlying connection is deliberately left to the node's own
-// close paths, which the guest reaches explicitly; these release only the
-// bookkeeping that outlived the handle.
+// Dropping a socket is how a guest closes it: its streams are its children,
+// dropped before it, so the connection, listener or bound socket goes with
+// it.
 
 func (s *wasiSockets) dropTCPSock(_ context.Context, rep uint32) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	n := s.tcpSocks[rep]
 	delete(s.tcpSocks, rep)
+	s.mu.Unlock()
+	if n != nil {
+		n.close()
+	}
 	return nil
 }
 
 func (s *wasiSockets) dropUDPSock(_ context.Context, rep uint32) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	n := s.udpSocks[rep]
 	delete(s.udpSocks, rep)
+	s.mu.Unlock()
+	if n != nil {
+		n.close()
+	}
 	return nil
+}
+
+func (n *tcpSockNode) close() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.conn != nil {
+		_ = n.conn.Close()
+	}
+	if n.listener != nil {
+		_ = n.listener.Close()
+	}
+}
+
+func (n *udpSockNode) close() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.pconn != nil {
+		_ = n.pconn.Close()
+	}
+}
+
+// closeAll closes every socket the guest never dropped, when its instance
+// closes.
+func (s *wasiSockets) closeAll() {
+	s.mu.Lock()
+	tcps, udps := s.tcpSocks, s.udpSocks
+	s.tcpSocks, s.udpSocks = make(map[uint32]*tcpSockNode), make(map[uint32]*udpSockNode)
+	s.mu.Unlock()
+	for _, n := range tcps {
+		n.close()
+	}
+	for _, n := range udps {
+		n.close()
+	}
 }
 
 func (s *wasiSockets) dropResolveStream(_ context.Context, rep uint32) error {
