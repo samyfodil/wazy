@@ -75,6 +75,30 @@ func WithHostState(key, value any) Option {
 	return instance.WithHostState(key, value)
 }
 
+// WithCloseHook registers fn to run once, when the Instance built with this
+// option closes, after its guest is stopped and before its modules close: how
+// a host releases what it holds for the instance -- sockets, connections --
+// that the guest never dropped.
+func WithCloseHook(fn func()) Option {
+	return instance.WithCloseHook(fn)
+}
+
+// WithInstanceOptions calls fn on each Instantiate given this option and
+// applies the options it returns: how a host keeps state of each instance's
+// own -- with WithInstanceHook among them to learn that instance -- when one
+// set of options instantiates many.
+func WithInstanceOptions(fn func() []Option) Option {
+	return instance.WithInstanceOptions(fn)
+}
+
+// WithInstanceHook hands fn each Instance built with this option as soon as
+// it exists, before any guest code runs: how a host import that returns a
+// stream or future it makes, or holds work open with Instance.Hold, finds its
+// Instance. Use the Instance only from the host calls that come after.
+func WithInstanceHook(fn func(*Instance)) Option {
+	return instance.WithInstanceHook(fn)
+}
+
 // InstanceExports is re-exported on Instance itself; see
 // instance.Instance.InstanceExports. Listed here so the host-implementation
 // surface is documented in one place: it is how a host finds an exported

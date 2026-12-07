@@ -140,7 +140,8 @@ func WithAsyncImportCustom(iface, name string, fn AsyncHostFunc, fd FuncDesc, re
 
 // WithAsyncImport registers fn as the component's async-lowered import
 // iface/name. Pair it with Instance.CallAsync so fn may complete the call later,
-// from another goroutine (real I/O), via AsyncCall.Resolve.
+// from another goroutine (real I/O), via AsyncCall.Resolve. A guest that lowers
+// the import synchronously, as it may any async func, blocks until fn resolves.
 func WithAsyncImport(iface, name string, fn AsyncHostFunc, params, results []TypeDesc) Option {
 	return instance.WithAsyncImport(iface, name, fn, params, results)
 }

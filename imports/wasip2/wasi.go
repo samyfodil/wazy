@@ -764,6 +764,9 @@ func WithWASI(cfg WASIConfig) []component.Option {
 	if cfg.AllowUDP {
 		opts = append(opts, wasiUDPSocketOptions(sockets)...)
 	}
+	if cfg.AllowTCP || cfg.AllowUDP {
+		opts = append(opts, component.WithCloseHook(sockets.closeAll))
+	}
 	if cfg.EnableHTTP {
 		httphost.client = cfg.HTTPClient
 		httphost.maxResponseBytes = cfg.MaxResponseBytes

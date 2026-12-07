@@ -363,10 +363,25 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		}
 	}
 	in := &Instance{resolve: resolve, resources: resources, hostResources: hostResources, mayEnter: true, mayLeave: true, sched: sh}
+	if cfg.nest == nil {
+		for _, hook := range cfg.instanceHooks {
+			hook(in)
+		}
+		in.closeHooks = cfg.closeHooks
+	}
 	// Host-provided resources: the embedder's Go destructor runs when the guest
-	// drops an own<R> of a host resource.
+	// drops an own<R> of a host resource. Run from a guest's resource.drop, it
+	// is host code inside a call, which may use streams and futures as a host
+	// import may.
 	for tag, fn := range cfg.hostResDtors {
-		resources.registerDtor(tag, fn)
+		resources.registerDtor(tag, func(ctx context.Context, rep uint32) error {
+			if in.activeTask == nil {
+				return fn(ctx, rep)
+			}
+			in.inHostCall++
+			defer func() { in.inHostCall-- }()
+			return fn(ctx, rep)
+		})
 	}
 	// Give the table the WIT names behind the tags, so a handle error names
 	// the resource the guest asked for instead of an internal number.
@@ -2047,7 +2062,12 @@ func computeCanonHostFunc(
 				return hostFuncDef{}, "", fmt.Errorf("import %q func %q is lowered with the async option, but was registered via WithImport; register it with WithAsyncImport instead", iface, fname)
 			}
 			if !isAsyncLower && hi.fn == nil {
-				return hostFuncDef{}, "", fmt.Errorf("import %q func %q is lowered synchronously, but was registered via WithAsyncImport; register it with WithImport instead", iface, fname)
+				// An async func may be lowered without the async option: the
+				// caller then blocks until the call resolves.
+				h := *hi
+				h.fn = syncOverAsync(in, fmt.Sprintf("host import %q %q", iface, fname), hi.asyncFn)
+				hi = &h
+				in.mayBlockSync = true
 			}
 
 			memMod, reallocFn, enc, merr := canonMemoryAndRealloc(canon, coreMemTarget, coreFuncTarget)

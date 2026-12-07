@@ -4,13 +4,12 @@ import (
 	"context"
 	"fmt"
 	iofs "io/fs"
-	"path"
-	"strings"
 	"sync"
 
 	"github.com/samyfodil/wazy"
 	"github.com/samyfodil/wazy/component"
 	"github.com/samyfodil/wazy/imports/wasip2/wit"
+	"github.com/samyfodil/wazy/internal/wasifs"
 	"github.com/samyfodil/wazy/sys"
 )
 
@@ -605,21 +604,13 @@ func fsStatRecord(st sys.Stat_t) []component.Value {
 // stream is specified to omit them, and a guest that saw them would recurse
 // forever.
 func fsListDirEntries(fsys sys.FS, dir string) ([]fsDirEntry, sys.Errno) {
-	f, errno := fsys.OpenFile(dir, sys.O_RDONLY|sys.O_DIRECTORY, 0)
+	dirents, errno := wasifs.ReadDir(fsys, dir)
 	if errno != 0 {
 		return nil, errno
 	}
-	defer f.Close()
-	dirents, errno := f.Readdir(-1)
-	if errno != 0 {
-		return nil, errno
-	}
-	out := make([]fsDirEntry, 0, len(dirents))
-	for _, d := range dirents {
-		if d.Name == "." || d.Name == ".." {
-			continue
-		}
-		out = append(out, fsDirEntry{name: d.Name, isDir: d.IsDir()})
+	out := make([]fsDirEntry, len(dirents))
+	for i, d := range dirents {
+		out[i] = fsDirEntry{name: d.Name, isDir: d.IsDir()}
 	}
 	return out, 0
 }
@@ -883,100 +874,9 @@ func (w *wasiFS) writeStreamWrite(rep uint32, buf []byte) error {
 	return nil
 }
 
-// wasiJoinFSPath joins a directory descriptor's mount-relative path (dir,
-// "." for the mount root) with a guest-supplied relative path component
-// (rel), the same way [method]descriptor.open-at resolves its `path`
-// argument against `self`. The result is mount-relative too, ready to hand
-// to a sys.FS method. Per wasi:filesystem/types' doc (see types.wit), a
-// `rel` that itself starts with "/" is invalid -- it must be relative to
-// dir, not another absolute path -- so that case returns ok=false rather
-// than silently concatenating into a bogus path. rel of "." or "" names dir
-// itself (discovered via std::fs::read_dir("/"), whose first host call is
-// open-at(root, path=".", open-flags=directory) -- std re-opens the
-// preopened directory it already holds by its own POSIX "." convention
-// rather than special-casing "no rename needed").
-//
-// # Escaping
-//
-// rel may not escape the descriptor it is resolved against: it is cleaned
-// first (so "a/../b", which ends up going nowhere, is fine here; see
-// fsDescNode.join for the lookup that still requires "a") and then checked
-// with io/fs.ValidPath, which rejects a rooted path and anything left
-// starting with "..". This is the same two-line rule
-// wasi_snapshot_preview1's atPath applies (imports/wasi_snapshot_preview1/
-// fs.go), for the same reason: a descriptor is a capability, and a guest
-// holding one for a subdirectory must not be able to walk up out of it --
-// not to the preopen root, and certainly not off the mount and into the
-// host filesystem. The WASI testsuite's interesting_paths cases are what
-// pinned that behavior for preview1; the check here is deliberately
-// identical so the two runtimes cannot disagree about what a guest may
-// reach.
-//
-// This is unconditional: there is no mount option, config field, or build
-// tag that turns it off, and adding one was considered and rejected. The
-// component model never asks for it -- wasi:filesystem has no method or
-// flag that means "leave this directory", and a descriptor obtained from
-// preopens.get-directories is the only way a guest can name anything at
-// all, so escape is not a capability being withheld, it is one that was
-// never granted. Every guest this package runs (the conformance fixtures,
-// all real rustc wasm32-wasip2 binaries) works without it. If a future
-// guest genuinely needs to reach a second directory, the answer is a
-// second mount, not a hole in this one.
-//
-// A trailing slash survives the clean (preview1 restores it the same way):
-// it is what makes opening "file/" -- a regular file named as a directory --
-// fail with ENOTDIR at the mount, rather than silently succeeding.
-func wasiJoinFSPath(dir, rel string) (joined string, ok bool) {
-	if rel == "." || rel == "" {
-		return dir, true
-	}
-	hasTrailingSlash := strings.HasSuffix(rel, "/")
-	rel = path.Clean(rel)
-	if !iofs.ValidPath(rel) {
-		return "", false
-	}
-	joined = path.Join(dir, rel)
-	if hasTrailingSlash {
-		joined += "/" // path.Join cleans it off again, so restore it last
-	}
-	return joined, true
-}
-
-// join resolves rel against this directory descriptor like wasiJoinFSPath,
-// failing EPERM where that does, and also where looking rel up one component
-// at a time would: at a ".." after a component that is missing or not a
-// directory, as in "a/.." with "a" a file. The clean erases that step. This
-// is the same check wasi_snapshot_preview1's atPath makes.
+// join resolves rel against this directory descriptor: see wasifs.Resolve.
 func (n *fsDescNode) join(rel string) (string, sys.Errno) {
-	full, ok := wasiJoinFSPath(n.path, rel)
-	if !ok {
-		return "", sys.EPERM
-	}
-	if !strings.Contains(rel, "..") {
-		return full, 0
-	}
-	var parts []string
-	verified := 0 // leading parts known to be directories
-	for _, c := range strings.Split(rel, "/") {
-		switch c {
-		case "", ".":
-		case "..":
-			if len(parts) > verified {
-				st, errno := n.fs.Stat(path.Join(n.path, strings.Join(parts, "/")))
-				if errno != 0 {
-					return "", errno
-				}
-				if !st.Mode.IsDir() {
-					return "", sys.ENOTDIR
-				}
-			}
-			parts = parts[:len(parts)-1]
-			verified = len(parts)
-		default:
-			parts = append(parts, c)
-		}
-	}
-	return full, 0
+	return wasifs.Resolve(n.fs, n.path, rel)
 }
 
 // wasiListFromBytes converts buf into the list<u8> shape component.Value expects

@@ -43,6 +43,13 @@ type config struct {
 	// needs this directly instead.
 	resourceHooks []func(*handleTable)
 
+	// instanceHooks are handed the root Instance as soon as it exists,
+	// before any guest code runs.
+	instanceHooks []func(*Instance)
+
+	// closeHooks run once, when the Instance closes.
+	closeHooks []func()
+
 	// resourceTags maps (imported interface, exported resource name) --
 	// e.g. ("wasi:filesystem/types@0.2.3", "descriptor") -- to the
 	// ResourceType tag an Option's own<T>/borrow<T> declarations (WithImport/
@@ -470,7 +477,9 @@ func effectiveResourceTypeIdx(comp *binary.Component, cfg *config, typeIdx uint3
 // "descriptor" (type ...)` produces (comp.ResolveType cannot follow this
 // alias structurally, per typespace.go's doc, but the alias's own Name +
 // InstanceIdx fields are enough to identify which import+name it targets
-// without needing the type's full structural definition). Reports ok=false
+// without needing the type's full structural definition). The name is the
+// resource's own: an alias of wasi:http's `trailers`, exported as `eq` of
+// `fields`, reports "fields". Reports ok=false
 // for anything else: a locally-defined (guest-owned) resource type, an
 // alias of some other shape, or a Component with no TypeSpace (e.g. a
 // hand-built test Component that never went through Decode).
@@ -490,7 +499,7 @@ func resolveImportedResourceName(comp *binary.Component, typeIdx uint32) (iface,
 	if err != nil {
 		return "", "", false
 	}
-	return ifaceName, al.Name, true
+	return ifaceName, comp.ImportedResourceName(al.InstanceIdx, al.Name), true
 }
 
 // aliasTarget is a resolved (instance index, export name) pair naming what an
@@ -943,7 +952,7 @@ func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, reso
 		}
 		realloc.Encoding = hi.enc
 		if in != nil {
-			realloc.MayLeave = &in.mayLeave
+			realloc.Scope = in
 		}
 		if err := lowerHostResultsPlanned(ctx, resultPlan, results, stack, memMod, resources, outPtrIdx, realloc); err != nil {
 			panic(fmt.Errorf("component/instance: host import %q %q: %w", iface, funcName, err))
@@ -1465,9 +1474,9 @@ func lowerHostResultsPlanned(ctx context.Context, plan hostResultPlan, results [
 		return fmt.Errorf("result: %w", err)
 	}
 	if realloc.Call == nil {
-		enc, mayLeave := realloc.Encoding, realloc.MayLeave
+		enc, scope := realloc.Encoding, realloc.Scope
 		realloc = reallocOf(ctx, mod)
-		realloc.Encoding, realloc.MayLeave = enc, mayLeave
+		realloc.Encoding, realloc.Scope = enc, scope
 	}
 
 	if outPtrIdx >= 0 {

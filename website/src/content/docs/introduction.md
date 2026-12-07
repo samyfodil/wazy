@@ -33,6 +33,7 @@ deadline ends a call even in a tight compiled loop.
 | WASI 0.1 (`wasip1`) | ✅ |
 | WASI 0.2 · Component Model (`wasip2`) | ✅ |
 | WASI 0.3 async ABI (`stream`, `future`, tasks, threads) | ✅ |
+| WASI 0.3 host interfaces (`wasip3`) | ✅ |
 
 Core Wasm 3.0 means all eight proposals it folded in: tail calls, extended const, exception
 handling, typed function references, relaxed SIMD, multiple memories, memory64 and garbage

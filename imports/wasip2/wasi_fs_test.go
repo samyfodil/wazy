@@ -103,38 +103,6 @@ func rootDescriptorHandle(t *testing.T, h *componenttest.Harness) uint32 {
 	return entry[0].(uint32)
 }
 
-func TestWasiFS_JoinPath(t *testing.T) {
-	tests := []struct {
-		dir, rel string
-		want     string
-		wantOK   bool
-	}{
-		{".", "greeting.txt", "greeting.txt", true},
-		{".", "sub/greeting.txt", "sub/greeting.txt", true},
-		{"sub", "greeting.txt", "sub/greeting.txt", true},
-		{".", ".", ".", true},    // "." names the directory itself
-		{"sub", "", "sub", true}, // so does ""
-		{"sub", "a/../b", "sub/b", true},
-		{"sub", "./a", "sub/a", true},
-		{"sub", "file/", "sub/file/", true}, // trailing slash survives
-
-		// Escapes, all rejected -- see wasiJoinFSPath's "# Escaping".
-		{".", "/greeting.txt", "", false}, // rooted
-		{".", "..", "", false},
-		{".", "../escape", "", false},
-		{"sub", "..", "", false},           // up out of the descriptor...
-		{"sub", "../sibling", "", false},   // ...even when it stays on the mount
-		{".", "a/../../escape", "", false}, // escapes only after cleaning
-		{".", "sub/../../escape", "", false},
-	}
-	for _, tt := range tests {
-		got, ok := wasiJoinFSPath(tt.dir, tt.rel)
-		if ok != tt.wantOK || (ok && got != tt.want) {
-			t.Errorf("wasiJoinFSPath(%q, %q) = (%q, %v), want (%q, %v)", tt.dir, tt.rel, got, ok, tt.want, tt.wantOK)
-		}
-	}
-}
-
 func TestWasiFS_GetDirectories_RootIsDirectory(t *testing.T) {
 	h, resources, _ := wasiFSConfigDir(t, nil)
 	rootHandle := rootDescriptorHandle(t, h)

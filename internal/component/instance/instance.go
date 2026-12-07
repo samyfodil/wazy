@@ -224,6 +224,9 @@ type Instance struct {
 	// modules and synthetic host modules), closed in reverse order by Close.
 	closers []api.Module
 
+	// closeHooks are WithCloseHook's, run once by Close.
+	closeHooks []func()
+
 	// subInstances are recursively-instantiated nested component instances
 	// (comp.Instances) whose exports this component links to or re-exports --
 	// the fused-adapter / nested-composition shape. They own their own core
@@ -376,6 +379,14 @@ type Instance struct {
 	// reject async builtins, which first-light's shape never exercises).
 	mayEnter bool
 	mayLeave bool
+
+	// reallocTask is the task a realloc runs as, and reallocCaller the
+	// task and thread it interrupts: see BeginRealloc.
+	reallocTask   task
+	reallocCaller struct {
+		task   *task
+		thread *guestThread
+	}
 
 	// mayBlockSync is set at graph-bind time when this instance's core
 	// module(s) can reach a MID-CORE-CALL blocking site from a callback
@@ -2611,6 +2622,11 @@ func (in *Instance) Close(ctx context.Context) error {
 	if reproAssertThreads {
 		in.assertThreadsQuiescent("Close/after-reap")
 	}
+	hooks := in.closeHooks
+	in.closeHooks = nil
+	for _, hook := range hooks {
+		hook()
+	}
 	var firstErr error
 	for i := len(in.closers) - 1; i >= 0; i-- {
 		if err := in.closers[i].Close(ctx); err != nil && firstErr == nil {
@@ -2705,7 +2721,7 @@ func reallocOf(ctx context.Context, mod api.Module) abi.Realloc {
 // allocation on the hot lowering path. A nil be.reallocCall (module exports no
 // cabi_realloc) makes Realloc.grow fail loud, matching reallocOf.
 func cachedReallocOf(ctx context.Context, in *Instance, be *boundExport) abi.Realloc {
-	return abi.Realloc{Ctx: ctx, Call: be.reallocCall, Mem: be.memFn, Encoding: be.enc, MayLeave: &in.mayLeave}
+	return abi.Realloc{Ctx: ctx, Call: be.reallocCall, Mem: be.memFn, Encoding: be.enc, Scope: in}
 }
 
 // coreReallocCall wraps an already-resolved cabi_realloc api.Function as the
@@ -2732,6 +2748,25 @@ func coreReallocCall(fn api.Function) func(context.Context, uint32, uint32, uint
 		}
 		return uint32(buf[0]), nil
 	}
+}
+
+// BeginRealloc and EndRealloc bracket a call to one of in's reallocs, which
+// LiftLowerContext.reallocate makes as a new synchronous task: may_leave is
+// false while it runs, and context.get/set reach slots of its own, zeroed,
+// not those of the task it interrupts. wasi-libc keeps a task's stack pointer
+// in slot 0 and asserts a realloc starts with none, then leaves it null. A
+// realloc can call nothing that reallocates, so these never nest.
+func (in *Instance) BeginRealloc() {
+	in.reallocCaller.task, in.reallocCaller.thread = in.activeTask, in.activeThread
+	in.reallocTask.ctxStorage = [2]uint64{}
+	in.activeTask, in.activeThread = &in.reallocTask, nil
+	in.mayLeave = false
+}
+
+func (in *Instance) EndRealloc() {
+	in.activeTask, in.activeThread = in.reallocCaller.task, in.reallocCaller.thread
+	in.reallocCaller.task, in.reallocCaller.thread = nil, nil
+	in.mayLeave = true
 }
 
 // reallocCall is the ctx-free realloc closure an abi.Realloc holds.

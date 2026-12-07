@@ -194,3 +194,25 @@ func readComponentDecl(buf []byte, off int) (int, error) {
 	var b typeBody
 	return b.read(buf, off, true)
 }
+
+// An `eq` export names the resource it equals: wasi:http's
+// `type trailers = fields`, and an alias of that alias.
+func TestInstanceDescResourceName(t *testing.T) {
+	body := []byte{
+		0x05,       // five declarations
+		0x01, 0x73, // type 0: string
+		0x04, 0x00, 0x06, 'f', 'i', 'e', 'l', 'd', 's', 0x03, 0x01, // export "fields" (sub resource): type 1
+		0x04, 0x00, 0x01, 't', 0x03, 0x00, 0x01, // export "t" (eq 1): type 2
+		0x04, 0x00, 0x01, 'u', 0x03, 0x00, 0x02, // export "u" (eq 2): type 3
+		0x04, 0x00, 0x01, 's', 0x03, 0x00, 0x00, // export "s" (eq 0): type 4, not a resource
+	}
+	d, off, err := readInstancetypeDesc(body, 0)
+	if err != nil || off != len(body) {
+		t.Fatalf("read %d of %d bytes: %v", off, len(body), err)
+	}
+	for name, want := range map[string]string{"fields": "fields", "t": "fields", "u": "fields", "s": "s", "missing": "missing"} {
+		if got := d.ResourceName(name); got != want {
+			t.Errorf("ResourceName(%q) = %q, want %q", name, got, want)
+		}
+	}
+}

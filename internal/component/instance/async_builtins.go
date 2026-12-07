@@ -697,7 +697,13 @@ func contextSetHostFuncGraph(in *Instance, canon binary.Canon) (hostFuncDef, err
 		if u32.OutOfRange(slot, len(t.ctxStorage)) { // assert(i < len(thread.storage))
 			panic(fmt.Errorf("component/instance: context.set: slot %d out of range (storage has %d slot(s))", slot, len(t.ctxStorage)))
 		}
-		t.ctxStorage[slot] = stack[0]
+		v := stack[0]
+		if vt == api.ValueTypeI32 {
+			// An i32 argument's slot may hold anything above its low 32 bits,
+			// and get hands the slot back as is.
+			v = uint64(api.DecodeU32(v))
+		}
+		t.ctxStorage[slot] = v
 	})
 	return hostFuncDef{fn: fn, params: []api.ValueType{vt}, results: nil}, nil
 }

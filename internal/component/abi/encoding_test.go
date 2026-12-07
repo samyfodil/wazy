@@ -260,27 +260,34 @@ func TestListSpan(t *testing.T) {
 	}
 }
 
+// mayLeaveScope is a ReallocScope keeping only may_leave.
+type mayLeaveScope struct{ mayLeave bool }
+
+func (s *mayLeaveScope) BeginRealloc() { s.mayLeave = false }
+func (s *mayLeaveScope) EndRealloc()   { s.mayLeave = true }
+
 // Leaving the instance is forbidden while its realloc runs, and allowed again
 // once realloc returns, whether or not it failed.
-func TestReallocClearsMayLeave(t *testing.T) {
-	mayLeave := true
+func TestReallocScope(t *testing.T) {
+	scope := &mayLeaveScope{mayLeave: true}
 	var during []bool
 	r := ReallocFunc(func(_, _, _, size uint32) (uint32, error) {
-		during = append(during, mayLeave)
+		during = append(during, scope.mayLeave)
 		if size == 0 {
 			return 0, errBoomRealloc
 		}
 		return 8, nil
 	})
-	r.MayLeave = &mayLeave
+	r.Scope = scope
+	mayLeave := &scope.mayLeave
 	if _, err := r.Grow(0, 0, 1, 4); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Grow(0, 0, 1, 0); err != errBoomRealloc {
 		t.Fatalf("err = %v", err)
 	}
-	if len(during) != 2 || during[0] || during[1] || !mayLeave {
-		t.Fatalf("may_leave during %v, after %v; want false during, true after", during, mayLeave)
+	if len(during) != 2 || during[0] || during[1] || !*mayLeave {
+		t.Fatalf("may_leave during %v, after %v; want false during, true after", during, *mayLeave)
 	}
 }
 

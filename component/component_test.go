@@ -88,3 +88,29 @@ func TestCompileCache(t *testing.T) {
 		}
 	}
 }
+
+// Close runs each close hook once, in the order given, and a second Close
+// runs none.
+func TestWithCloseHook(t *testing.T) {
+	ctx := context.Background()
+	r := wazy.NewRuntime(ctx)
+	defer r.Close(ctx)
+	var ran []int
+	inst, err := component.Instantiate(ctx, r, adderWasm,
+		component.WithCloseHook(func() { ran = append(ran, 1) }),
+		component.WithCloseHook(func() { ran = append(ran, 2) }))
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	if len(ran) != 0 {
+		t.Fatalf("hooks ran before Close: %v", ran)
+	}
+	for range 2 {
+		if err := inst.Close(ctx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+	if len(ran) != 2 || ran[0] != 1 || ran[1] != 2 {
+		t.Fatalf("hooks ran %v, want [1 2]", ran)
+	}
+}

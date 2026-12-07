@@ -655,7 +655,7 @@ func threadNewIndirectHostFunc(
 		requireMayLeave(in, "thread.new-indirect")
 		t := requireActiveTask(in, "thread.new-indirect")
 		fi := api.DecodeU32(stack[0])
-		c := stack[1]
+		c := uint64(api.DecodeU32(stack[1]))
 		target := wm.LookupFunction(table, typeID, fi) // call_indirect semantics == trap_if(f.t != ft)
 		th := &guestThread{t: t, in: in, ctx: ctx, fn: target, arg: c}
 		th.parked, th.parkReady = true, nil // SUSPENDED (:2699 assert(new_thread.suspended()))

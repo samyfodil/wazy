@@ -217,12 +217,29 @@ func (w *StreamWriter) copying() bool { return w.state == copyCopying || w.state
 // stream builtin -- so it counts as a host call while it runs: it may write,
 // read, close, or resolve an AsyncCall. So does every host end's callback.
 func (w *StreamWriter) Write(vals []abi.Value, onDone func(res CopyResult, n uint32)) {
-	w.in.requireSchedulable("StreamWriter.Write")
+	w.write("Write", newHostReadBuffer(vals), onDone)
+}
+
+// WriteBytes is Write for a stream<u8>: it offers p, which the stream holds
+// until onDone fires, and a guest's read takes the bytes in one copy.
+func (w *StreamWriter) WriteBytes(p []byte, onDone func(res CopyResult, n uint32)) {
+	requireBytes(w.shared, "StreamWriter.WriteBytes")
+	w.write("WriteBytes", &hostBytes{p: p}, onDone)
+}
+
+// requireBytes panics unless s is a stream<u8>.
+func requireBytes(s *sharedStream, op string) {
+	if p, ok := s.elem.(binary.PrimitiveDesc); !ok || p.Prim != "u8" {
+		panic(fmt.Errorf("component/instance: %s on a stream whose element is not u8", op))
+	}
+}
+
+func (w *StreamWriter) write(op string, buf copyBuffer, onDone func(res CopyResult, n uint32)) {
+	w.in.requireSchedulable("StreamWriter." + op)
 	defer w.in.settle()
 	if w.state != copyIdle {
-		panic(fmt.Errorf("component/instance: StreamWriter.Write called while a previous Write is still pending"))
+		panic(fmt.Errorf("component/instance: StreamWriter.%s called while a previous Write is still pending", op))
 	}
-	buf := newHostReadBuffer(vals)
 	w.state = copyCopying
 	fire := func(res copyResult) {
 		w.state = copyIdle
@@ -245,7 +262,7 @@ func (w *StreamWriter) Write(vals []abi.Value, onDone func(res CopyResult, n uin
 	}
 	err := w.shared.write(nil, buf, onCopy, fire)
 	if err != nil {
-		panic(fmt.Errorf("component/instance: StreamWriter.Write: %w", err))
+		panic(fmt.Errorf("component/instance: StreamWriter.%s: %w", op, err))
 	}
 }
 
@@ -279,12 +296,25 @@ func (r *StreamReader) copying() bool { return r.state == copyCopying || r.state
 
 // Read requests up to n elements. Same one-shot/park contract as Write.
 func (r *StreamReader) Read(n uint32, onDone func(res CopyResult, vals []abi.Value)) {
-	r.in.requireSchedulable("StreamReader.Read")
+	buf := newHostWriteBuffer(n)
+	r.read("Read", buf, func(res CopyResult) { onDone(res, buf.vals) })
+}
+
+// ReadBytes is Read for a stream<u8>: it takes up to len(p) bytes into p,
+// which the stream holds until onDone fires with how many it took. A guest's
+// write gives the bytes in one copy.
+func (r *StreamReader) ReadBytes(p []byte, onDone func(res CopyResult, n uint32)) {
+	requireBytes(r.shared, "StreamReader.ReadBytes")
+	buf := &hostBytes{p: p}
+	r.read("ReadBytes", buf, func(res CopyResult) { onDone(res, buf.progress) })
+}
+
+func (r *StreamReader) read(op string, buf copyBuffer, onDone func(res CopyResult)) {
+	r.in.requireSchedulable("StreamReader." + op)
 	defer r.in.settle()
 	if r.state != copyIdle {
-		panic(fmt.Errorf("component/instance: StreamReader.Read called while a previous Read is still pending"))
+		panic(fmt.Errorf("component/instance: StreamReader.%s called while a previous Read is still pending", op))
 	}
-	buf := newHostWriteBuffer(n)
 	r.state = copyCopying
 	fire := func(res copyResult) {
 		r.state = copyIdle
@@ -292,7 +322,7 @@ func (r *StreamReader) Read(n uint32, onDone func(res CopyResult, vals []abi.Val
 			r.state = copyDone
 		}
 		r.in.inHostCall++ // a host call: see Write
-		onDone(CopyResult(res), buf.vals)
+		onDone(CopyResult(res))
 		r.in.inHostCall--
 	}
 	// See StreamWriter.Write's onCopy doc: reclaim-then-fire inline is the
@@ -303,7 +333,7 @@ func (r *StreamReader) Read(n uint32, onDone func(res CopyResult, vals []abi.Val
 	}
 	err := r.shared.read(nil, buf, onCopy, fire)
 	if err != nil {
-		panic(fmt.Errorf("component/instance: StreamReader.Read: %w", err))
+		panic(fmt.Errorf("component/instance: StreamReader.%s: %w", op, err))
 	}
 }
 
