@@ -367,6 +367,7 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		for _, hook := range cfg.instanceHooks {
 			hook(in)
 		}
+		in.closeHooks = cfg.closeHooks
 	}
 	// Host-provided resources: the embedder's Go destructor runs when the guest
 	// drops an own<R> of a host resource. Run from a guest's resource.drop, it

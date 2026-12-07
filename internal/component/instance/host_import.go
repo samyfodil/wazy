@@ -47,6 +47,9 @@ type config struct {
 	// before any guest code runs.
 	instanceHooks []func(*Instance)
 
+	// closeHooks run once, when the Instance closes.
+	closeHooks []func()
+
 	// resourceTags maps (imported interface, exported resource name) --
 	// e.g. ("wasi:filesystem/types@0.2.3", "descriptor") -- to the
 	// ResourceType tag an Option's own<T>/borrow<T> declarations (WithImport/

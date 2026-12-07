@@ -75,6 +75,14 @@ func WithHostState(key, value any) Option {
 	return instance.WithHostState(key, value)
 }
 
+// WithCloseHook registers fn to run once, when the Instance built with this
+// option closes, after its guest is stopped and before its modules close: how
+// a host releases what it holds for the instance -- sockets, connections --
+// that the guest never dropped.
+func WithCloseHook(fn func()) Option {
+	return instance.WithCloseHook(fn)
+}
+
 // WithInstanceOptions calls fn on each Instantiate given this option and
 // applies the options it returns: how a host keeps state of each instance's
 // own -- with WithInstanceHook among them to learn that instance -- when one

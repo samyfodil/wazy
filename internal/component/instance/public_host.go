@@ -93,6 +93,16 @@ func WithInstanceHook(fn func(*Instance)) Option {
 	}
 }
 
+// WithCloseHook registers fn to run once, when the Instance built with this
+// option closes, after its guest is stopped and before its modules close: how
+// a host releases what it holds for the instance -- sockets, connections --
+// that the guest never dropped.
+func WithCloseHook(fn func()) Option {
+	return func(c *config) {
+		c.closeHooks = append(c.closeHooks, fn)
+	}
+}
+
 // WithInstanceOptions calls fn on each Instantiate given this option and
 // applies the options it returns: how a host keeps state of each instance's
 // own -- with WithInstanceHook among them to learn that instance -- when one

@@ -224,6 +224,9 @@ type Instance struct {
 	// modules and synthetic host modules), closed in reverse order by Close.
 	closers []api.Module
 
+	// closeHooks are WithCloseHook's, run once by Close.
+	closeHooks []func()
+
 	// subInstances are recursively-instantiated nested component instances
 	// (comp.Instances) whose exports this component links to or re-exports --
 	// the fused-adapter / nested-composition shape. They own their own core
@@ -2618,6 +2621,11 @@ func (in *Instance) Close(ctx context.Context) error {
 	}
 	if reproAssertThreads {
 		in.assertThreadsQuiescent("Close/after-reap")
+	}
+	hooks := in.closeHooks
+	in.closeHooks = nil
+	for _, hook := range hooks {
+		hook()
 	}
 	var firstErr error
 	for i := len(in.closers) - 1; i >= 0; i-- {
