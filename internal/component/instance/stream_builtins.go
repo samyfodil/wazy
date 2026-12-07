@@ -452,7 +452,7 @@ func streamCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 		// (the calling module genuinely has none, or this canon carries no
 		// memory opt and the runtime caller supplied none).
 		realloc := rc.get(ctx, m)
-		realloc.Encoding, realloc.MayLeave = enc, &in.mayLeave
+		realloc.Encoding, realloc.Scope = enc, in
 
 		buf, err := newGuestBuffer(in, m, realloc, in.resolve, elemDesc, elemSz, align, numeric, ptr, n)
 		if err != nil {
@@ -595,7 +595,7 @@ func futureCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 		// (the calling module genuinely has none, or this canon carries no
 		// memory opt and the runtime caller supplied none).
 		realloc := rc.get(ctx, m)
-		realloc.Encoding, realloc.MayLeave = enc, &in.mayLeave
+		realloc.Encoding, realloc.Scope = enc, in
 
 		buf, err := newGuestBuffer(in, m, realloc, in.resolve, elemDesc, elemSz, align, numeric, ptr, 1)
 		if err != nil {

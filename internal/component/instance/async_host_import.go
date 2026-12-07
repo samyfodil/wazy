@@ -342,7 +342,7 @@ func (st *subtask) applyResolve(vals []abi.Value) error {
 			realloc = reallocOfFunc(st.resolveCtx, cfg.reallocOverride, st.memMod)
 		}
 		realloc.Encoding = cfg.enc
-		realloc.MayLeave = &cfg.in.mayLeave
+		realloc.Scope = cfg.in
 	}
 	// The refreshed view Store returns is dropped: this is the only store on
 	// this path and nothing writes through mem afterwards. (mem itself is

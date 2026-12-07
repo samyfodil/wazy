@@ -949,7 +949,7 @@ func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, reso
 		}
 		realloc.Encoding = hi.enc
 		if in != nil {
-			realloc.MayLeave = &in.mayLeave
+			realloc.Scope = in
 		}
 		if err := lowerHostResultsPlanned(ctx, resultPlan, results, stack, memMod, resources, outPtrIdx, realloc); err != nil {
 			panic(fmt.Errorf("component/instance: host import %q %q: %w", iface, funcName, err))
@@ -1471,9 +1471,9 @@ func lowerHostResultsPlanned(ctx context.Context, plan hostResultPlan, results [
 		return fmt.Errorf("result: %w", err)
 	}
 	if realloc.Call == nil {
-		enc, mayLeave := realloc.Encoding, realloc.MayLeave
+		enc, scope := realloc.Encoding, realloc.Scope
 		realloc = reallocOf(ctx, mod)
-		realloc.Encoding, realloc.MayLeave = enc, mayLeave
+		realloc.Encoding, realloc.Scope = enc, scope
 	}
 
 	if outPtrIdx >= 0 {

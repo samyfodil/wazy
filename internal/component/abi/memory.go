@@ -54,10 +54,17 @@ type Realloc struct {
 	Mem  func() []byte
 	// Encoding is the string-encoding a string is lowered in.
 	Encoding Encoding
-	// MayLeave, when set, is the realloc's instance's may_leave flag, which
-	// is false while realloc runs, as LiftLowerContext.reallocate has it: an
-	// import, or a built-in that checks may_leave, traps.
-	MayLeave *bool
+	// Scope, when set, is the realloc's instance, which runs it as
+	// LiftLowerContext.reallocate does: as a new synchronous task, with
+	// may_leave false (an import, or a built-in that checks may_leave,
+	// traps) and context slots of its own rather than its caller's.
+	Scope ReallocScope
+}
+
+// ReallocScope brackets one call of a realloc.
+type ReallocScope interface {
+	BeginRealloc()
+	EndRealloc()
 }
 
 // Grow performs one allocation, threading Ctx into the cached Call.
@@ -68,12 +75,12 @@ func (r Realloc) Grow(origPtr, origSize, align, newSize uint32) (uint32, error) 
 	if r.Call == nil {
 		return 0, fmt.Errorf("component/abi: memory allocation requires a \"cabi_realloc\" export on the core module, which is not present")
 	}
-	if r.MayLeave == nil {
+	if r.Scope == nil {
 		return r.Call(r.Ctx, origPtr, origSize, align, newSize)
 	}
-	*r.MayLeave = false
+	r.Scope.BeginRealloc()
 	ptr, err := r.Call(r.Ctx, origPtr, origSize, align, newSize)
-	*r.MayLeave = true
+	r.Scope.EndRealloc()
 	return ptr, err
 }
 

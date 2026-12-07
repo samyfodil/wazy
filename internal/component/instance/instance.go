@@ -377,6 +377,14 @@ type Instance struct {
 	mayEnter bool
 	mayLeave bool
 
+	// reallocTask is the task a realloc runs as, and reallocCaller the
+	// task and thread it interrupts: see BeginRealloc.
+	reallocTask   task
+	reallocCaller struct {
+		task   *task
+		thread *guestThread
+	}
+
 	// mayBlockSync is set at graph-bind time when this instance's core
 	// module(s) can reach a MID-CORE-CALL blocking site from a callback
 	// task: a SYNC (no async opt) stream/future copy canon, or a sync
@@ -2705,7 +2713,7 @@ func reallocOf(ctx context.Context, mod api.Module) abi.Realloc {
 // allocation on the hot lowering path. A nil be.reallocCall (module exports no
 // cabi_realloc) makes Realloc.grow fail loud, matching reallocOf.
 func cachedReallocOf(ctx context.Context, in *Instance, be *boundExport) abi.Realloc {
-	return abi.Realloc{Ctx: ctx, Call: be.reallocCall, Mem: be.memFn, Encoding: be.enc, MayLeave: &in.mayLeave}
+	return abi.Realloc{Ctx: ctx, Call: be.reallocCall, Mem: be.memFn, Encoding: be.enc, Scope: in}
 }
 
 // coreReallocCall wraps an already-resolved cabi_realloc api.Function as the
@@ -2732,6 +2740,25 @@ func coreReallocCall(fn api.Function) func(context.Context, uint32, uint32, uint
 		}
 		return uint32(buf[0]), nil
 	}
+}
+
+// BeginRealloc and EndRealloc bracket a call to one of in's reallocs, which
+// LiftLowerContext.reallocate makes as a new synchronous task: may_leave is
+// false while it runs, and context.get/set reach slots of its own, zeroed,
+// not those of the task it interrupts. wasi-libc keeps a task's stack pointer
+// in slot 0 and asserts a realloc starts with none, then leaves it null. A
+// realloc can call nothing that reallocates, so these never nest.
+func (in *Instance) BeginRealloc() {
+	in.reallocCaller.task, in.reallocCaller.thread = in.activeTask, in.activeThread
+	in.reallocTask.ctxStorage = [2]uint64{}
+	in.activeTask, in.activeThread = &in.reallocTask, nil
+	in.mayLeave = false
+}
+
+func (in *Instance) EndRealloc() {
+	in.activeTask, in.activeThread = in.reallocCaller.task, in.reallocCaller.thread
+	in.reallocCaller.task, in.reallocCaller.thread = nil, nil
+	in.mayLeave = true
 }
 
 // reallocCall is the ctx-free realloc closure an abi.Realloc holds.

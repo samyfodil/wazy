@@ -401,3 +401,21 @@ func TestEnterRunLeaveRun_ClearsState(t *testing.T) {
 		t.Fatalf("leaveRun left activeTask=%v exclusiveHeld=%v mayEnter=%v, want (nil, false, true)", in.activeTask, in.exclusiveHeld, in.mayEnter)
 	}
 }
+
+// A realloc runs as a task of its own: context slots zeroed, no thread, may
+// leave false; the task it interrupted is current again after.
+func TestBeginEndRealloc(t *testing.T) {
+	caller, thread := &task{}, &guestThread{}
+	caller.ctxStorage[0] = 0xfa180
+	in := &Instance{mayLeave: true, activeTask: caller, activeThread: thread}
+	in.reallocTask.ctxStorage[0] = 7 // left by a previous realloc
+	in.BeginRealloc()
+	if in.activeTask == caller || in.activeTask.ctxStorage != [2]uint64{} || in.activeThread != nil || in.mayLeave {
+		t.Fatalf("during realloc: task %p ctx %v thread %p mayLeave %v", in.activeTask, in.activeTask.ctxStorage, in.activeThread, in.mayLeave)
+	}
+	in.activeTask.ctxStorage[0] = 0x10e770
+	in.EndRealloc()
+	if in.activeTask != caller || in.activeThread != thread || !in.mayLeave || caller.ctxStorage[0] != 0xfa180 {
+		t.Fatalf("after realloc: task %p thread %p mayLeave %v caller ctx %#x", in.activeTask, in.activeThread, in.mayLeave, caller.ctxStorage[0])
+	}
+}
