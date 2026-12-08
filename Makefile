@@ -736,6 +736,22 @@ fuzz:
 	@cd internal/integration_test/fuzz && cargo fuzz run memory_no_diff $(fuzz_default_flags) -max_total_time=$(fuzz_timeout_seconds)
 	@cd internal/integration_test/fuzz && cargo fuzz run validation $(fuzz_default_flags) -max_total_time=$(fuzz_timeout_seconds)
 
+# unkernel (https://github.com/pithings/unkernel), Linux compiled to WebAssembly, for examples/unkernel:
+# its npm package, checked against the integrity npm publishes for it (npm view unkernel@<version>
+# dist.integrity).
+unkernel_version := 0.3.0-261202-b033dc7
+unkernel_integrity := sha512-j09cYr6iNkv9sNRKbfXKmZx1JFe2E8VY4rOPB8pMw1zOg/vAIl6Mm51CRRfqr+xyhFYkZ8x6CuEvJQmzO9kfaw==
+
+.PHONY: build.unkernel
+build.unkernel:
+	@mkdir -p build/unkernel examples/unkernel/testdata
+	@curl -fsSL --retry 5 --retry-all-errors -o build/unkernel/unkernel.tgz \
+		https://registry.npmjs.org/unkernel/-/unkernel-$(unkernel_version).tgz
+	@test "sha512-$$(openssl dgst -sha512 -binary build/unkernel/unkernel.tgz | openssl base64 -A)" = "$(unkernel_integrity)" \
+		|| (echo "unkernel-$(unkernel_version).tgz is not the package npm published"; exit 1)
+	@tar -xzf build/unkernel/unkernel.tgz -C build/unkernel package/dist/unkernel.wasm
+	@cp build/unkernel/package/dist/unkernel.wasm examples/unkernel/testdata/
+
 libsodium:
 	mkdir -p ./internal/integration_test/libsodium/testdata && cd ./internal/integration_test/libsodium/testdata && \
 		curl -fsSL --retry 5 --retry-all-errors $(if $(GITHUB_TOKEN),-H "Authorization: Bearer $(GITHUB_TOKEN)") \
