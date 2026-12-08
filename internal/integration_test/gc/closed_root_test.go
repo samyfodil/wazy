@@ -68,11 +68,12 @@ func TestCollectorScansAClosedModule(t *testing.T) {
 		require.True(t, churner.(*wasm.ModuleInstance).GCLiveObjects() < churn/2, "nothing was collected")
 
 		close(release)
+		// The call ends with the module's exit error, since it closed meanwhile, but only after reporting.
+		err = <-done
 		select {
 		case got := <-reported:
 			require.Equal(t, uint32(7), got)
-			<-done
-		case err := <-done:
+		default:
 			t.Fatalf("the call ended without reading the struct back: %v", err)
 		}
 	})

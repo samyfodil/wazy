@@ -9,6 +9,7 @@ import (
 	"weak"
 
 	"github.com/samyfodil/wazy/api"
+	"github.com/samyfodil/wazy/internal/platform"
 	"github.com/samyfodil/wazy/internal/testing/binaryencoding"
 	"github.com/samyfodil/wazy/internal/testing/require"
 	"github.com/samyfodil/wazy/internal/wasm"
@@ -282,7 +283,9 @@ func TestReclaimKeepsAModuleASnapshotIsIn(t *testing.T) {
 		{"returned frame", snapshottingModule, false},
 	} {
 		for _, rt := range refGroupRuntimes() {
-			if rt.name == "interpreter" && !shape.interpreter {
+			// Without a compiler, the compiler's runtime is the interpreter.
+			interpreted := rt.name == "interpreter" || !platform.CompilerSupported()
+			if interpreted && !shape.interpreter {
 				continue
 			}
 			t.Run(shape.name+"/"+rt.name, func(t *testing.T) {
