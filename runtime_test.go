@@ -17,6 +17,7 @@ import (
 	"github.com/samyfodil/wazy/internal/testing/binaryencoding"
 	"github.com/samyfodil/wazy/internal/testing/require"
 	"github.com/samyfodil/wazy/internal/wasm"
+	"github.com/samyfodil/wazy/internal/wasmruntime"
 	"github.com/samyfodil/wazy/sys"
 )
 
@@ -1014,17 +1015,10 @@ func TestNewRuntime_concurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// TestTableImporter_PinnedAfterClose locks in why a module that imported a
-// table is kept in the table owner's TableInstance.involvingModuleInstances
-// forever, even after it closes: the table can still hold a funcref into the
-// closed module, and that reference is a raw address the GC cannot see. Drop
-// the entry and the closed module's ModuleInstance -- and with it its
-// moduleEngine, its opaque and its executable pages -- becomes collectable
-// while the table still points into them, so the call_indirect below jumps
-// into unmapped memory. That is a hard crash, not a test failure, so anyone
-// "fixing" the retention as a leak has to make the drop conditional on the
-// table provably holding no reference into the module.
-func TestTableImporter_PinnedAfterClose(t *testing.T) {
+// TestTableImporter_TrapsAfterClose: a table can still hold a funcref into a closed module, a raw address the
+// GC cannot see. The close revoked it, so however many collections run, a call_indirect through it traps
+// rather than jumping into code that may be unmapped.
+func TestTableImporter_TrapsAfterClose(t *testing.T) {
 	// owner exports table "t" and calls through it; importer writes its own
 	// $f (returning 42) into slot 0 with an active element segment.
 	const (
@@ -1044,8 +1038,7 @@ func TestTableImporter_PinnedAfterClose(t *testing.T) {
 	owner, err := r.InstantiateWithConfig(ctx, decode(ownerHex), NewModuleConfig().WithName("A"))
 	require.NoError(t, err)
 	// Instantiate, not InstantiateModule: this owns its CompiledModule, so Close
-	// also releases the compiled artifact's reference. Only the table's hold on
-	// the ModuleInstance keeps the code mapped afterwards.
+	// also releases the compiled artifact's reference.
 	importer, err := r.Instantiate(ctx, decode(importerHex))
 	require.NoError(t, err)
 	require.NoError(t, importer.Close(ctx))
@@ -1053,7 +1046,6 @@ func TestTableImporter_PinnedAfterClose(t *testing.T) {
 		goruntime.GC()
 	}
 
-	res, err := owner.ExportedFunction("call").Call(ctx, 0)
-	require.NoError(t, err)
-	require.Equal(t, uint64(42), res[0])
+	_, err = owner.ExportedFunction("call").Call(ctx, 0)
+	require.ErrorIs(t, err, wasmruntime.ErrRuntimeCallClosedModule)
 }

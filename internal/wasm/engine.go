@@ -111,4 +111,17 @@ type ModuleEngine interface {
 
 	// MemoryGrown notifies the engine that the memory at the given Index has grown.
 	MemoryGrown(index Index)
+
+	// Revoke is called when the module closes: a call through a reference to any of its functions, one made
+	// before or after, traps from then on. A call already running, and a call through an import of one of
+	// its functions, are unaffected.
+	Revoke()
+
+	// Bury is called when a reclaim drops the closed module from its ref group, after no frame of its code
+	// was found. It returns what references to the module's functions point at, which the group keeps.
+	Bury() any
+
+	// CodeOwner returns what CodeRoots.ScanCodeRoots names when it finds this module's code on a stack, or nil
+	// if the engine cannot find its frames, which keeps the module from ever being dropped.
+	CodeOwner() any
 }

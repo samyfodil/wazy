@@ -49,6 +49,9 @@ const (
 	// ref.cast, and the subtype-aware call_indirect check. Which one is meant is the trampoline's mode
 	// operand; see gcCheckMode.
 	ExitCodeGCCheck
+	// ExitCodeCallClosedModule is how a call through a reference to a function of a closed module ends: its
+	// functionInstance's executable is the trampoline that exits with it. See moduleEngine.Revoke.
+	ExitCodeCallClosedModule
 	exitCodeMax
 )
 
@@ -122,6 +125,8 @@ func (e ExitCode) String() string {
 		return "null_reference"
 	case ExitCodeGCCheck:
 		return "gc_check"
+	case ExitCodeCallClosedModule:
+		return "call_closed_module"
 	}
 	panic("TODO")
 }

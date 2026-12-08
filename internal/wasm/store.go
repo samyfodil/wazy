@@ -7,6 +7,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/samyfodil/wazy/api"
 	"github.com/samyfodil/wazy/internal/expctxkeys"
@@ -95,6 +96,11 @@ type (
 
 		// gc is the stop-the-world handshake that reclaims what GC hands out. See gcController.
 		gc gcController
+		// reclaim drops the zombies of the store's ref groups; see reclaim.go.
+		reclaim reclaimer
+		// closedRoots are closed modules that hold references, for as long as they live: a frame of one may still
+		// be running and read its globals and tables, so the collector scans them too. Guarded by mux.
+		closedRoots []weak.Pointer[ModuleInstance]
 
 		// functionMaxTypes represents the limit on the number of function types in a store.
 		// Note: this is fixed to 2^27 but have this a field for testability.
@@ -133,6 +139,16 @@ type (
 		// for instantiate to join. See refGroup.
 		refGroup *refGroup
 		refLinks []*ModuleInstance
+		// groupHeld are the memories m holds for its group; see holdForGroup. leftRefGroup is set, under
+		// refGroupMu, when m closed or failed to instantiate in a group, and revoked when it closed: it is a
+		// zombie until a reclaim drops it.
+		groupHeld             []*MemoryInstance
+		leftRefGroup, revoked bool
+
+		// Tracked reports whether calls into this module register with the store's collector, so that a
+		// reclaim can see their frames: it imports or exports something that carries references, or imports a
+		// function from a module that is Tracked. See reclaim.go.
+		Tracked bool
 
 		// slotMux guards the CallSlots this module hands its callEngines: how many registered their own,
 		// and the chunk the rest come from. See CallSlotFor.
@@ -513,7 +529,7 @@ func (s *Store) instantiate(
 		joined := m // a failing return sets m to nil
 		defer func() {
 			if err != nil {
-				joined.leaveRefGroup()
+				joined.leaveRefGroup(false)
 			}
 		}()
 		if err = m.joinRefLinks(); err != nil {
@@ -521,14 +537,6 @@ func (s *Store) instantiate(
 		}
 	}
 	m.Exports = module.Exports
-	// ExportSection, not the Exports map: same entries, but a linear scan of a slice
-	// rather than a hashed bucket walk per instantiate.
-	for i := range module.ExportSection {
-		if exp := &module.ExportSection[i]; exp.Type == ExternTypeTable {
-			t := m.Tables[exp.Index]
-			t.involvingModuleInstances = append(t.involvingModuleInstances, m)
-		}
-	}
 
 	// As of reference types proposal, data segment validation must happen after instantiation,
 	// and the side effect must persist even if there's out of bounds error after instantiation.
@@ -554,6 +562,9 @@ func (s *Store) instantiate(
 		return nil, err
 	}
 
+	if !m.Tracked {
+		m.Tracked = m.exportsCarryReferences(module)
+	}
 	m.Engine.DoneInstantiation()
 
 	// Execute the start function.
@@ -679,12 +690,6 @@ func (m *ModuleInstance) resolveImports(ctx context.Context, module *Module) (er
 					}
 				}
 				m.Tables[i.IndexPerType] = importedTable
-				importedTable.involvingModuleInstancesMutex.Lock()
-				if len(importedTable.involvingModuleInstances) == 0 {
-					panic("BUG: involvingModuleInstances must not be nil when it's imported")
-				}
-				importedTable.involvingModuleInstances = append(importedTable.involvingModuleInstances, m)
-				importedTable.involvingModuleInstancesMutex.Unlock()
 			case ExternTypeMemory:
 				expected := i.DescMem
 				importedMemory := importedModule.Memories[imported.Index]
@@ -773,7 +778,11 @@ func (m *ModuleInstance) resolveImports(ctx context.Context, module *Module) (er
 				if src := importedModule.Source; src == nil || !src.IsHostModule {
 					m.refLinks = append(m.refLinks, importedModule)
 				}
+				m.Tracked = true
 				break
+			}
+			if i.Type == ExternTypeFunc && importedModule.Tracked {
+				m.Tracked = true
 			}
 		}
 	}

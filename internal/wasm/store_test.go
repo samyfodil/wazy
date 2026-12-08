@@ -486,6 +486,12 @@ func (e *mockModuleEngine) OwnsGlobals() bool { return false }
 func (e *mockModuleEngine) TypeIDOfReference(Reference) FunctionTypeID { panic("BUG") }
 
 // MemoryGrown implements the same method as documented on wasm.ModuleEngine.
+func (e *mockModuleEngine) Revoke() {}
+
+func (e *mockModuleEngine) Bury() any { return nil }
+
+func (e *mockModuleEngine) CodeOwner() any { return nil }
+
 func (e *mockModuleEngine) MemoryGrown(index Index) {
 	e.memoryGrown++
 	e.grownIndexes = append(e.grownIndexes, index)
@@ -941,7 +947,7 @@ func Test_resolveImports(t *testing.T) {
 	t.Run("table index type mismatch", func(t *testing.T) {
 		s := newStore()
 		s.nameToModule[moduleName] = &ModuleInstance{
-			Tables:     []*TableInstance{{Type: RefTypeFuncref, involvingModuleInstances: []*ModuleInstance{{}}}},
+			Tables:     []*TableInstance{{Type: RefTypeFuncref}},
 			Exports:    map[string]*Export{name: {Type: ExternTypeTable}},
 			ModuleName: moduleName,
 		}

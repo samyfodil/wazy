@@ -372,3 +372,43 @@ func Test_newAlignedOpaque(t *testing.T) {
 		require.Equal(t, 0, int(uintptr(unsafe.Pointer(&buf[0]))&15))
 	}
 }
+
+// TestModuleEngine_revokesFallbackFuncrefs covers the funcrefs of indexes the dense table has no slot for:
+// one made before the module closed is revoked with it, and one made after is revoked from the start, and,
+// once the module is buried, joins its tombstone rather than the list.
+func TestModuleEngine_revokesFallbackFuncrefs(t *testing.T) {
+	var opaque byte
+	m := &moduleEngine{
+		opaquePtr: &opaque,
+		parent: &compiledModule{
+			executables:     &executables{executable: make([]byte, 64)},
+			functionOffsets: []int{0, 16, 32},
+			module:          &wasm.Module{},
+		},
+		module: &wasm.ModuleInstance{
+			TypeIDs: []wasm.FunctionTypeID{7},
+			Source:  &wasm.Module{FunctionSection: []wasm.Index{0, 0, 0}},
+		},
+		closedModuleAddress: new(byte),
+	}
+	fi := func(ref wasm.Reference) *functionInstance {
+		return nativeapi.PtrFromUintptr[functionInstance](uintptr(ref))
+	}
+
+	before := m.localFuncref(0)
+	require.False(t, m.isRevoked(fi(before)))
+	m.Revoke()
+	require.True(t, m.isRevoked(fi(before)))
+	require.Equal(t, before, m.localFuncref(0), "one index keeps one reference")
+
+	after := m.localFuncref(1)
+	require.True(t, m.isRevoked(fi(after)))
+	require.Equal(t, wasm.FunctionTypeID(7), fi(after).typeID)
+	require.Equal(t, after, m.localFuncref(1))
+
+	tomb := m.Bury().(*tombstone)
+	buried := m.localFuncref(2)
+	require.True(t, m.isRevoked(fi(buried)))
+	require.Equal(t, 1, len(tomb.late))
+	require.Equal(t, buried, wasm.Reference(uintptr(unsafe.Pointer(&tomb.late[0].fi))))
+}

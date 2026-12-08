@@ -97,9 +97,8 @@ type (
 		execCtxPtr        uintptr
 		numberOfResults   int
 		stackIteratorImpl stackIterator
-		// gcExec is this call's registration with the store's collector, nil unless the collector is on (see
-		// wasm.CollectorEnabled). The first call allocates it and later ones re-register the same one, so a
-		// call does not allocate.
+		// gcExec is this call engine's registration with the store's collector, nil unless its module's calls
+		// register (moduleEngine.gcEnabled). Every call re-registers the same one, so a call does not allocate.
 		//
 		// Nothing else about the collector lives here: this struct is allocated per call and sits just under
 		// a Go size class boundary, so every field added to it costs a whole class, and a pointer field also
@@ -114,9 +113,6 @@ type (
 	executionContext struct {
 		// exitCode holds the nativeapi.ExitCode describing the state of the function execution.
 		exitCode nativeapi.ExitCode
-		// gcPause is non-zero while a collection is waiting for this call to park. It lives in the padding
-		// after exitCode, so it costs nothing. See ExecutionContextOffsetGCPause.
-		gcPause uint32
 		// callerModuleContextPtr holds the moduleContextOpaque for Go function calls.
 		callerModuleContextPtr *byte
 		// originalFramePointer holds the original frame pointer of the caller of the assembly function.
@@ -304,28 +300,13 @@ func (c *callEngine) prepareStack(eng *engine) (stackBoxed *[]byte) {
 	return
 }
 
-// registerGC makes this call visible to the collector, which may then stop it and scan its stack. Only ever
-// called once this callEngine's stack is one it owns. It runs on every call, so it stays small enough to
-// inline into callWithStack, where a runtime without the collector pays only the flag check; the rest is in
-// registerGCSlow.
+// registerGC readies this call for the collector, which may stop it and scan its stack once the call activates
+// (beside CallSlot.Enter). Only ever called once this callEngine's stack is one it owns. It runs on every call,
+// so it stays small enough to inline into callWithStack, where a runtime without the collector pays only the
+// nil check: gcExec is taken when the callEngine is built (moduleEngine.NewFunction).
 func (c *callEngine) registerGC(paramResultStack []uint64) {
-	if c.parent.gcEnabled {
-		c.registerGCSlow(paramResultStack)
-	}
-}
-
-func (c *callEngine) registerGCSlow(paramResultStack []uint64) {
-	if c.gcExec == nil {
-		c.gcExec = new(wasm.GCExecution)
-	}
-	c.parent.module.RegisterGCExecutionInto(c.gcExec, c, &c.execCtx.gcPause, paramResultStack)
-}
-
-// unregisterGC undoes registerGC. gcExec is kept for the next call, and Unregister is a no-op on one that is
-// not registered, so the check below is only to skip the call where there is no collector.
-func (c *callEngine) unregisterGC() {
 	if c.gcExec != nil {
-		c.gcExec.Unregister()
+		c.gcExec.Prepare(c, paramResultStack)
 	}
 }
 
@@ -458,7 +439,7 @@ func (c *callEngine) yieldToGo(ctx context.Context, m *wasm.ModuleInstance) {
 //
 //go:nosplit
 func (c *callEngine) parkIfPaused() {
-	if c.gcExec != nil && atomic.LoadUint32(&c.execCtx.gcPause) != 0 {
+	if c.gcExec.PauseRequested() {
 		c.park()
 	}
 }
@@ -590,7 +571,9 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 		c.registerGC(paramResultStack)
 		defer func() {
 			c.inFlight = false
-			c.unregisterGC()
+			if e := c.gcExec; e != nil {
+				e.Unregister()
+			}
 			nativeapi.CheckStackGuardPage(c.stack)
 		}()
 	} else {
@@ -626,7 +609,9 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			// next. Doing it here rather than in a defer of its own also makes the ordering a property
 			// of the code instead of one of Go's defer order, and leaves the number of defers in this
 			// function where it was, which is what keeps them open-coded.
-			c.unregisterGC()
+			if e := c.gcExec; e != nil {
+				e.Unregister() // inlines here; a helper around it would not
+			}
 			if c.stackReleases == stackReleasesBeforeKeep && len(c.stack) == acquiredLen {
 				return // kept for this callEngine's next call; see stackReleases.
 			}
@@ -717,6 +702,10 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 	// the module was closed, so a concurrent close must not recycle the buffer
 	// until this call is done with it. See MemoryInstance.callers.
 	c.slot.Enter()
+	// Right after the slot's store, so the two share the fence a collection's handshake needs.
+	if c.gcExec != nil {
+		c.gcExec.Activate()
+	}
 	defer m.ExitCall(c.slot)
 
 	// Refuse a call that arrives after the module closed. Enter above is a
@@ -743,7 +732,7 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 	// code checks. It rings the last call's goroutine, which the entrypoint, storing
 	// this goroutine's preemption word into execCtx.preemptWordAddress, makes right
 	// where it was not.
-	if c.gcExec != nil && atomic.LoadUint32(&c.execCtx.gcPause) != 0 {
+	if c.gcExec.PauseRequested() {
 		c.preempt()
 	}
 	entrypointAsm(c.preambleExecutable, c.executable, c.execCtxPtr, c.parent.opaquePtr, paramResultPtr, c.stackTop)
@@ -868,20 +857,21 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			listener := listeners[index]
 			hostModule := hostModuleFromOpaque(c.execCtx.goFunctionCallCalleeModuleContextOpaque)
 			def := hostModule.FunctionDefinition(wasm.Index(index))
-			listener.Before(ctx, callerModule, def, s, c.stackIterator(true))
-			// Call into the Go function. As above, this is a parking point.
+			// A listener can block like a host function, so the whole host call, listeners included, is a
+			// parking point.
 			c.gcExec.EnterGo()
+			listener.Before(ctx, callerModule, def, s, c.stackIterator(true))
 			var exn *wasm.Exception
 			if snapshotEnabled || c.eng.catches.Load() {
 				exn = callGoFunctionRecover(c, ctx, f, s)
 			} else {
 				f.Call(ctx, s)
 			}
-			c.gcExec.LeaveGo()
 			// Call Listener.After, unless the function threw.
 			if exn == nil {
 				listener.After(ctx, callerModule, def, s)
 			}
+			c.gcExec.LeaveGo()
 			c.afterHostCall(ctx)
 			// Back to the native code.
 			c.parkIfPaused()
@@ -924,20 +914,21 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			listener := listeners[index]
 			hostModule := hostModuleFromOpaque(c.execCtx.goFunctionCallCalleeModuleContextOpaque)
 			def := hostModule.FunctionDefinition(wasm.Index(index))
-			listener.Before(ctx, callerModule, def, s, c.stackIterator(true))
-			// Call into the Go function. As above, this is a parking point.
+			// A listener can block like a host function, so the whole host call, listeners included, is a
+			// parking point.
 			c.gcExec.EnterGo()
+			listener.Before(ctx, callerModule, def, s, c.stackIterator(true))
 			var exn *wasm.Exception
 			if snapshotEnabled || c.eng.catches.Load() {
 				exn = callGoModuleFunctionRecover(c, ctx, f, callerModule, s)
 			} else {
 				f.Call(ctx, callerModule, s)
 			}
-			c.gcExec.LeaveGo()
 			// Call Listener.After, unless the function threw.
 			if exn == nil {
 				listener.After(ctx, callerModule, def, s)
 			}
+			c.gcExec.LeaveGo()
 			c.afterHostCall(ctx)
 			// Back to the native code.
 			c.parkIfPaused()
@@ -953,7 +944,9 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			mod := c.callerModuleInstance()
 			listener := mod.Engine.(*moduleEngine).listeners[index]
 			def := mod.Source.FunctionDefinition(index + mod.Source.ImportFunctionCount)
+			c.gcExec.EnterGo()
 			listener.Before(ctx, mod, def, stack[1:], c.stackIterator(false))
+			c.gcExec.LeaveGo()
 			c.parkIfPaused()
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
@@ -963,7 +956,9 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			mod := c.callerModuleInstance()
 			listener := mod.Engine.(*moduleEngine).listeners[index]
 			def := mod.Source.FunctionDefinition(index + mod.Source.ImportFunctionCount)
+			c.gcExec.EnterGo()
 			listener.After(ctx, mod, def, stack[1:])
+			c.gcExec.LeaveGo()
 			c.parkIfPaused()
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
@@ -1064,6 +1059,8 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			panic(wasmruntime.ErrRuntimeInvalidTableAccess)
 		case nativeapi.ExitCodeIndirectCallNullPointer:
 			panic(wasmruntime.ErrRuntimeInvalidTableAccess)
+		case nativeapi.ExitCodeCallClosedModule:
+			panic(closedModuleError(c.parent.module))
 		case nativeapi.ExitCodeIndirectCallTypeMismatch:
 			panic(wasmruntime.ErrRuntimeIndirectCallTypeMismatch)
 		case nativeapi.ExitCodeIntegerOverflow:
@@ -1262,8 +1259,14 @@ func (c *callEngine) cloneStack(l uintptr) (newSP, newFP, newTop uintptr, newSta
 // cloneStackInto copies the live stack into newStack (already allocated, and at
 // least the current stack's used size) and returns the relocated SP/FP/top.
 func (c *callEngine) cloneStackInto(newStack []byte) (newSP, newFP, newTop uintptr) {
-	relSp := c.stackTop - uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall))
-	relFp := c.stackTop - c.execCtx.framePointerBeforeGoCall
+	return copyStackInto(c.stackTop, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall, newStack)
+}
+
+// copyStackInto copies the used part of a stack, from sp up to top, into newStack and returns sp, fp and top
+// relocated to it. The pointers the copy holds into itself are adjustClonedStack's to fix.
+func copyStackInto(top, sp, fp uintptr, newStack []byte) (newSP, newFP, newTop uintptr) {
+	relSp := top - sp
+	relFp := top - fp
 
 	// Copy the existing contents in the previous Go-allocated stack into the new
 	// one. The stack pointers are raw uintptr addresses, so we build the []byte
@@ -1272,7 +1275,7 @@ func (c *callEngine) cloneStackInto(newStack []byte) (newSP, newFP, newTop uintp
 	var prevStackAligned, newStackAligned []byte
 	{
 		sh := (*sliceHeader)(unsafe.Pointer(&prevStackAligned))
-		sh.Data = c.stackTop - relSp
+		sh.Data = sp
 		sh.Len = int(relSp)
 		sh.Cap = int(relSp)
 	}
@@ -1365,6 +1368,8 @@ type snapshot struct {
 	savedRegisters [savedRegistersLen][2]uint64
 	ret            []uint64
 	c              *callEngine
+	// roots is what a reclaim scans of this snapshot, for as long as it is reachable.
+	roots *wasm.CodeRootsHandle
 }
 
 // Snapshot implements the same method as documented on api.Snapshotter.
@@ -1373,7 +1378,7 @@ func (c *callEngine) Snapshot() api.Snapshot {
 	oldTop, oldSp := c.stackTop, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall))
 	newSP, newFP, newTop, newStack := c.cloneStack(uintptr(len(c.stack)) + 16)
 	adjustClonedStack(oldSp, oldTop, newSP, newFP, newTop)
-	return &snapshot{
+	s := &snapshot{
 		sp:             newSP,
 		fp:             newFP,
 		top:            newTop,
@@ -1382,6 +1387,10 @@ func (c *callEngine) Snapshot() api.Snapshot {
 		stack:          newStack,
 		c:              c,
 	}
+	// A restore resumes the frames the snapshot copied, so their code must outlive it like a live frame's.
+	s.roots = &wasm.CodeRootsHandle{Scan: s.scanSnapshotCode}
+	c.parent.module.TrackCodeRoots(s.roots)
+	return s
 }
 
 // Restore implements the same method as documented on api.Snapshot.
@@ -1391,17 +1400,29 @@ func (s *snapshot) Restore(ret []uint64) {
 }
 
 func (s *snapshot) doRestore() {
-	spp := *(**uint64)(unsafe.Pointer(&s.sp))
+	// This call is parked in Go, where a collection or reclaim may be scanning the stack descriptors
+	// changed below.
+	s.c.parent.module.ExcludeCollections(s.restoreLocked)
+}
+
+// restoreLocked resumes the call on a copy of the snapshot's stack: what runs after a restore writes to the
+// stack it runs on, and the snapshot must stay as it was to be restored again -- and must not reach the stack
+// pool, as the stack this call ends on does.
+func (s *snapshot) restoreLocked() {
+	stack := platform.MakeStack(len(s.stack))
+	sp, fp, top := copyStackInto(s.top, s.sp, s.fp, stack)
+	adjustClonedStack(s.sp, s.top, sp, fp, top)
+	spp := *(**uint64)(unsafe.Pointer(&sp))
 	view := goCallStackView(spp)
 	copy(view, s.ret)
 
 	c := s.c
-	c.stack = s.stack
-	c.stackTop = s.top
+	c.stack = stack
+	c.stackTop = top
 	ec := &c.execCtx
 	ec.stackBottomPtr = c.stackCheckLimitPtr(0)
 	ec.stackPointerBeforeGoCall = spp
-	ec.framePointerBeforeGoCall = s.fp
+	ec.framePointerBeforeGoCall = fp
 	ec.goCallReturnAddress = s.returnAddress
 	ec.savedRegisters = s.savedRegisters
 }
@@ -1451,6 +1472,63 @@ func callGoModuleFunctionRecover(c *callEngine, ctx context.Context, f api.GoMod
 	defer hostCallRecover(c, &exn)
 	f.Call(ctx, mod, stack)
 	return nil
+}
+
+// closedModuleError is what a call through a reference to a closed module's function ends with: the exit
+// error of the call's own module if that has closed too -- the reference may be to it, or the close may be
+// what stopped the call -- and otherwise the trap.
+func closedModuleError(m *wasm.ModuleInstance) error {
+	if err := m.FailIfClosed(); err != nil {
+		return err
+	}
+	return wasmruntime.ErrRuntimeCallClosedModule
+}
+
+// ScanCodeRoots implements wasm.CodeRoots. It visits the compiled module of every word that points into
+// compiled code: the whole stack buffer, as ScanGCRoots walks it (the return addresses of the frames on it,
+// and whatever else happens to look like one), the registers saved at the last exit, and the return
+// address of the Go call it is in. In a host function call the slots of the host's []uint64 are skipped:
+// they hold params and results, never a return address, and the host may be writing them.
+func (c *callEngine) ScanCodeRoots(visit func(owner any)) {
+	skipLo, skipHi := uintptr(0), uintptr(0)
+	switch c.execCtx.exitCode & nativeapi.ExitCodeMask {
+	case nativeapi.ExitCodeCallGoFunction, nativeapi.ExitCodeCallGoModuleFunction,
+		nativeapi.ExitCodeCallGoFunctionWithListener, nativeapi.ExitCodeCallGoModuleFunctionWithListener:
+		if view := goCallStackView(c.execCtx.stackPointerBeforeGoCall); len(view) > 0 {
+			skipLo = uintptr(unsafe.Pointer(&view[0]))
+			skipHi = skipLo + uintptr(len(view))*8
+		}
+	}
+	words := make([]uintptr, 0, 64)
+	if len(c.stack) > 0 {
+		bottom := uintptr(unsafe.Pointer(&c.stack[0]))
+		top := min(int(c.stackTop-bottom), len(c.stack))
+		for off := top - 8; off >= 0; off -= 8 {
+			if a := bottom + uintptr(off); a >= skipLo && a < skipHi {
+				continue
+			}
+			words = append(words, uintptr(binary.LittleEndian.Uint64(c.stack[off:])))
+		}
+	}
+	for i := range c.execCtx.savedRegisters {
+		words = append(words, uintptr(c.execCtx.savedRegisters[i][0]), uintptr(c.execCtx.savedRegisters[i][1]))
+	}
+	words = append(words, c.execCtx.yieldSavedLR, uintptr(unsafe.Pointer(c.execCtx.goCallReturnAddress)))
+	c.parent.parent.parent.visitCodeOwners(words, visit)
+}
+
+// scanSnapshotCode is ScanCodeRoots for a snapshot: the stack it copied and the registers and return
+// address it will restore.
+func (s *snapshot) scanSnapshotCode(visit func(owner any)) {
+	words := make([]uintptr, 0, len(s.stack)/8+2*int(savedRegistersLen)+1)
+	for off := 0; off+8 <= len(s.stack); off += 8 {
+		words = append(words, uintptr(binary.LittleEndian.Uint64(s.stack[off:])))
+	}
+	for i := range s.savedRegisters {
+		words = append(words, uintptr(s.savedRegisters[i][0]), uintptr(s.savedRegisters[i][1]))
+	}
+	words = append(words, uintptr(unsafe.Pointer(s.returnAddress)))
+	s.c.parent.parent.parent.visitCodeOwners(words, visit)
 }
 
 // ScanGCRoots implements wasm.GCRoots.

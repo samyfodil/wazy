@@ -114,7 +114,9 @@ type (
 		// control transfer; see (*callEngine).handleThrow.
 		throwTransferRegisterRestoreAddress *byte
 		// gcCheckAddress is the address of the GC runtime type check trampoline. See nativeapi.ExitCodeGCCheck.
-		gcCheckAddress      *byte
+		gcCheckAddress *byte
+		// closedModuleAddress is the trampoline a revoked function reference calls. See moduleEngine.Revoke.
+		closedModuleAddress *byte
 		listenerTrampolines listenerTrampolines
 	}
 
@@ -1150,9 +1152,24 @@ func (e *engine) compiledModuleOfAddr(addr uintptr) *compiledModule {
 	return e.codeRanges[i].cm.Value()
 }
 
+// visitCodeOwners calls visit with the compiled module whose code each of words points into, if any.
+func (e *engine) visitCodeOwners(words []uintptr, visit func(owner any)) {
+	e.mux.RLock()
+	defer e.mux.RUnlock()
+	for _, addr := range words {
+		i := sort.Search(len(e.codeRanges), func(i int) bool { return e.codeRanges[i].start > addr }) - 1
+		if i < 0 || addr >= e.codeRanges[i].end {
+			continue
+		}
+		if cm := e.codeRanges[i].cm.Value(); cm != nil {
+			visit(cm)
+		}
+	}
+}
+
 // NewModuleEngine implements wasm.Engine.
 func (e *engine) NewModuleEngine(m *wasm.Module, mi *wasm.ModuleInstance) (wasm.ModuleEngine, error) {
-	me := &moduleEngine{gcEnabled: e.collectorEnabled()}
+	me := &moduleEngine{gcEnabled: e.collectorEnabled(), closedModuleAddress: e.sharedFunctions.closedModuleAddress}
 
 	// Note: imported functions are resolved in moduleEngine.ResolveImportedFunction.
 	me.importedFunctions = make([]importedFunction, m.ImportFunctionCount)
@@ -1189,7 +1206,7 @@ func (e *engine) compileSharedFunctions() {
 	defer releaseCompileUnit(unit)
 	machine, be := unit.machine, unit.be
 
-	var sizes [14]int
+	var sizes [15]int
 	var trampolines []byte
 
 	addTrampoline := func(i int, buf []byte) {
@@ -1284,6 +1301,14 @@ func (e *engine) compileSharedFunctions() {
 			Results: []ssa.Type{ssa.TypeI64},
 		}, false))
 
+	be.Init()
+	addTrampoline(14,
+		// Called in place of any function of a closed module, whatever its type: it reads only the exec and
+		// module contexts every callee is passed, and never returns. See moduleEngine.Revoke.
+		machine.CompileGoFunctionTrampoline(nativeapi.ExitCodeCallClosedModule, &ssa.Signature{
+			Params: []ssa.Type{ssa.TypeI64 /* exec context */, ssa.TypeI64 /* module context */},
+		}, true))
+
 	fns := &sharedFunctions{
 		executable:          mmapExecutable(trampolines),
 		listenerTrampolines: make(listenerTrampolines),
@@ -1314,6 +1339,8 @@ func (e *engine) compileSharedFunctions() {
 	fns.throwTransferRegisterRestoreAddress = &fns.executable[offset]
 	offset += sizes[12]
 	fns.gcCheckAddress = &fns.executable[offset]
+	offset += sizes[13]
+	fns.closedModuleAddress = &fns.executable[offset]
 
 	if nativeapi.PerfMapEnabled {
 		nativeapi.PerfMap.AddEntry(uintptr(unsafe.Pointer(fns.memoryGrowAddress)), uint64(sizes[0]), "memory_grow_trampoline")
@@ -1328,6 +1355,7 @@ func (e *engine) compileSharedFunctions() {
 		nativeapi.PerfMap.AddEntry(uintptr(unsafe.Pointer(fns.throwTrampolineAddress)), uint64(sizes[9]), "throw_trampoline")
 		nativeapi.PerfMap.AddEntry(uintptr(unsafe.Pointer(fns.throwTransferRegisterRestoreAddress)), uint64(sizes[12]), "throw_transfer_register_restore")
 		nativeapi.PerfMap.AddEntry(uintptr(unsafe.Pointer(fns.gcCheckAddress)), uint64(sizes[13]), "gc_check_trampoline")
+		nativeapi.PerfMap.AddEntry(uintptr(unsafe.Pointer(fns.closedModuleAddress)), uint64(sizes[14]), "closed_module_trampoline")
 	}
 
 	e.sharedFunctions = fns

@@ -12,7 +12,7 @@ import (
 // otherwise this panics according to the same semantics as call_indirect instruction.
 // Currently, this is only used by emscripten which needs to do call_indirect-like operation in the host function.
 func (m *ModuleInstance) LookupFunction(t *TableInstance, typeId FunctionTypeID, tableOffset Index) api.Function {
-	fm, index := m.Engine.LookupFunction(t, typeId, tableOffset)
+	fm, index := m.lookupFunction(t, typeId, tableOffset)
 	if source := fm.Source; source.IsHostModule {
 		// This case, the found function is a host function stored in the table. Generally, Engine.NewFunction are only
 		// responsible for calling Wasm-defined functions (not designed for calling Go functions!). Hence we need to wrap
@@ -31,6 +31,15 @@ func (m *ModuleInstance) LookupFunction(t *TableInstance, typeId FunctionTypeID,
 	} else {
 		return fm.Engine.NewFunction(index)
 	}
+}
+
+// lookupFunction is Engine.LookupFunction under the store's reclaim lock: a reference names its module only
+// through the context it was made with, which a reclaim's dropped zombie outlives.
+func (m *ModuleInstance) lookupFunction(t *TableInstance, typeId FunctionTypeID, tableOffset Index) (*ModuleInstance, Index) {
+	r := &m.s.reclaim
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return m.Engine.LookupFunction(t, typeId, tableOffset)
 }
 
 // lookedUpGoFunction implements lookedUpGoModuleFunction.

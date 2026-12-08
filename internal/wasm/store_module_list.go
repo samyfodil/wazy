@@ -3,6 +3,7 @@ package wasm
 import (
 	"errors"
 	"fmt"
+	"weak"
 )
 
 // deleteModule makes the moduleName available for instantiation again.
@@ -24,6 +25,9 @@ func (s *Store) deleteModule(m *ModuleInstance) error {
 	// on subsequent calls to deleteModule.
 	m.prev = nil
 	m.next = nil
+	if m.holdsReferences() {
+		s.closedRoots = appendLive(s.closedRoots, weak.Make(m))
+	}
 
 	// Only the instance that owns the name may release it. An instance that
 	// never registered - Store.Instantiate closes one when the name was
