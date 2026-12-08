@@ -31,7 +31,7 @@ func TestModuleInstance_LookupFunction(t *testing.T) {
 			1: {m: &ModuleInstance{Source: hostModule}, index: 1},
 		},
 	}
-	m := &ModuleInstance{Engine: me}
+	m := &ModuleInstance{Engine: me, s: newStore()}
 
 	t.Run("host", func(t *testing.T) {
 		table := &TableInstance{References: []Reference{0x10, 0x20}}

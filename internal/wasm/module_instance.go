@@ -169,7 +169,11 @@ func (m *ModuleInstance) ensureResourcesClosed(ctx context.Context) (err error) 
 		}
 	}
 
-	m.leaveRefGroup()
+	// From here on a call through a reference to one of m's functions traps; see refGroup.
+	if m.Engine != nil {
+		m.Engine.Revoke()
+	}
+	m.leaveRefGroup(true)
 
 	if m.CodeCloser != nil {
 		if e := m.CodeCloser.Close(ctx); err == nil {

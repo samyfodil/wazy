@@ -32,10 +32,23 @@ type (
 		// index the module never declared a slot for. See localFuncref; a module that never
 		// executes ref.func never allocates a node.
 		localFunctionInstances atomic.Pointer[funcrefNode]
-		importedFunctions      []importedFunction
-		listeners              []api.FunctionListener
-		// gcEnabled caches whether this runtime enables the GC proposal, so the per-call check in
-		// callWithStack is one load off an already-hot pointer rather than three dependent ones.
+		// funcrefsBuilt is set once funcrefs is published, so Revoke knows whether there is a slice to revoke.
+		funcrefsBuilt atomic.Bool
+		// revoked is set when the module closes: every functionInstance it hands out from then on, and every
+		// one it handed out before, calls the closed-module trampoline instead of its code. See Revoke.
+		revoked atomic.Bool
+		// tombMu guards the fallback list's growth once revoked, and tomb, which takes the nodes added after
+		// the module left its group. See Bury.
+		tombMu sync.Mutex
+		tomb   *tombstone
+		// closedModuleAddress is the closed-module trampoline, the engine's, kept here because a host module or
+		// one without code has no sharedFunctions of its own.
+		closedModuleAddress *byte
+		importedFunctions   []importedFunction
+		listeners           []api.FunctionListener
+		// gcEnabled is whether calls into this module register with the store's collector: the runtime
+		// enables the GC proposal or exception handling, or the module is Tracked (see wasm.ModuleInstance).
+		// NewFunction gives each callEngine of such a module its execution.
 		gcEnabled bool
 	}
 
@@ -51,6 +64,16 @@ type (
 	funcrefNode struct {
 		fi   functionInstance
 		next *funcrefNode
+	}
+
+	// tombstone is what a closed module leaves its group when the module itself goes: the functionInstances
+	// its references point at. A table, a global or a host may still hold one, so each must stay readable,
+	// and calls the closed-module trampoline. Their context pointers keep the module's opaque context, and
+	// nothing else of it, alive.
+	tombstone struct {
+		funcrefs []functionInstance
+		nodes    *funcrefNode
+		late     []*funcrefNode
 	}
 
 	importedFunction struct {
@@ -241,6 +264,9 @@ func (m *moduleEngine) NewFunction(index wasm.Index) api.Function {
 	// Make this callEngine's in-flight slot visible to the memories it can run
 	// against, so a close can tell whether it is mid-call. See wasm.CallSlot.
 	ce.slot = m.module.CallSlotFor(&ce.ownSlot)
+	if m.gcEnabled {
+		ce.gcExec = m.module.NewGCExecution()
+	}
 
 	sharedFunctions := p.sharedFunctions
 	ce.execCtx.memoryGrowTrampolineAddress = sharedFunctions.memoryGrowAddress
@@ -337,6 +363,10 @@ func (m *moduleEngine) ResolveImportedMemory(index, _ wasm.Index, _ wasm.ModuleE
 
 // DoneInstantiation implements wasm.ModuleEngine.
 func (m *moduleEngine) DoneInstantiation() {
+	// A Tracked module's calls register even without the collector, so a reclaim can find their frames.
+	if m.module.Tracked {
+		m.gcEnabled = true
+	}
 	if !m.module.Source.IsHostModule {
 		m.setupOpaque()
 	}
@@ -404,6 +434,12 @@ func (m *moduleEngine) buildFuncrefs() {
 		}
 	}
 	m.funcrefs = fis
+	m.funcrefsBuilt.Store(true)
+	// Revoke stores revoked and then reads funcrefsBuilt; this does the opposite. Whichever runs second
+	// revokes the slice.
+	if m.revoked.Load() {
+		m.revokeAll(fis)
+	}
 }
 
 // localFuncrefSlow is the pre-table memo, kept for indexes the module declared no slot for.
@@ -414,6 +450,9 @@ func (m *moduleEngine) localFuncrefSlow(funcIndex wasm.Index) wasm.Reference {
 			if n.fi.indexInModule == funcIndex {
 				return wasm.Reference(uintptr(unsafe.Pointer(&n.fi)))
 			}
+		}
+		if m.revoked.Load() {
+			return m.revokedFuncrefSlow(funcIndex)
 		}
 		p, src := m.parent, m.module.Source
 		localIndex := funcIndex - src.ImportFunctionCount
@@ -427,10 +466,89 @@ func (m *moduleEngine) localFuncrefSlow(funcIndex wasm.Index) wasm.Reference {
 		// this very index, in which case that node wins and this one is dropped, so one index keeps
 		// yielding one reference.
 		if m.localFunctionInstances.CompareAndSwap(head, n) {
+			// Revoke may have walked the list before this node joined it.
+			if m.revoked.Load() {
+				m.revokeOne(&n.fi)
+			}
 			return wasm.Reference(uintptr(unsafe.Pointer(&n.fi)))
 		}
 	}
 }
+
+// revokedFuncrefSlow is localFuncrefSlow for a closed module: under tombMu, so the node lands where Bury
+// looks, and already revoked.
+func (m *moduleEngine) revokedFuncrefSlow(funcIndex wasm.Index) wasm.Reference {
+	m.tombMu.Lock()
+	defer m.tombMu.Unlock()
+	head := m.localFunctionInstances.Load()
+	for n := head; n != nil; n = n.next {
+		if n.fi.indexInModule == funcIndex {
+			return wasm.Reference(uintptr(unsafe.Pointer(&n.fi)))
+		}
+	}
+	src := m.module.Source
+	localIndex := funcIndex - src.ImportFunctionCount
+	n := &funcrefNode{fi: functionInstance{
+		executable:             m.closedModuleAddress,
+		moduleContextOpaquePtr: m.opaquePtr,
+		typeID:                 m.module.TypeIDs[src.FunctionSection[localIndex]],
+		indexInModule:          funcIndex,
+	}}
+	if t := m.tomb; t != nil {
+		t.late = append(t.late, n)
+	} else {
+		n.next = head
+		m.localFunctionInstances.Store(n)
+	}
+	return wasm.Reference(uintptr(unsafe.Pointer(&n.fi)))
+}
+
+// Revoke implements wasm.ModuleEngine. Each functionInstance's executable becomes the closed-module
+// trampoline, so a call through any reference to this module's functions traps from now on, while a call
+// already in one runs on. Only references change: a module that imports one of these functions calls it
+// through its own copy of the code address, as before.
+func (m *moduleEngine) Revoke() {
+	m.revoked.Store(true)
+	if m.funcrefsBuilt.Load() {
+		m.revokeAll(m.funcrefs)
+	}
+	m.tombMu.Lock()
+	defer m.tombMu.Unlock()
+	for n := m.localFunctionInstances.Load(); n != nil; n = n.next {
+		m.revokeOne(&n.fi)
+	}
+}
+
+func (m *moduleEngine) revokeAll(fis []functionInstance) {
+	for i := range fis {
+		m.revokeOne(&fis[i])
+	}
+}
+
+// revokeOne points fi at the closed-module trampoline. Compiled code reads executable with a plain load at
+// every indirect call, so the store is atomic.
+func (m *moduleEngine) revokeOne(fi *functionInstance) {
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&fi.executable)), unsafe.Pointer(m.closedModuleAddress))
+}
+
+// isRevoked reports whether fi is a revoked reference.
+func (m *moduleEngine) isRevoked(fi *functionInstance) bool {
+	return atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&fi.executable))) == unsafe.Pointer(m.closedModuleAddress)
+}
+
+// Bury implements wasm.ModuleEngine. It builds every funcref this module can name, so none is made after the
+// tombstone is taken, and returns the functionInstances a reference may point at.
+func (m *moduleEngine) Bury() any {
+	m.funcrefsOnce.Do(m.buildFuncrefs)
+	m.tombMu.Lock()
+	defer m.tombMu.Unlock()
+	t := &tombstone{funcrefs: m.funcrefs, nodes: m.localFunctionInstances.Load()}
+	m.tomb = t
+	return t
+}
+
+// CodeOwner implements wasm.ModuleEngine: the compiled module whose code this instance runs.
+func (m *moduleEngine) CodeOwner() any { return m.parent }
 
 // LookupFunction implements wasm.ModuleEngine.
 func (m *moduleEngine) LookupFunction(t *wasm.TableInstance, typeId wasm.FunctionTypeID, tableOffset wasm.Index) (*wasm.ModuleInstance, wasm.Index) {
@@ -445,6 +563,10 @@ func (m *moduleEngine) LookupFunction(t *wasm.TableInstance, typeId wasm.Functio
 	tf := nativeapi.PtrFromUintptr[functionInstance](uintptr(rawPtr))
 	if tf.typeID != typeId && !m.module.TypeIDIsSubtypeOf(tf.typeID, typeId) {
 		panic(wasmruntime.ErrRuntimeIndirectCallTypeMismatch)
+	}
+	// A revoked reference's module may be gone: its opaque context outlives it, not what that points at.
+	if m.isRevoked(tf) {
+		panic(wasmruntime.ErrRuntimeCallClosedModule)
 	}
 	return moduleInstanceFromOpaquePtr(tf.moduleContextOpaquePtr), tf.indexInModule
 }

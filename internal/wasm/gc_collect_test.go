@@ -2,6 +2,7 @@ package wasm
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -45,7 +46,14 @@ type gcCollectFixture struct {
 	m     *ModuleInstance
 	roots *stackRoots
 	exec  *GCExecution
-	pause uint32
+}
+
+// registerGC starts a call on a new execution of m's store, as an engine's first call does.
+func registerGC(m *ModuleInstance, roots GCRoots, buf []uint64) *GCExecution {
+	e := m.NewGCExecution()
+	e.Prepare(roots, buf)
+	e.Activate()
+	return e
 }
 
 func newGCCollectFixture(t *testing.T) *gcCollectFixture {
@@ -59,7 +67,7 @@ func newGCCollectFixture(t *testing.T) *gcCollectFixture {
 	m := gcTestModule(t, types, nil, nil)
 
 	f := &gcCollectFixture{s: m.s, m: m, roots: &stackRoots{}}
-	f.exec = m.RegisterGCExecution(f.roots, &f.pause)
+	f.exec = registerGC(m, f.roots, nil)
 	t.Cleanup(f.exec.Unregister)
 	return f
 }
@@ -109,8 +117,7 @@ func TestCollector(t *testing.T) {
 		f := newGCCollectFixture(t)
 		kept := f.alloc()
 		f.alloc()
-		var pause uint32
-		other := f.m.RegisterGCExecutionInto(new(GCExecution), &stackRoots{}, &pause, []uint64{kept})
+		other := registerGC(f.m, &stackRoots{}, []uint64{kept})
 		other.EnterGo() // standing still, as a call does while it waits
 		f.collect()
 		other.LeaveGo()
@@ -201,11 +208,11 @@ func TestCollectorThreshold(t *testing.T) {
 	require.Equal(t, gcInitialThreshold+10, f.s.GC.Live())
 
 	require.True(t, f.s.gc.wanted.Load(), "crossing the threshold should have asked for a collection")
-	require.NotEqual(t, uint32(0), atomic.LoadUint32(&f.pause), "and should have asked this execution to park")
+	require.NotEqual(t, uint32(0), atomic.LoadUint32(&f.exec.pause), "and should have asked this execution to park")
 
 	f.exec.Safepoint()
 	require.Equal(t, 0, f.s.GC.Live())
-	require.Equal(t, uint32(0), atomic.LoadUint32(&f.pause), "the pause flag is cleared once the collection is over")
+	require.Equal(t, uint32(0), atomic.LoadUint32(&f.exec.pause), "the pause flag is cleared once the collection is over")
 }
 
 func TestCollectorStopsEveryExecution(t *testing.T) {
@@ -213,8 +220,7 @@ func TestCollectorStopsEveryExecution(t *testing.T) {
 
 	// A second execution, standing in for another goroutine running wasm in the same store.
 	otherRoots := &stackRoots{}
-	var otherPause uint32
-	other := f.m.RegisterGCExecution(otherRoots, &otherPause)
+	other := registerGC(f.m, otherRoots, nil)
 	defer other.Unregister()
 
 	kept := f.alloc()
@@ -231,7 +237,7 @@ func TestCollectorStopsEveryExecution(t *testing.T) {
 	}()
 	go func() {
 		for {
-			asked := atomic.LoadUint32(&otherPause) != 0
+			asked := atomic.LoadUint32(&other.pause) != 0
 			if asked {
 				break
 			}
@@ -251,8 +257,7 @@ func TestCollectorEnterGo(t *testing.T) {
 
 	// An execution blocked in a host call never reaches a safepoint, so EnterGo has to stand in for one.
 	blockedRoots := &stackRoots{}
-	var blockedPause uint32
-	blocked := f.m.RegisterGCExecution(blockedRoots, &blockedPause)
+	blocked := registerGC(f.m, blockedRoots, nil)
 	defer blocked.Unregister()
 
 	kept := f.alloc()
@@ -263,14 +268,39 @@ func TestCollectorEnterGo(t *testing.T) {
 	f.collect() // would block forever if EnterGo did not count as parked
 	require.Equal(t, 1, f.s.GC.Live())
 	blocked.LeaveGo()
-	require.Equal(t, uint32(0), atomic.LoadUint32(&blockedPause))
+	require.Equal(t, uint32(0), atomic.LoadUint32(&blocked.pause))
+}
+
+// TestCollectorNoticesEnterGoUnwoken covers a collector that is already waiting when an execution enters Go:
+// EnterGo does not wake it, so it has to look again on its own.
+func TestCollectorNoticesEnterGoUnwoken(t *testing.T) {
+	f := newGCCollectFixture(t)
+	other := registerGC(f.m, &stackRoots{}, nil)
+	defer other.Unregister()
+	f.alloc()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.collect()
+	}()
+	for !f.s.gc.collecting.Load() {
+	}
+	time.Sleep(5 * time.Millisecond) // long enough for the collector to be waiting, and to have backed off
+	other.EnterGo()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the collector never noticed the execution enter Go")
+	}
+	other.LeaveGo()
+	require.Equal(t, 0, f.s.GC.Live())
 }
 
 func TestCollectorUnregisterWakesTheCollector(t *testing.T) {
 	f := newGCCollectFixture(t)
 	otherRoots := &stackRoots{}
-	var otherPause uint32
-	other := f.m.RegisterGCExecution(otherRoots, &otherPause)
+	other := registerGC(f.m, otherRoots, nil)
 
 	f.alloc()
 	done := make(chan struct{})
@@ -280,7 +310,7 @@ func TestCollectorUnregisterWakesTheCollector(t *testing.T) {
 	}()
 	// A call that returns instead of parking must not leave the collector waiting.
 	for {
-		asked := atomic.LoadUint32(&otherPause) != 0
+		asked := atomic.LoadUint32(&other.pause) != 0
 		if asked {
 			break
 		}
@@ -291,15 +321,14 @@ func TestCollectorUnregisterWakesTheCollector(t *testing.T) {
 }
 
 func TestCollectorRegisterDuringCollection(t *testing.T) {
-	// A call that starts while a collection is in progress must not run until it is over: its cell is
-	// visible to the scan from the moment it takes one, and the scan reads whatever stack the cell names.
+	// A call that starts while a collection is in progress must not run until it is over: it is visible to
+	// the scan from the moment it registers, and the scan reads whatever stack it names.
 	f := newGCCollectFixture(t)
 	f.s.gc.collecting.Store(true)
 	defer f.endCollection()
 
-	var pause uint32
 	registered := make(chan *GCExecution, 1)
-	go func() { registered <- f.m.RegisterGCExecution(&stackRoots{}, &pause) }()
+	go func() { registered <- registerGC(f.m, &stackRoots{}, nil) }()
 	select {
 	case <-registered:
 		t.Fatal("a call registered during a collection was let through")
@@ -314,8 +343,7 @@ func TestCollectorRegisterDuringCollection(t *testing.T) {
 // host call that returns while a collection is scanning must not resume until the scan is over.
 func TestCollectorLeaveGoWaitsOutACollection(t *testing.T) {
 	f := newGCCollectFixture(t)
-	var pause uint32
-	e := f.m.RegisterGCExecution(&stackRoots{}, &pause)
+	e := registerGC(f.m, &stackRoots{}, nil)
 	e.EnterGo()
 
 	f.s.gc.collecting.Store(true)
@@ -347,35 +375,43 @@ func TestCollectorLeaveGoKeepsAPendingRequest(t *testing.T) {
 	f.exec.EnterGo()
 	f.s.RequestGC()
 	f.exec.LeaveGo()
-	require.NotEqual(t, uint32(0), atomic.LoadUint32(&f.pause),
+	require.NotEqual(t, uint32(0), atomic.LoadUint32(&f.exec.pause),
 		"the request has to still be waiting at the next parking point")
 	f.exec.Safepoint()
 	require.Equal(t, 0, f.s.GC.Live())
 }
 
-// TestCollectorCellsAreReused covers the one thing that keeps the grow-only list of calls in flight bounded: a
-// cell an unregistered call left behind is taken by the next one rather than adding to the list.
-func TestCollectorCellsAreReused(t *testing.T) {
-	f := newGCCollectFixture(t)
-	cells := func() int {
+// TestCollectorExecutionChunks covers where executions come from: a chunk at a time, held weakly, so the list
+// of chunks grows with the call engines alive and not with every one there ever was.
+func TestCollectorExecutionChunks(t *testing.T) {
+	m := gcTestModule(t, nil, nil, nil)
+	chunks := func() int { return len(*m.s.gc.execs.Load()) }
+	active := func() int {
 		n := 0
-		for c := f.s.gc.execs.Load(); c != nil; c = c.next {
-			n++
-		}
+		m.s.gc.forEachActive(func(*GCExecution) bool { n++; return true })
 		return n
 	}
-	before := cells()
-	for round := 0; round < 3; round++ {
-		var pause [4]uint32
-		var execs [4]*GCExecution
+
+	func() {
+		execs := make([]*GCExecution, 2*gcExecsPerChunk)
 		for i := range execs {
-			execs[i] = f.m.RegisterGCExecution(&stackRoots{}, &pause[i])
+			execs[i] = m.NewGCExecution()
 		}
-		for _, e := range execs {
-			e.Unregister()
+		require.Equal(t, 2, chunks())
+		for _, e := range []*GCExecution{execs[0], execs[gcExecsPerChunk]} {
+			e.Prepare(&stackRoots{}, nil)
+			e.Activate()
 		}
-	}
-	require.Equal(t, before+4, cells(), "the list must grow to the peak in flight and stop there")
+		require.Equal(t, 2, active())
+		execs[0].Unregister()
+		execs[gcExecsPerChunk].Unregister()
+		require.Equal(t, 0, active())
+	}()
+	// Nothing holds the first chunk now; the second is still the one executions are handed out from.
+	runtime.GC()
+	require.Equal(t, 0, active(), "a walk passes over a chunk that is gone")
+	m.NewGCExecution()
+	require.Equal(t, 2, chunks(), "the chunk that is gone is dropped once the list is next replaced")
 }
 
 // TestCollectorHandshakeChurn runs the whole handshake -- registering, host calls, safepoints and dropping the
@@ -398,20 +434,19 @@ func TestCollectorHandshakeChurn(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < calls; i++ {
 				roots := &stackRoots{}
-				var pause uint32
-				e := m.RegisterGCExecution(roots, &pause)
+				e := registerGC(m, roots, nil)
 				ref := RunGC(m, GCStructNewDefault, 0, 0, 0, 0, 0, nil)
 				// Nothing collects until every execution parks, and this one parks only below, so
 				// rooting the object here is soon enough.
 				roots.set(ref)
-				if atomic.LoadUint32(&pause) != 0 {
+				if e.PauseRequested() {
 					e.Safepoint()
 				}
 				// A host call: the stack stands still, so a collection may run right through it.
 				e.EnterGo()
 				m.s.RequestGC()
 				e.LeaveGo()
-				if atomic.LoadUint32(&pause) != 0 {
+				if e.PauseRequested() {
 					e.Safepoint()
 				}
 				// A collection that had not seen this call would have reclaimed what its stack names.
@@ -430,28 +465,25 @@ func TestCollectorHandshakeChurn(t *testing.T) {
 	}
 	// Every call has returned, so nothing roots anything: one last collection must reclaim the lot.
 	roots := &stackRoots{}
-	var pause uint32
-	e := m.RegisterGCExecution(roots, &pause)
+	e := registerGC(m, roots, nil)
 	m.s.RequestGC()
 	e.Safepoint()
 	e.Unregister()
 	require.Equal(t, 0, m.s.GC.Live())
 }
 
-// TestCollectorUnregisterEmptiesOnlyItsOwnCell covers the list the executions are threaded into: dropping one
-// from the middle, and then from the head, must leave every other execution's roots reachable.
-func TestCollectorUnregisterEmptiesOnlyItsOwnCell(t *testing.T) {
+// TestCollectorUnregisterDropsOnlyItsOwnCall covers ending calls in an order other than they started: each
+// must leave every other execution's roots reachable, and an idle execution must hold none.
+func TestCollectorUnregisterDropsOnlyItsOwnCall(t *testing.T) {
 	f := newGCCollectFixture(t)
-	var pause [3]uint32
 	var roots [3]*stackRoots
 	var execs [3]*GCExecution
 	for i := range execs {
 		roots[i] = &stackRoots{}
-		execs[i] = f.m.RegisterGCExecution(roots[i], &pause[i])
+		execs[i] = registerGC(f.m, roots[i], nil)
 		// Stand still, as a host call would, so a collection has something to wait on.
 		execs[i].EnterGo()
 	}
-	// Every cell is taken as this goes, so execs[2] is the head, execs[1] the middle and execs[0] the tail.
 	for i := range roots {
 		roots[i].set(f.alloc())
 	}
@@ -465,10 +497,11 @@ func TestCollectorUnregisterEmptiesOnlyItsOwnCell(t *testing.T) {
 	f.collect()
 	require.Equal(t, 1, f.s.GC.Live())
 
-	execs[1].Unregister() // dropping one twice must not empty the cell out from under anyone
+	execs[1].Unregister() // dropping one twice must not drop anyone else's
 	execs[0].Unregister()
 	f.collect()
 	require.Equal(t, 0, f.s.GC.Live())
+	require.Nil(t, execs[0].roots, "an idle execution keeps no call engine alive")
 }
 
 // TestCollectorConcurrentReaders drives the heap's lock-free read path from several executions at once, with
@@ -491,8 +524,7 @@ func TestCollectorConcurrentReaders(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			roots := &stackRoots{}
-			var pause uint32
-			e := m.RegisterGCExecution(roots, &pause)
+			e := registerGC(m, roots, nil)
 			defer e.Unregister()
 			for i := 0; i < iterations; i++ {
 				ref := RunGC(m, GCStructNewDefault, 0, 0, 0, 0, 0, nil)
@@ -509,7 +541,7 @@ func TestCollectorConcurrentReaders(t *testing.T) {
 					fail <- fmt.Sprintf("TypeIDOf gave (%d, %v), want (%d, true)", id, ok, m.TypeIDs[0])
 					return
 				}
-				if atomic.LoadUint32(&pause) != 0 {
+				if e.PauseRequested() {
 					e.Safepoint()
 				}
 			}
@@ -523,12 +555,14 @@ func TestCollectorConcurrentReaders(t *testing.T) {
 }
 
 func TestGCExecutionNilIsInert(t *testing.T) {
-	// The engines hold a nil *GCExecution whenever the GC proposal is off, and call through it regardless.
+	// The engines hold a nil *GCExecution when their calls do not register, and call these through it
+	// regardless. Activate and Unregister are the exceptions: they inline only with the nil check left to the
+	// caller.
 	var e *GCExecution
 	e.Safepoint()
-	e.Unregister()
 	e.EnterGo()
 	e.LeaveGo()
+	require.False(t, e.PauseRequested())
 }
 
 func TestStructSlotsWithoutLayout(t *testing.T) {
@@ -577,12 +611,28 @@ func BenchmarkGCHandshake(b *testing.B) {
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		roots := &stackRoots{}
-		var pause uint32
+		e := m.NewGCExecution()
 		for pb.Next() {
-			e := m.RegisterGCExecution(roots, &pause)
+			e.Prepare(roots, nil)
+			e.Activate()
 			e.EnterGo()
 			e.LeaveGo()
 			e.Unregister()
 		}
 	})
+}
+
+// TestCollectorPrepareClearsAStaleParkedMark covers a call a host function's panic unwound past LeaveGo: the
+// execution's next call must not count as parked, or a collection would scan it while it runs.
+func TestCollectorPrepareClearsAStaleParkedMark(t *testing.T) {
+	f := newGCCollectFixture(t)
+	e := registerGC(f.m, &stackRoots{}, nil)
+	e.EnterGo()
+	e.Unregister() // unwound without LeaveGo
+	require.True(t, e.parked.Load())
+
+	e.Prepare(&stackRoots{}, nil)
+	require.False(t, e.parked.Load())
+	e.Activate()
+	e.Unregister()
 }
