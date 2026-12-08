@@ -11,6 +11,7 @@ import (
 	"github.com/samyfodil/wazy/internal/testing/binaryencoding"
 	"github.com/samyfodil/wazy/internal/testing/require"
 	"github.com/samyfodil/wazy/internal/wasm"
+	"github.com/samyfodil/wazy/internal/wasmruntime"
 )
 
 // (module (import "B" "run" (func $run)) (func (export "go") (call $run)))
@@ -174,12 +175,11 @@ func TestCrossModuleCallHoldsMemoriesTwoImportsAway(t *testing.T) {
 	}
 }
 
-// A table SetFunction put a function in can call it after its module closes, so
-// no memory that function's code runs against may go back to the pool for
-// another instance to get: whether its module owns the memory, imports it, or
-// imports the function that uses it. Each case closes its modules in the order
-// that reaches a different release: the owner's, the last importer's, and the
-// last holder's.
+// A call through a table SetFunction put a function in traps once its module
+// closes, and lands in no memory another instance got from the pool: whether
+// the function's module owns the memory, imports it, or imports the function
+// that uses it. Each case closes its modules in the order that reaches a
+// different release: the owner's, the last importer's, and the last holder's.
 func TestSetFunctionHoldsTheFunctionsMemory(t *testing.T) {
 	cases := []struct {
 		name string
@@ -231,7 +231,7 @@ func TestSetFunctionHoldsTheFunctionsMemory(t *testing.T) {
 				goruntime.GC()
 
 				_, err = caller.ExportedFunction("call").Call(ctx)
-				require.NoError(t, err)
+				require.ErrorIs(t, err, wasmruntime.ErrRuntimeCallClosedModule)
 				got, ok := mem.ReadUint32Le(0)
 				require.True(t, ok)
 				if got != 0xAAAAAAAA {
@@ -337,8 +337,8 @@ func TestSetFunctionRefusesAClosedModulesFunction(t *testing.T) {
 }
 
 // The table's module holds the memory of a module whose function SetFunction
-// stored in it, so an allocator's memory is freed once both have closed, not
-// when its owner does.
+// stored in it, for a call that may still be running its code, so an
+// allocator's memory is freed once both have closed, not when its owner does.
 func TestSetFunctionFreesAnAllocatorsMemoryWithTheTable(t *testing.T) {
 	ctx := context.Background()
 	r := NewRuntime(ctx)
@@ -356,14 +356,14 @@ func TestSetFunctionFreesAnAllocatorsMemoryWithTheTable(t *testing.T) {
 	require.NoError(t, s.Close(ctx))
 	require.False(t, freed.Load())
 	_, err = c.ExportedFunction("call").Call(ctx)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, wasmruntime.ErrRuntimeCallClosedModule)
 	require.NoError(t, c.Close(ctx))
 	require.True(t, freed.Load())
 }
 
 // The guest can copy the entry SetFunction wrote, into another entry or a
-// global, before the host overwrites it and closes the module: the copy must
-// still reach the module's code and its own memory.
+// global, before the host overwrites it and closes the module: a call through
+// the copy traps as one through the entry would, and writes nowhere.
 func TestSetFunctionKeepsTheModuleForACopy(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -406,7 +406,7 @@ func TestSetFunctionKeepsTheModuleForACopy(t *testing.T) {
 					require.NoError(t, err)
 				}
 				_, err = caller.ExportedFunction("call1").Call(ctx)
-				require.NoError(t, err)
+				require.ErrorIs(t, err, wasmruntime.ErrRuntimeCallClosedModule)
 				got, ok := mem.ReadUint32Le(0)
 				require.True(t, ok)
 				if got != 0xAAAAAAAA {
@@ -452,20 +452,6 @@ var (
 		}}},
 		ExportSection: []wasm.Export{{Name: "load", Type: wasm.ExternTypeFunc, Index: 0}},
 	})
-	// (module (type $l (func (param i32) (result i32))) (table (export "t") 1 funcref)
-	//   (func (export "call") (param i32) (result i32) (call_indirect (type $l) (local.get 0) (i32.const 0))))
-	loadCallerModule = binaryencoding.EncodeModule(&wasm.Module{
-		TypeSection:     []wasm.FunctionType{{Params: []wasm.ValueType{wasm.ValueTypeI32}, Results: []wasm.ValueType{wasm.ValueTypeI32}}},
-		TableSection:    []wasm.Table{{Min: 1, Type: wasm.RefTypeFuncref}},
-		FunctionSection: []wasm.Index{0},
-		CodeSection: []wasm.Code{{Body: []byte{
-			wasm.OpcodeLocalGet, 0, wasm.OpcodeI32Const, 0, wasm.OpcodeCallIndirect, 0, 0, wasm.OpcodeEnd,
-		}}},
-		ExportSection: []wasm.Export{
-			{Name: "t", Type: wasm.ExternTypeTable, Index: 0},
-			{Name: "call", Type: wasm.ExternTypeFunc, Index: 0},
-		},
-	})
 )
 
 // (module (import "loader" "load" (func $l (param i32) (result i32)))
@@ -480,9 +466,9 @@ var loadImporterModule = binaryencoding.EncodeModule(&wasm.Module{
 })
 
 // A module that imports a memory keeps its base and length where its code reads them, and a grow writes
-// them. Its code can still run after it closes, through a table or a module that imports its functions, so a
-// grow after the close must reach it too: the grow here moves the memory, so a stale base reads the old copy
-// and a stale length traps.
+// them. Its code can still run after it closes, through a module that imports its functions, so a grow after
+// the close must reach it too: the grow here moves the memory, so a stale base reads the old copy and a stale
+// length traps. (A reference to one of its functions traps from the close on; see TestReclaim.)
 func TestClosedImporterSeesItsMemoryGrow(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -491,42 +477,33 @@ func TestClosedImporterSeesItsMemoryGrow(t *testing.T) {
 		{"compiler", NewRuntimeConfig()},
 		{"interpreter", NewRuntimeConfigInterpreter()},
 	} {
-		for _, via := range []string{"table", "import"} {
-			t.Run(tc.name+"/"+via, func(t *testing.T) {
-				ctx := context.Background()
-				r := NewRuntimeWithConfig(ctx, tc.cfg)
-				defer r.Close(ctx)
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := NewRuntimeWithConfig(ctx, tc.cfg)
+			defer r.Close(ctx)
 
-				owner, err := r.InstantiateWithConfig(ctx, growableOwnerModule, NewModuleConfig().WithName("owner"))
+			owner, err := r.InstantiateWithConfig(ctx, growableOwnerModule, NewModuleConfig().WithName("owner"))
+			require.NoError(t, err)
+			loader, err := r.InstantiateWithConfig(ctx, loaderModule, NewModuleConfig().WithName("loader"))
+			require.NoError(t, err)
+			caller, err := r.InstantiateWithConfig(ctx, loadImporterModule, NewModuleConfig().WithName("caller"))
+			require.NoError(t, err)
+			require.NoError(t, loader.Close(ctx))
+
+			mem := owner.Memory()
+			require.True(t, mem.WriteUint32Le(0, 0x11111111))
+			_, ok := mem.Grow(8)
+			require.True(t, ok)
+			require.True(t, mem.WriteUint32Le(0, 0x22222222))
+			require.True(t, mem.WriteUint32Le(4*65536, 0x33333333))
+			goruntime.GC()
+
+			call := caller.ExportedFunction("call")
+			for _, c := range []struct{ at, want uint64 }{{0, 0x22222222}, {4 * 65536, 0x33333333}} {
+				res, err := call.Call(ctx, c.at)
 				require.NoError(t, err)
-				loader, err := r.InstantiateWithConfig(ctx, loaderModule, NewModuleConfig().WithName("loader"))
-				require.NoError(t, err)
-				var caller api.Module
-				if via == "table" {
-					caller, err = r.InstantiateWithConfig(ctx, loadCallerModule, NewModuleConfig().WithName("caller"))
-					require.NoError(t, err)
-					require.True(t, caller.ExportedTable("t").SetFunction(0, loader.ExportedFunction("load")))
-				} else {
-					caller, err = r.InstantiateWithConfig(ctx, loadImporterModule, NewModuleConfig().WithName("caller"))
-					require.NoError(t, err)
-				}
-				require.NoError(t, loader.Close(ctx))
-
-				mem := owner.Memory()
-				require.True(t, mem.WriteUint32Le(0, 0x11111111))
-				_, ok := mem.Grow(8)
-				require.True(t, ok)
-				require.True(t, mem.WriteUint32Le(0, 0x22222222))
-				require.True(t, mem.WriteUint32Le(4*65536, 0x33333333))
-				goruntime.GC()
-
-				call := caller.ExportedFunction("call")
-				for _, c := range []struct{ at, want uint64 }{{0, 0x22222222}, {4 * 65536, 0x33333333}} {
-					res, err := call.Call(ctx, c.at)
-					require.NoError(t, err)
-					require.Equal(t, c.want, res[0])
-				}
-			})
-		}
+				require.Equal(t, c.want, res[0])
+			}
+		})
 	}
 }

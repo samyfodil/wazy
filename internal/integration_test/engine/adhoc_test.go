@@ -2458,6 +2458,7 @@ wasm stack trace:
 
 // testCloseTableExportingModule tests the situation where the module instance that
 // is the initial owner of the table is closed and then try to call call_indirect on the table.
+// The references its element segment put there are to its functions, so they trap from its close on.
 //
 // This is in practice extremely edge case and shouldn't occur in real world, but in any way, seg fault should not occur.
 func testCloseTableExportingModule(t *testing.T, r wazy.Runtime) {
@@ -2529,20 +2530,19 @@ func testCloseTableExportingModule(t *testing.T, r wazy.Runtime) {
 		// Null function call
 		require.Error(t, err)
 
-		res, err := main.Call(ctx, 5)
-		require.NoError(t, err)
-		require.Equal(t, uint64(1), res[0])
+		_, err = main.Call(ctx, 5)
+		require.ErrorIs(t, err, wasmruntime.ErrRuntimeCallClosedModule)
 
-		res, err = main.Call(ctx, 6)
-		require.NoError(t, err)
-		require.Equal(t, uint64(2), res[0])
+		_, err = main.Call(ctx, 6)
+		require.ErrorIs(t, err, wasmruntime.ErrRuntimeCallClosedModule)
 		time.Sleep(time.Millisecond * 10)
 	}
 }
 
 // testCloseTableImportingModule is similar to testCloseTableExportingModule, but the module
 // importing the table sets the function reference in the table, and then the module instance
-// that is the initial owner of the table will call call_indirect on the table.
+// that is the initial owner of the table will call call_indirect on the table, which traps: the
+// references are to the closed importer's functions.
 //
 // This is in practice extremely edge case and shouldn't occur in real world, but in any way, seg fault should not occur.
 func testCloseTableImportingModule(t *testing.T, r wazy.Runtime) {
@@ -2613,13 +2613,11 @@ func testCloseTableImportingModule(t *testing.T, r wazy.Runtime) {
 		// Null function call
 		require.Error(t, err)
 
-		res, err := main.Call(ctx, 5)
-		require.NoError(t, err)
-		require.Equal(t, uint64(1), res[0])
+		_, err = main.Call(ctx, 5)
+		require.ErrorIs(t, err, wasmruntime.ErrRuntimeCallClosedModule)
 
-		res, err = main.Call(ctx, 6)
-		require.NoError(t, err)
-		require.Equal(t, uint64(2), res[0])
+		_, err = main.Call(ctx, 6)
+		require.ErrorIs(t, err, wasmruntime.ErrRuntimeCallClosedModule)
 		runtime.GC()
 		time.Sleep(time.Millisecond * 10)
 	}

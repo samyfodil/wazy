@@ -114,12 +114,47 @@ type moduleEngine struct {
 	// The index is module instance-scoped.
 	functions []function
 
-	// importRefs is, per imported function, the reference the module defining it gives it: one function has
-	// one funcref however many modules import it, so a host handed two can tell they are the same.
-	importRefs []wasm.Reference
-
 	// parentEngine holds *engine from which this module engine is created from.
 	parentEngine *engine
+
+	// module is the instance this engine runs.
+	module *wasm.ModuleInstance
+	// refs are what the funcrefs of the local functions point at, one per local function. See funcrefCell.
+	refs []funcrefCell
+}
+
+// funcrefCell is what a funcref to a local function points at. It is apart from the function so that a
+// closed module's references can outlive the module: Revoke sets revoked, after which a call through one
+// traps, and Bury, once no frame of the module is left, drops fn and with it the module.
+type funcrefCell struct {
+	fn      *function
+	typeID  wasm.FunctionTypeID
+	revoked atomic.Bool
+}
+
+// cellFromUintptr resurrects the *funcrefCell a funcref is the address of, from a table or a ref.func.
+func cellFromUintptr(ptr uintptr) *funcrefCell {
+	// The double pointer keeps the race detector's checkptr from flagging the conversion; see
+	// functionFromUintptr's history in wazero.
+	wrapped := &ptr
+	return *(**funcrefCell)(unsafe.Pointer(wrapped))
+}
+
+// callable returns the function c names for a call from m that expects type expected, trapping as
+// call_indirect does if its type does not match, and if its module has closed.
+func (c *funcrefCell) callable(m *wasm.ModuleInstance, expected wasm.FunctionTypeID) *function {
+	if c.typeID != expected && !m.TypeIDIsSubtypeOf(c.typeID, expected) {
+		panic(wasmruntime.ErrRuntimeIndirectCallTypeMismatch)
+	}
+	return c.callableAnyType()
+}
+
+// callableAnyType is callable for call_ref, whose operand validation has typed.
+func (c *funcrefCell) callableAnyType() *function {
+	if c.revoked.Load() {
+		panic(wasmruntime.ErrRuntimeCallClosedModule)
+	}
+	return c.fn
 }
 
 // GetGlobalValue implements the same method as documented on wasm.ModuleEngine.
@@ -137,6 +172,27 @@ func (e *moduleEngine) OwnsGlobals() bool { return false }
 
 // MemoryGrown implements wasm.ModuleEngine.
 func (e *moduleEngine) MemoryGrown(wasm.Index) {}
+
+// Revoke implements wasm.ModuleEngine. Every funcref is to a cell of refs, made at instantiation, so revoking
+// those covers the references made later too.
+func (e *moduleEngine) Revoke() {
+	for i := range e.refs {
+		e.refs[i].revoked.Store(true)
+	}
+}
+
+// Bury implements wasm.ModuleEngine. It cuts the cells loose from the functions, which keep the module
+// alive; a reclaim calls it once no execution is running the module's code, and no call reads fn of a
+// revoked cell.
+func (e *moduleEngine) Bury() any {
+	for i := range e.refs {
+		e.refs[i].fn = nil
+	}
+	return e.refs
+}
+
+// CodeOwner implements wasm.ModuleEngine. A frame names its function, and that its module's engine.
+func (e *moduleEngine) CodeOwner() any { return e }
 
 // restorable is implemented by panic values that can restore callEngine state.
 // Both *snapshot (snapshotter API) and *thrownException (exception handling)
@@ -216,12 +272,9 @@ type callEngine struct {
 	// stackiterator for Listeners to walk frames and stack.
 	stackIterator stackIterator
 
-	// gcPause is what a parking point polls: non-zero means a collection is waiting for this call to park.
-	// gcExec is this call's registration with the store, and is nil unless the GC proposal is enabled.
-	gcPause uint32
-	gcExec  *wasm.GCExecution
-	// gcExecSlot is the storage gcExec points at while registered, kept here so a call does not allocate one.
-	gcExecSlot wasm.GCExecution
+	// gcExec is this engine's registration with the store's collector, nil unless its calls register. It is
+	// taken on the first such call and kept for the next.
+	gcExec *wasm.GCExecution
 
 	// inFlight is set while a call runs on this engine. Host code may re-enter
 	// the same api.Function (the Component Model permits reentrance, and binds
@@ -244,6 +297,19 @@ func (ce *callEngine) ScanGCRoots(visit func(uint64)) bool {
 
 // RequestPark implements wasm.GCRoots. The interpreter reads its pause flag at every parking point.
 func (*callEngine) RequestPark() {}
+
+// ScanCodeRoots implements wasm.CodeRoots: the module engine of every frame.
+func (ce *callEngine) ScanCodeRoots(visit func(owner any)) {
+	scanFrames(ce.frames, visit)
+}
+
+func scanFrames(frames []callFrame, visit func(owner any)) {
+	for i := range frames {
+		if f := frames[i].f; f != nil {
+			visit(f.moduleInstance.Engine.CodeOwner())
+		}
+	}
+}
 
 // matchCatchClause checks whether a single catch clause matches the given exception.
 // Returns whether it matched and the values to push onto the stack. The caller
@@ -535,26 +601,8 @@ type function struct {
 	moduleInstance *wasm.ModuleInstance
 	typeID         wasm.FunctionTypeID
 	parent         *compiledFunction
-}
-
-// typeMatches reports whether f may be reached through a call_indirect declaring expected. Under the GC
-// proposal a function whose type is a *subtype* of the declared one matches, so equality is no longer the
-// whole rule -- but it is still the answer for every module that declares no subtype relation, so the walk
-// only runs once the cheap check has failed.
-func (f *function) typeMatches(expected wasm.FunctionTypeID) bool {
-	return f.typeID == expected || f.moduleInstance.TypeIDIsSubtypeOf(f.typeID, expected)
-}
-
-// functionFromUintptr resurrects the original *function from the given uintptr
-// which comes from either funcref table or OpcodeRefFunc instruction.
-func functionFromUintptr(ptr uintptr) *function {
-	// Wraps ptrs as the double pointer in order to avoid the unsafe access as detected by race detector.
-	//
-	// For example, if we have (*function)(unsafe.Pointer(ptr)) instead, then the race detector's "checkptr"
-	// subroutine wanrs as "checkptr: pointer arithmetic result points to invalid allocation"
-	// https://github.com/golang/go/blob/go1.24.0/src/runtime/checkptr.go#L69
-	var wrapped *uintptr = &ptr
-	return *(**function)(unsafe.Pointer(wrapped))
+	// ref is the cell a funcref to this function points at, the defining module's even in an importer's copy.
+	ref *funcrefCell
 }
 
 type snapshot struct {
@@ -565,15 +613,20 @@ type snapshot struct {
 	ret []uint64
 
 	ce *callEngine
+	// roots offers the frames to a reclaim for as long as the snapshot lives: restoring it runs them again.
+	roots *wasm.CodeRootsHandle
 }
 
 // Snapshot implements the same method as documented on api.Snapshotter.
 func (ce *callEngine) Snapshot() api.Snapshot {
-	return &snapshot{
+	s := &snapshot{
 		stack:  slices.Clone(ce.stack),
 		frames: slices.Clone(ce.frames),
 		ce:     ce,
 	}
+	s.roots = &wasm.CodeRootsHandle{Scan: func(visit func(owner any)) { scanFrames(s.frames, visit) }}
+	ce.f.moduleInstance.TrackCodeRoots(s.roots)
+	return s
 }
 
 // Restore implements the same method as documented on api.Snapshot.
@@ -587,6 +640,12 @@ func (s *snapshot) canRestore(ce *callEngine, _ int) bool {
 }
 
 func (s *snapshot) doRestore(_ *callEngine, _ int) {
+	// The call may still count as parked, in the host function that restored: no scan may read the stack
+	// and frames being swapped.
+	s.ce.f.moduleInstance.ExcludeCollections(s.restoreLocked)
+}
+
+func (s *snapshot) restoreLocked() {
 	ce := s.ce
 
 	ce.stack = s.stack
@@ -795,8 +854,8 @@ func (c *compiledFunction) lower() {
 func (e *engine) NewModuleEngine(module *wasm.Module, instance *wasm.ModuleInstance) (wasm.ModuleEngine, error) {
 	me := &moduleEngine{
 		parentEngine: e,
+		module:       instance,
 		functions:    make([]function, len(module.FunctionSection)+int(module.ImportFunctionCount)),
-		importRefs:   make([]wasm.Reference, module.ImportFunctionCount),
 	}
 
 	codes, ok := e.getCompiledFunctions(module, false)
@@ -804,16 +863,21 @@ func (e *engine) NewModuleEngine(module *wasm.Module, instance *wasm.ModuleInsta
 		return nil, errors.New("source module must be compiled before instantiation")
 	}
 
+	me.refs = make([]funcrefCell, len(codes))
 	for i := range codes {
 		c := &codes[i]
 		offset := i + int(module.ImportFunctionCount)
 		typeIndex := module.FunctionSection[i]
+		typeID := instance.TypeIDs[typeIndex]
 		me.functions[offset] = function{
 			moduleInstance: instance,
-			typeID:         instance.TypeIDs[typeIndex],
+			typeID:         typeID,
 			funcType:       &module.TypeSection[typeIndex],
 			parent:         c,
+			ref:            &me.refs[i],
 		}
+		me.refs[i].fn = &me.functions[offset]
+		me.refs[i].typeID = typeID
 	}
 	return me, nil
 }
@@ -1268,7 +1332,6 @@ func (e *engine) setLabelAddress(op *uint64, label label, labelAddressResolution
 func (e *moduleEngine) ResolveImportedFunction(index, descFunc, indexInImportedModule wasm.Index, importedModuleEngine wasm.ModuleEngine) {
 	imported := importedModuleEngine.(*moduleEngine)
 	e.functions[index] = imported.functions[indexInImportedModule]
-	e.importRefs[index] = imported.FunctionInstanceReference(indexInImportedModule)
 }
 
 // ResolveImportedMemory implements wasm.ModuleEngine.
@@ -1280,15 +1343,14 @@ func (e *moduleEngine) DoneInstantiation() {}
 
 // TypeIDOfReference implements the same method as documented on wasm.ModuleEngine.
 func (e *moduleEngine) TypeIDOfReference(ref wasm.Reference) wasm.FunctionTypeID {
-	return functionFromUintptr(uintptr(ref)).typeID
+	return cellFromUintptr(uintptr(ref)).typeID
 }
 
 // FunctionInstanceReference implements the same method as documented on wasm.ModuleEngine.
 func (e *moduleEngine) FunctionInstanceReference(funcIndex wasm.Index) wasm.Reference {
-	if int(funcIndex) < len(e.importRefs) {
-		return e.importRefs[funcIndex]
-	}
-	return wasm.Reference(uintptr(unsafe.Pointer(&e.functions[funcIndex])))
+	// An imported function's entry is a copy of the defining module's, cell included: one function has one
+	// funcref however many modules import it, so a host handed two can tell they are the same.
+	return wasm.Reference(uintptr(unsafe.Pointer(e.functions[funcIndex].ref)))
 }
 
 // NewFunction implements the same method as documented on wasm.ModuleEngine.
@@ -1309,16 +1371,13 @@ func (e *moduleEngine) LookupFunction(t *wasm.TableInstance, typeId wasm.Functio
 		panic(wasmruntime.ErrRuntimeInvalidTableAccess)
 	}
 
-	tf := functionFromUintptr(uintptr(rawPtr))
-	if !tf.typeMatches(typeId) {
-		panic(wasmruntime.ErrRuntimeIndirectCallTypeMismatch)
-	}
+	tf := cellFromUintptr(uintptr(rawPtr)).callable(e.module, typeId)
 	return tf.moduleInstance, tf.parent.index
 }
 
 // FunctionReference implements wasm.FunctionReferencer.
 func (ce *callEngine) FunctionReference() (*wasm.ModuleInstance, wasm.Reference) {
-	return ce.f.moduleInstance, wasm.Reference(uintptr(unsafe.Pointer(ce.f)))
+	return ce.f.moduleInstance, wasm.Reference(uintptr(unsafe.Pointer(ce.f.ref)))
 }
 
 // Definition implements the same method as documented on api.Function.
@@ -1377,6 +1436,11 @@ const checkEvery = 1024
 // wasm.FailCanceled for how it ends the call.
 func (ce *callEngine) check(ctx context.Context, m *wasm.ModuleInstance) {
 	ce.checks = 0
+	// A module compiled without the GC proposal has no parking points of its own, so a reclaim waiting for a
+	// call of a Tracked one is answered here.
+	if ce.gcExec.PauseRequested() {
+		ce.gcExec.Safepoint()
+	}
 	if err := m.FailIfClosed(); err != nil {
 		panic(err)
 	}
@@ -1420,12 +1484,12 @@ func (ce *callEngine) call(ctx context.Context, params, results []uint64) (_ []u
 
 	// Before registering, so a collection under way when this call joins sees the parameters.
 	ce.pushValues(params)
-	if ce.f.parent.gcEnabled {
-		ce.gcExec = m.RegisterGCExecutionInto(&ce.gcExecSlot, ce, &ce.gcPause, nil)
-		defer func() {
-			ce.gcExec.Unregister()
-			ce.gcExec = nil
-		}()
+	if ce.f.parent.gcEnabled || m.Tracked {
+		if ce.gcExec == nil {
+			ce.gcExec = m.NewGCExecution()
+		}
+		ce.gcExec.Prepare(ce, nil)
+		defer ce.gcExec.Unregister()
 	}
 
 	ce.inFlight = true
@@ -1438,6 +1502,13 @@ func (ce *callEngine) call(ctx context.Context, params, results []uint64) (_ []u
 		// TODO: ^^ Will not fail if the function was imported from a closed module.
 
 		if v := recover(); v != nil {
+			// A call through a reference to a closed module's function that its own module's close
+			// stopped ends with the exit error, as the compiler's does.
+			if v == wasmruntime.ErrRuntimeCallClosedModule {
+				if closed := m.FailIfClosed(); closed != nil {
+					v = closed
+				}
+			}
 			err = ce.recoverOnCall(ctx, m, v)
 		}
 	}()
@@ -1446,6 +1517,10 @@ func (ce *callEngine) call(ctx context.Context, params, results []uint64) (_ []u
 	// module was closed, so a concurrent close must not recycle the buffer
 	// until we are done with it. See MemoryInstance.callers.
 	ce.slot.Enter()
+	// Right after the slot's store, so the two share the fence a collection's handshake needs.
+	if ce.gcExec != nil {
+		ce.gcExec.Activate()
+	}
 	defer m.ExitCall(ce.slot)
 
 	// Refuse a call that arrives after the module closed. Enter above is a
@@ -2745,7 +2820,7 @@ func (ce *callEngine) callNativeFunc(ctx context.Context, m *wasm.ModuleInstance
 			if ref == 0 {
 				panic(wasmruntime.ErrRuntimeNullReference)
 			}
-			tf := functionFromUintptr(uintptr(ref))
+			tf := cellFromUintptr(uintptr(ref)).callableAnyType()
 
 			frameUnwound := ce.callWithUnwind(ctx, f.moduleInstance, tf, unwindable)
 			frame = &ce.frames[len(ce.frames)-1]
@@ -2762,7 +2837,7 @@ func (ce *callEngine) callNativeFunc(ctx context.Context, m *wasm.ModuleInstance
 			if ref == 0 {
 				panic(wasmruntime.ErrRuntimeNullReference)
 			}
-			tf := functionFromUintptr(uintptr(ref))
+			tf := cellFromUintptr(uintptr(ref)).callableAnyType()
 
 			if tf.moduleInstance != f.moduleInstance {
 				frameUnwound := ce.callWithUnwind(ctx, f.moduleInstance, tf, unwindable)
@@ -3234,7 +3309,7 @@ func (ce *callEngine) callNativeFuncRare(ctx context.Context, m *wasm.ModuleInst
 		}
 		ce.pushValue(wasm.RunGC(ce.f.moduleInstance, wasm.GCCheckRefTest, ref, op.U1, 0, 0, 0, nil))
 	case operationKindGCSafepoint:
-		if atomic.LoadUint32(&ce.gcPause) != 0 {
+		if ce.gcExec.PauseRequested() {
 			ce.gcExec.Safepoint()
 		}
 	case operationKindGC:
@@ -5850,11 +5925,7 @@ func (ce *callEngine) functionForOffset(table *wasm.TableInstance, offset uint64
 		panic(wasmruntime.ErrRuntimeInvalidTableAccess)
 	}
 
-	tf := functionFromUintptr(uintptr(rawPtr))
-	if !tf.typeMatches(expectedTypeID) {
-		panic(wasmruntime.ErrRuntimeIndirectCallTypeMismatch)
-	}
-	return tf
+	return cellFromUintptr(uintptr(rawPtr)).callable(ce.f.moduleInstance, expectedTypeID)
 }
 
 func wasmCompatMax32bits(v1, v2 uint32) uint64 {

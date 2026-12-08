@@ -4,6 +4,8 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
+	"unsafe"
 	"weak"
 
 	"github.com/samyfodil/wazy/api"
@@ -46,16 +48,20 @@ func CollectorEnabled(features api.CoreFeatures) bool {
 //
 // # Standing still without a lock
 //
-// Registering a call and dropping it happen once each per call into a GC-enabled guest, and EnterGo/LeaveGo
-// once each per host call back out of one, so none of the four takes the collector's mutex unless a collection
-// is actually under way (or, once per call that has ever overlapped another, a cell has to be added). Each
-// instead publishes what it did -- took a cell, emptied it, parked, unparked --
-// with an atomic store and *then* reads gc.collecting, while a collection stores gc.collecting and *then*
-// reads the cells and the parked flags in them. sync/atomic is sequentially consistent, so of those two
-// store-then-load pairs at least one side sees the other's store: there is no interleaving in which the
-// collection misses the execution *and* the execution misses the collection. Whichever way round it falls is
-// safe -- the collection waits for the execution to park, or the execution stands still until the collection
-// is over -- and only missing each other would not be.
+// Registering a call and dropping it happen once each per call into a guest whose calls register, and
+// EnterGo/LeaveGo once each per host call back out of one, so none of the four takes the collector's mutex
+// unless a collection is actually under way. Each instead publishes what it did -- started a call, ended it,
+// parked, unparked -- with an atomic store to its own execution's line, and the three that start or resume
+// moving *then* read gc.collecting, while a collection stores gc.collecting and *then* reads every execution's
+// flags. sync/atomic is sequentially consistent, so of those two store-then-load pairs at least one side sees
+// the other's store: there is no interleaving in which the collection misses the execution *and* the execution
+// misses the collection. Whichever way round it falls is safe -- the collection waits for the execution to
+// park, or the execution stands still until the collection is over -- and only missing each other would not be.
+//
+// EnterGo, which only stops moving, needs no such load: a collection that missed its store waits for the
+// execution a little longer, and never scans a stack that is still moving. What the load would buy is waking a
+// collector already waiting, at the price of a fence on every host call; a collector instead also wakes on a
+// timer while it waits (waitParkedLocked).
 //
 // A collection holds gc.mu from before it sets gc.collecting until after it clears it, so anything that does
 // take the mutex is already excluded from a collection in progress and needs no handshake of its own.
@@ -72,41 +78,54 @@ type GCRoots interface {
 	RequestPark()
 }
 
-// GCExecution is one wasm call in flight, registered with a Store so that a collection can find its roots and
-// stop it. An engine creates one per call engine and drops it when the call returns.
+// GCExecution is one call engine's registration with a Store, so that a collection can find the roots of the
+// call it has in flight and stop it. An engine takes one per call engine, once (ModuleInstance.NewGCExecution),
+// and brackets each call with Register and Unregister: two stores to a line of its own, where taking a place
+// in a shared list per call cost a contended compare-and-swap at each end.
 type GCExecution struct {
-	s     *Store
+	s *Store
+	// collecting is &s.gc.collecting, which Activate and Unregister read on every call: one field rather
+	// than a walk through s is what keeps them within the inlining budget.
+	collecting *atomic.Bool
+	// roots and buf are the call's, set by Register and dropped by Unregister, so that between calls the
+	// store's hold on an execution keeps no call engine alive. buf is the call's parameter/result buffer, a
+	// root while the call is registered: its parameters are there until the call starts, and its results once
+	// it is done.
 	roots GCRoots
-	// pause is what the engine polls at its parking points. The collector writes 1 into it; the engine
-	// calls Safepoint when it sees a non-zero value. It is a bare *uint32 rather than an atomic.Uint32
-	// because compiled code loads it by offset from the execution context; every access from Go goes
-	// through sync/atomic, and the compiled-code load is a single aligned word. A stale read only delays
-	// this execution to its next poll.
-	pause *uint32
-	// parked is true while this execution's stack is stable. A collection reads it holding only itself; see
-	// the handshake above.
+	buf   []uint64
+	// pause is what the engine polls at its parking points (PauseRequested). The collector writes 1 into it;
+	// the engine calls Safepoint when it sees a non-zero value. A stale read only delays this execution to
+	// its next poll.
+	pause uint32
+	// active is 1 from Activate to Unregister: a call is in flight. parked is true while its stack is stable.
+	// A collection reads both holding only itself; see the handshake above. active is a plain word rather than
+	// an atomic.Bool because the wrapper's conversions put Activate and Unregister over the inlining budget.
+	active uint32
 	parked atomic.Bool
-	// cell is this execution's place among the calls in flight.
-	cell *gcExecCell
-	// buf is the call's parameter/result buffer, a root for as long as the call is registered: its
-	// parameters are there until the call starts, and its results once it is done.
-	buf []uint64
 }
 
-// gcExecCell is one place in the list of calls in flight. A cell outlives the call that took it: Unregister
-// empties it rather than unlinking it, so the list only ever grows -- to the most calls this store has had in
-// flight at once -- and both walking it and joining it stay off the mutex.
-type gcExecCell struct {
-	exec atomic.Pointer[GCExecution]
-	next *gcExecCell
+// gcExecsPerChunk is how many GCExecutions a gcExecChunk holds.
+const gcExecsPerChunk = 32
+
+// gcExecChunk is a batch of GCExecutions, each alone on its line: calls on different call engines each write
+// their own flags, and must not share a line to do it. The store holds a chunk weakly, so one weak pointer is
+// made per gcExecsPerChunk call engines; an engine's pointer into the chunk keeps all of it alive, which costs
+// nothing more than its memory, since an execution holds nothing between calls.
+type gcExecChunk [gcExecsPerChunk]struct {
+	GCExecution
+	_ [128 - unsafe.Sizeof(GCExecution{})]byte
 }
 
 // gcController is the Store-wide half of the stop-the-world handshake.
 type gcController struct {
 	mu   sync.Mutex
 	cond *sync.Cond
-	// execs is the head of the list of cells holding the calls in flight on this store.
-	execs atomic.Pointer[gcExecCell]
+	// execs are the chunks every GCExecution of this store came from, held weakly. The list is replaced
+	// whole, under mu, when a chunk is added, so a walk without the mutex sees one that is complete.
+	execs atomic.Pointer[[]weak.Pointer[gcExecChunk]]
+	// chunk is where the next GCExecution comes from, at index next. Guarded by mu.
+	chunk *gcExecChunk
+	next  int
 	// collecting is true from the moment one execution decides to collect until it has swept. It is the word
 	// every fast path reads after publishing its own; see the handshake above.
 	collecting atomic.Bool
@@ -123,72 +142,96 @@ func (g *gcController) init() {
 	}
 }
 
-// RegisterGCExecution registers one wasm call in flight. pause is the flag the engine polls at its parking
-// points, which the collector writes into; it must stay valid until Unregister.
-func (s *Store) RegisterGCExecution(roots GCRoots, pause *uint32) *GCExecution {
-	return s.publishGCExecution(&GCExecution{s: s, roots: roots, pause: pause})
-}
-
-// RegisterGCExecutionInto is RegisterGCExecution registering e, so that an engine making call after call can keep
-// one GCExecution rather than allocate one per call, with buf the call's parameter/result buffer. e must not be
-// registered already. Reusing it after Unregister is safe: once Unregister returns, no collection holds e any
-// more (see the handshake above).
-func (s *Store) RegisterGCExecutionInto(e *GCExecution, roots GCRoots, pause *uint32, buf []uint64) *GCExecution {
-	e.s, e.roots, e.pause, e.buf = s, roots, pause, buf
-	// Only a reused e can still be marked parked, and it must not be once it is published. An atomic store
-	// is a locked instruction on amd64, so skip it in the common case where there is nothing to clear.
-	if e.parked.Load() {
-		e.parked.Store(false)
-	}
-	return s.publishGCExecution(e)
-}
-
-// publishGCExecution makes e, filled in and not parked, visible to collections.
-func (s *Store) publishGCExecution(e *GCExecution) *GCExecution {
+// NewGCExecution returns an execution for one call engine to register its calls with: the store hands them out
+// a chunk at a time. It is called once per call engine, on its first call that registers.
+func (s *Store) NewGCExecution() *GCExecution {
 	g := &s.gc
-	e.cell = g.take(e)
-	// The cell became visible to a collection the moment take filled it, so a collection already scanning
-	// may have this call in hand before it has run an instruction: it must stand still rather than start.
-	// A collection that instead published itself first is one this load sees; only one of the two can miss
-	// the other, and the one that saw asks the pair to stop.
-	if g.collecting.Load() {
-		e.waitOut()
-	}
-	return e
-}
-
-// take puts e in an empty cell, adding one when every cell is taken. Adding is the only part that needs the
-// mutex, and happens once per call that has ever been in flight beside another.
-func (g *gcController) take(e *GCExecution) *gcExecCell {
-	for c := g.execs.Load(); c != nil; c = c.next {
-		// The load is what keeps this cheap when several calls start at once: a taken cell is read, not
-		// written, so only the one call that finds a cell empty pays for the exclusive line.
-		if c.exec.Load() == nil && c.exec.CompareAndSwap(nil, e) {
-			return c
-		}
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.init()
-	c := &gcExecCell{next: g.execs.Load()}
-	c.exec.Store(e)
-	g.execs.Store(c)
-	return c
+	if g.chunk == nil || g.next == gcExecsPerChunk {
+		g.chunk, g.next = new(gcExecChunk), 0
+		// A new list rather than an append in place: a walk may be reading the old one without the mutex.
+		var chunks []weak.Pointer[gcExecChunk]
+		if old := g.execs.Load(); old != nil {
+			chunks = make([]weak.Pointer[gcExecChunk], 0, len(*old)+1)
+			for _, p := range *old {
+				if p.Value() != nil {
+					chunks = append(chunks, p)
+				}
+			}
+		}
+		chunks = append(chunks, weak.Make(g.chunk))
+		g.execs.Store(&chunks)
+	}
+	e := &g.chunk[g.next].GCExecution
+	g.next++
+	e.s, e.collecting = s, &g.collecting
+	return e
 }
 
-// Unregister drops this execution, waking a collector that is waiting for it to stop.
-func (e *GCExecution) Unregister() {
-	if e == nil {
+// forEachActive calls f with every execution that has a call in flight, until f returns false.
+func (g *gcController) forEachActive(f func(e *GCExecution) bool) {
+	chunks := g.execs.Load()
+	if chunks == nil {
 		return
 	}
-	// The compare is what keeps a second Unregister from evicting whichever call took the cell after this
-	// one. Emptying the cell is all it takes to leave the collector's sight; the wait is for the collection
-	// that may already have this execution in hand, whose scan has to finish before the caller is free to
-	// hand its stack back to a pool.
-	if e.cell.exec.CompareAndSwap(e, nil) && e.s.gc.collecting.Load() {
+	for _, p := range *chunks {
+		chunk := p.Value()
+		if chunk == nil {
+			continue
+		}
+		for i := range chunk {
+			if e := &chunk[i].GCExecution; atomic.LoadUint32(&e.active) != 0 && !f(e) {
+				return
+			}
+		}
+	}
+}
+
+// Prepare readies e for a call whose roots are roots and buf; Activate then starts it. e must not have a call
+// registered. They are two steps so that an engine can put Activate's store right beside the one its CallSlot
+// makes (CallSlot.Enter), where the fence the pair needs is paid once for both.
+func (e *GCExecution) Prepare(roots GCRoots, buf []uint64) {
+	e.roots, e.buf = roots, buf
+	// A call a host function's panic unwound past LeaveGo can leave e marked parked, and it must not be once
+	// the call is visible. An atomic store is a locked instruction on amd64, so skip it in the common case.
+	if e.parked.Load() {
+		e.parked.Store(false)
+	}
+}
+
+// Activate makes the call Prepare readied visible to a collection. It is small enough to inline, which is why
+// the nil check is the caller's.
+func (e *GCExecution) Activate() {
+	atomic.StoreUint32(&e.active, 1)
+	// The call became visible to a collection with that store, so a collection already scanning may have it
+	// in hand before it has run an instruction: it must stand still rather than start. A collection that
+	// instead published itself first is one this load sees; only one of the two can miss the other, and the
+	// one that saw asks the pair to stop.
+	if e.collecting.Load() {
 		e.waitOut()
 	}
-	e.buf = nil
+}
+
+// PauseRequested reports whether a collection asked e's call to stop at its next parking point.
+func (e *GCExecution) PauseRequested() bool {
+	return e != nil && atomic.LoadUint32(&e.pause) != 0
+}
+
+// Unregister marks the end of the call on e, waking a collector that is waiting for it to stop. It also ends
+// a call that was prepared and never activated, and a second call does nothing more. It is small enough to
+// inline, which is why the nil check is the caller's.
+func (e *GCExecution) Unregister() {
+	// Clearing active is all it takes to leave the collector's sight; the wait is for a collection under way,
+	// which must be over before the caller is free to hand its stack back to a pool.
+	atomic.StoreUint32(&e.active, 0)
+	if e.collecting.Load() {
+		e.waitOut()
+	}
+	// Only roots: it names the call engine, and through it a module, which an idle execution must not keep
+	// alive. buf is only ever the caller's slice, and the next Prepare replaces it.
+	e.roots = nil
 }
 
 // Safepoint is called by an engine when it sees its pause flag set, at a point where its wasm stack is stable.
@@ -215,11 +258,11 @@ func (e *GCExecution) parkLocked() {
 				g.cond.Wait()
 			}
 			e.parked.Store(false)
-			atomic.StoreUint32(e.pause, 0)
+			atomic.StoreUint32(&e.pause, 0)
 			continue
 		}
 		if !g.wanted.Load() {
-			atomic.StoreUint32(e.pause, 0)
+			atomic.StoreUint32(&e.pause, 0)
 			return
 		}
 		// Nobody is collecting and one is wanted, so this execution runs it. Publishing that before reading
@@ -227,38 +270,60 @@ func (e *GCExecution) parkLocked() {
 		g.wanted.Store(false)
 		g.collecting.Store(true)
 		e.parked.Store(true)
-		for c := g.execs.Load(); c != nil; c = c.next {
-			if other := c.exec.Load(); other != nil && other != e {
-				atomic.StoreUint32(other.pause, 1)
+		g.forEachActive(func(other *GCExecution) bool {
+			if other != e {
+				atomic.StoreUint32(&other.pause, 1)
 				other.roots.RequestPark()
 			}
-		}
-		for !g.othersParkedLocked(e) {
-			g.cond.Wait()
+			return true
+		})
+		for poll := gcParkPollMin; !g.othersParkedLocked(e); {
+			g.waitParkedLocked(&poll)
 		}
 		e.s.collectGarbageLocked()
 		g.collecting.Store(false)
 		e.parked.Store(false)
-		for c := g.execs.Load(); c != nil; c = c.next {
-			if other := c.exec.Load(); other != nil {
-				atomic.StoreUint32(other.pause, 0)
-			}
-		}
+		g.forEachActive(func(other *GCExecution) bool {
+			atomic.StoreUint32(&other.pause, 0)
+			return true
+		})
 		g.cond.Broadcast()
 		return
 	}
 }
 
-// othersParkedLocked reports whether every call in flight but self is standing still. A cell that fills after
-// this has looked at it holds an execution that saw the collection and parks at its first parking point, and
-// one that empties holds an execution that will not touch its stack again; see the handshake above.
+const (
+	// gcParkPollMin and gcParkPollMax bound how long a collector waiting for executions to park sleeps before
+	// it looks again without having been woken.
+	gcParkPollMin = 10 * time.Microsecond
+	gcParkPollMax = time.Millisecond
+)
+
+// waitParkedLocked waits for an execution to park, or for *poll to pass, which it then doubles up to
+// gcParkPollMax. An execution parking at a safepoint wakes the collector, but one entering Go does not (see
+// the handshake above), so a collector that only waited to be woken could wait for as long as a host function
+// runs. g.mu must be held.
+func (g *gcController) waitParkedLocked(poll *time.Duration) {
+	t := time.AfterFunc(*poll, func() {
+		g.mu.Lock()
+		g.cond.Broadcast()
+		g.mu.Unlock()
+	})
+	g.cond.Wait()
+	t.Stop()
+	*poll = min(2**poll, gcParkPollMax)
+}
+
+// othersParkedLocked reports whether every call in flight but self is standing still. A call that starts after
+// this has looked at its execution saw the collection and parks at its first parking point, and one that ends
+// will not touch its stack again; see the handshake above.
 func (g *gcController) othersParkedLocked(self *GCExecution) bool {
-	for c := g.execs.Load(); c != nil; c = c.next {
-		if e := c.exec.Load(); e != nil && e != self && !e.parked.Load() {
-			return false
-		}
-	}
-	return true
+	parked := true
+	g.forEachActive(func(e *GCExecution) bool {
+		parked = e == self || e.parked.Load()
+		return parked
+	})
+	return parked
 }
 
 // EnterGo marks this execution stable for the duration of a Go call made from wasm -- a host function, or
@@ -276,21 +341,9 @@ func (e *GCExecution) EnterGo() {
 
 // enterGo is EnterGo's body, split out so EnterGo itself stays under the inliner's budget. Every host call
 // runs EnterGo, and for a guest without the GC proposal e is nil -- that case has to stay a compare and a
-// branch at the call site, not a call.
+// branch at the call site, not a call. It does not wake a collector already waiting; see the handshake above.
 func (e *GCExecution) enterGo() {
 	e.parked.Store(true)
-	if e.s.gc.collecting.Load() {
-		e.wake()
-	}
-}
-
-// wake tells a collection already under way that this execution has stopped moving. It is the mutex, not the
-// flag above, that makes the wakeup impossible to lose: the collector only ever waits holding it.
-func (e *GCExecution) wake() {
-	g := &e.s.gc
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.cond.Broadcast()
 }
 
 // LeaveGo resumes an execution that EnterGo parked.
@@ -327,15 +380,8 @@ func (e *GCExecution) waitOut() {
 	e.parked.Store(false)
 }
 
-// RegisterGCExecution is Store.RegisterGCExecution, reachable from the engines through a module instance.
-func (m *ModuleInstance) RegisterGCExecution(roots GCRoots, pause *uint32) *GCExecution {
-	return m.s.RegisterGCExecution(roots, pause)
-}
-
-// RegisterGCExecutionInto is Store.RegisterGCExecutionInto, reachable from the engines through a module instance.
-func (m *ModuleInstance) RegisterGCExecutionInto(e *GCExecution, roots GCRoots, pause *uint32, buf []uint64) *GCExecution {
-	return m.s.RegisterGCExecutionInto(e, roots, pause, buf)
-}
+// NewGCExecution is Store.NewGCExecution, reachable from the engines through a module instance.
+func (m *ModuleInstance) NewGCExecution() *GCExecution { return m.s.NewGCExecution() }
 
 // GCLiveObjects is how many objects the store's heap holds. It exists for tests, which have no other way to
 // see a collection happen: nothing about reclamation is observable through the public API.
@@ -354,11 +400,12 @@ func (s *Store) RequestGC() {
 		return
 	}
 	if g.wanted.Load() {
-		for c := g.execs.Load(); c != nil; c = c.next {
-			if e := c.exec.Load(); e != nil && atomic.LoadUint32(e.pause) == 0 {
-				atomic.StoreUint32(e.pause, 1)
+		g.forEachActive(func(e *GCExecution) bool {
+			if atomic.LoadUint32(&e.pause) == 0 {
+				atomic.StoreUint32(&e.pause, 1)
 			}
-		}
+			return true
+		})
 		return
 	}
 	g.mu.Lock()
@@ -368,11 +415,10 @@ func (s *Store) RequestGC() {
 		return
 	}
 	g.wanted.Store(true)
-	for c := g.execs.Load(); c != nil; c = c.next {
-		if e := c.exec.Load(); e != nil {
-			atomic.StoreUint32(e.pause, 1)
-		}
-	}
+	g.forEachActive(func(e *GCExecution) bool {
+		atomic.StoreUint32(&e.pause, 1)
+		return true
+	})
 	// Nobody is rung. The execution that asked notices its own flag at its next parking point, and that is where
 	// the collection starts and rings the rest.
 }
@@ -405,16 +451,15 @@ func (s *Store) collectGarbageLocked() {
 	}
 
 	complete := true
-	for c := s.gc.execs.Load(); c != nil; c = c.next {
-		if e := c.exec.Load(); e != nil {
-			for _, w := range e.buf {
-				mark(w)
-			}
-			if !e.roots.ScanGCRoots(mark) {
-				complete = false
-			}
+	s.gc.forEachActive(func(e *GCExecution) bool {
+		for _, w := range e.buf {
+			mark(w)
 		}
-	}
+		if !e.roots.ScanGCRoots(mark) {
+			complete = false
+		}
+		return true
+	})
 	if !complete {
 		// Something live may be unmarked, so nothing can be freed. Try again after as many allocations as a
 		// collection that freed nothing would have waited for.
@@ -462,27 +507,50 @@ func (s *Store) collectGarbageLocked() {
 }
 
 // scanModuleRootsLocked visits every reference held outside a wasm stack: the globals and tables of every
-// module instance on the store.
+// module instance on the store, and of every closed one still alive.
 func (s *Store) scanModuleRootsLocked(mark func(uint64)) {
 	s.mux.RLock()
 	defer s.mux.RUnlock()
 	for m := s.moduleList; m != nil; m = m.next {
-		for _, g := range m.Globals {
-			if g == nil || !g.Type.ValType.IsRef() {
-				continue
-			}
-			// Value(), not Val: the native engine keeps a module's globals in its own opaque context, so
-			// the GlobalInstance field is not where the live value is.
-			lo, _ := g.Value()
-			mark(lo)
+		m.scanRoots(mark)
+	}
+	for _, p := range s.closedRoots {
+		if m := p.Value(); m != nil {
+			m.scanRoots(mark)
 		}
-		for _, t := range m.Tables {
-			if t == nil {
-				continue
-			}
-			for _, r := range t.References {
-				mark(uint64(r))
-			}
+	}
+}
+
+// holdsReferences reports whether m has a table or a reference-typed global.
+func (m *ModuleInstance) holdsReferences() bool {
+	if len(m.Tables) > 0 {
+		return true
+	}
+	for _, g := range m.Globals {
+		if g != nil && g.Type.ValType.IsRef() {
+			return true
+		}
+	}
+	return false
+}
+
+// scanRoots visits the references in m's globals and tables.
+func (m *ModuleInstance) scanRoots(mark func(uint64)) {
+	for _, g := range m.Globals {
+		if g == nil || !g.Type.ValType.IsRef() {
+			continue
+		}
+		// Value(), not Val: the native engine keeps a module's globals in its own opaque context, so
+		// the GlobalInstance field is not where the live value is.
+		lo, _ := g.Value()
+		mark(lo)
+	}
+	for _, t := range m.Tables {
+		if t == nil {
+			continue
+		}
+		for _, r := range t.References {
+			mark(uint64(r))
 		}
 	}
 }

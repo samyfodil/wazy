@@ -7,6 +7,7 @@ import (
 
 	"github.com/samyfodil/wazy/api"
 	"github.com/samyfodil/wazy/internal/testing/require"
+	"github.com/samyfodil/wazy/internal/wasmruntime"
 )
 
 // refTableOwner is
@@ -151,18 +152,25 @@ func newRefGroupRuntime(t *testing.T, cfg RuntimeConfig) (context.Context, Runti
 	return ctx, r
 }
 
-// requireNotReachedFromClosed has holder call the closed module's function, which stores into its own
-// memory. Without gc, a module instantiated first takes the closed one's buffer if it was pooled, and the
-// store must not land in it. With gc, collections run first, and the closed module's code and context must
-// still be there.
+// requireNotReachedFromClosed has holder call the closed module's function through the reference it holds,
+// which traps. Without gc, a module instantiated first takes the closed one's buffer if it was pooled, and
+// nothing may land in it. With gc, collections run first, and the reference must still trap rather than
+// reach freed code.
 func requireNotReachedFromClosed(ctx context.Context, t *testing.T, r Runtime, holder api.Module, gc bool) {
+	t.Helper()
+	requireCallFromHolder(ctx, t, r, holder, gc, wasmruntime.ErrRuntimeCallClosedModule)
+}
+
+// requireCallFromHolder is requireNotReachedFromClosed for a module that never closed, failing to
+// instantiate instead, whose reference stays callable (want nil) and must still run against its own memory.
+func requireCallFromHolder(ctx context.Context, t *testing.T, r Runtime, holder api.Module, gc bool, want error) {
 	t.Helper()
 	if gc {
 		for range 3 {
 			goruntime.GC()
 		}
 		_, err := holder.ExportedFunction("go").Call(ctx)
-		require.NoError(t, err)
+		requireErrorOrNil(t, err, want)
 		return
 	}
 	survivor, err := r.InstantiateWithConfig(ctx, lateCallModule,
@@ -171,7 +179,7 @@ func requireNotReachedFromClosed(ctx context.Context, t *testing.T, r Runtime, h
 	mem := survivor.Memory()
 	require.True(t, mem.Write(0, []byte{0xAA, 0xAA, 0xAA, 0xAA}))
 	_, err = holder.ExportedFunction("go").Call(ctx)
-	require.NoError(t, err)
+	requireErrorOrNil(t, err, want)
 	got, ok := mem.ReadUint32Le(0)
 	require.True(t, ok)
 	if got != 0xAAAAAAAA {
@@ -180,9 +188,9 @@ func requireNotReachedFromClosed(ctx context.Context, t *testing.T, r Runtime, h
 }
 
 // A reference to a function crosses to another module through a table, a global or a function's
-// parameter, and stays callable after its module closes: the module's memory and code must stay with it,
-// and go once the holder closes too.
-func TestReferenceKeepsItsModule(t *testing.T) {
+// parameter, and traps once its module closes. The module's memory stays for as long as a call may still be
+// running its code -- here until the holder closes too, since nothing reclaims a group of two.
+func TestReferenceToAClosedModuleTraps(t *testing.T) {
 	for _, rt := range refGroupRuntimes() {
 		for _, tc := range []struct {
 			name       string
@@ -230,8 +238,9 @@ func TestReferenceKeepsItsModule(t *testing.T) {
 	}
 }
 
-// A start function handed its function to another module and trapped, so the instantiation failed, and
-// nothing kept the module for the reference the other held.
+// A start function handed its function to another module and trapped, so the instantiation failed. What a
+// failed instantiation did stays done, so its reference was not revoked: it stays callable, and its module
+// stays with it.
 func TestReferenceKeepsAModuleThatFailedToInstantiate(t *testing.T) {
 	for _, rt := range refGroupRuntimes() {
 		t.Run(rt.name, func(t *testing.T) {
@@ -241,8 +250,17 @@ func TestReferenceKeepsAModuleThatFailedToInstantiate(t *testing.T) {
 			_, err = r.InstantiateWithConfig(ctx, refPassedThenTrap, NewModuleConfig().WithName("leaker"))
 			require.Error(t, err)
 
-			requireNotReachedFromClosed(ctx, t, r, holder, true)
+			requireCallFromHolder(ctx, t, r, holder, true, nil)
 		})
+	}
+}
+
+func requireErrorOrNil(t *testing.T, err, want error) {
+	t.Helper()
+	if want == nil {
+		require.NoError(t, err)
+	} else {
+		require.ErrorIs(t, err, want)
 	}
 }
 
