@@ -460,8 +460,8 @@ func (ce *callEngine) releaseBuffers() {
 	b := ce.buffers
 	stack, frames := ce.stack, ce.frames
 	ce.buffers, ce.stack, ce.frames = nil, nil, nil
-	if b == nil || cap(frames) > maxPooledFrames {
-		return // a snapshot restored its own slices into this call, or the frames grew too far to clear cheaply
+	if cap(frames) > maxPooledFrames {
+		return // the frames grew too far to clear cheaply
 	}
 	clear(frames[:cap(frames)])
 	b.stack, b.frames = stack[:0], frames[:0]
@@ -608,7 +608,6 @@ type function struct {
 type snapshot struct {
 	stack  []uint64
 	frames []callFrame
-	pc     uint64
 
 	ret []uint64
 
@@ -617,7 +616,8 @@ type snapshot struct {
 	roots *wasm.CodeRootsHandle
 }
 
-// Snapshot implements the same method as documented on api.Snapshotter.
+// Snapshot implements the same method as documented on api.Snapshotter. It is taken in a host function, whose
+// frame is the top one: restoring it returns from that host call.
 func (ce *callEngine) Snapshot() api.Snapshot {
 	s := &snapshot{
 		stack:  slices.Clone(ce.stack),
@@ -635,8 +635,20 @@ func (s *snapshot) Restore(ret []uint64) {
 	panic(s)
 }
 
-func (s *snapshot) canRestore(ce *callEngine, _ int) bool {
-	return s.ce == ce
+// canRestore reports whether this unwind has reached the Go call running the frame that called the host
+// function the snapshot was taken in. The interpreter runs each frame in a Go call of its own, so a restore
+// can only land in one still running: the same function, at the same depth, on the same stack base. Its
+// position in that function is the snapshot's, which restoreLocked puts back.
+func (s *snapshot) canRestore(ce *callEngine, callerFrameCount int) bool {
+	n := len(s.frames) - 1
+	if s.ce != ce || n < 1 || callerFrameCount != n {
+		return false
+	}
+	if host := s.frames[n].f.parent; host.goModuleFn == nil && host.goFn == nil {
+		return false // not taken in a host function: there is no call to return from
+	}
+	cur, at := ce.frames[n-1], s.frames[n-1]
+	return cur.f == at.f && cur.base == at.base
 }
 
 func (s *snapshot) doRestore(_ *callEngine, _ int) {
@@ -645,15 +657,34 @@ func (s *snapshot) doRestore(_ *callEngine, _ int) {
 	s.ce.f.moduleInstance.ExcludeCollections(s.restoreLocked)
 }
 
+// restoreLocked puts back the snapshot's stack and frames as the host function's call would have left them
+// had it returned ret. They are copies, so the snapshot can be restored again.
 func (s *snapshot) restoreLocked() {
 	ce := s.ce
+	n := len(s.frames) - 1
+	typ := s.frames[n].f.funcType
+	params, results := typ.ParamNumInUint64, typ.ResultNumInUint64
 
-	ce.stack = s.stack
-	ce.frames = s.frames
-	ce.buffers = nil // the snapshot still holds these slices, so they must not reach the pool
-	ce.frames[len(ce.frames)-1].pc = s.pc
+	// The host function's parameters and results share the stack's top words, results first, and the
+	// return drops whatever the parameters had over them. See callGoFuncWithStack.
+	stack := slices.Clone(s.stack)
+	copy(stack[len(stack)-max(params, results):], s.ret)
+	if params > results {
+		stack = stack[:len(stack)-(params-results)]
+	}
+	ce.stack = stack
+	ce.frames = slices.Clone(s.frames[:n])
 
-	copy(ce.stack[len(ce.stack)-len(s.ret):], s.ret)
+	// The caller goes on after the call: past it, or out of the frame for a tail call that ran as a plain one.
+	frame := &ce.frames[n-1]
+	switch op := &frame.f.parent.body[frame.pc]; op.Kind {
+	case operationKindTailCallReturnCallIndirect, operationKindReturnCallRef:
+		us := frame.f.parent.sideTable[op.U3]
+		ce.drop(us[0])
+		frame.pc = us[1]
+	default:
+		frame.pc++
+	}
 }
 
 // Error implements the same method on error.

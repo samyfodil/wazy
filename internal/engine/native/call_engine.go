@@ -1259,8 +1259,14 @@ func (c *callEngine) cloneStack(l uintptr) (newSP, newFP, newTop uintptr, newSta
 // cloneStackInto copies the live stack into newStack (already allocated, and at
 // least the current stack's used size) and returns the relocated SP/FP/top.
 func (c *callEngine) cloneStackInto(newStack []byte) (newSP, newFP, newTop uintptr) {
-	relSp := c.stackTop - uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall))
-	relFp := c.stackTop - c.execCtx.framePointerBeforeGoCall
+	return copyStackInto(c.stackTop, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall, newStack)
+}
+
+// copyStackInto copies the used part of a stack, from sp up to top, into newStack and returns sp, fp and top
+// relocated to it. The pointers the copy holds into itself are adjustClonedStack's to fix.
+func copyStackInto(top, sp, fp uintptr, newStack []byte) (newSP, newFP, newTop uintptr) {
+	relSp := top - sp
+	relFp := top - fp
 
 	// Copy the existing contents in the previous Go-allocated stack into the new
 	// one. The stack pointers are raw uintptr addresses, so we build the []byte
@@ -1269,7 +1275,7 @@ func (c *callEngine) cloneStackInto(newStack []byte) (newSP, newFP, newTop uintp
 	var prevStackAligned, newStackAligned []byte
 	{
 		sh := (*sliceHeader)(unsafe.Pointer(&prevStackAligned))
-		sh.Data = c.stackTop - relSp
+		sh.Data = sp
 		sh.Len = int(relSp)
 		sh.Cap = int(relSp)
 	}
@@ -1399,18 +1405,24 @@ func (s *snapshot) doRestore() {
 	s.c.parent.module.ExcludeCollections(s.restoreLocked)
 }
 
+// restoreLocked resumes the call on a copy of the snapshot's stack: what runs after a restore writes to the
+// stack it runs on, and the snapshot must stay as it was to be restored again -- and must not reach the stack
+// pool, as the stack this call ends on does.
 func (s *snapshot) restoreLocked() {
-	spp := *(**uint64)(unsafe.Pointer(&s.sp))
+	stack := platform.MakeStack(len(s.stack))
+	sp, fp, top := copyStackInto(s.top, s.sp, s.fp, stack)
+	adjustClonedStack(s.sp, s.top, sp, fp, top)
+	spp := *(**uint64)(unsafe.Pointer(&sp))
 	view := goCallStackView(spp)
 	copy(view, s.ret)
 
 	c := s.c
-	c.stack = s.stack
-	c.stackTop = s.top
+	c.stack = stack
+	c.stackTop = top
 	ec := &c.execCtx
 	ec.stackBottomPtr = c.stackCheckLimitPtr(0)
 	ec.stackPointerBeforeGoCall = spp
-	ec.framePointerBeforeGoCall = s.fp
+	ec.framePointerBeforeGoCall = fp
 	ec.goCallReturnAddress = s.returnAddress
 	ec.savedRegisters = s.savedRegisters
 }

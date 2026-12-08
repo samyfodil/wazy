@@ -278,8 +278,7 @@ func TestReclaimKeepsAModuleASnapshotIsIn(t *testing.T) {
 		// cannot resume one whose Go call has returned.
 		interpreter bool
 	}{
-		// TODO: the interpreter resumes neither: see snapshot.doRestore in internal/engine/interpreter.
-		{"live frame", snapshotJumpingModule, false},
+		{"live frame", snapshotJumpingModule, true},
 		{"returned frame", snapshottingModule, false},
 	} {
 		for _, rt := range refGroupRuntimes() {
