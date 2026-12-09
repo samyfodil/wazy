@@ -303,7 +303,7 @@ func ptrU32(v uint32) *uint32 { return &v }
 // endCall is what the wrapper does once the AsyncHostFunc returns: it applies
 // the completion made while the invocation ran, if any.
 func endCall(ac *AsyncCall) error {
-	if c, ok := ac.finish(); ok {
+	if c, ok := ac.finish(acIdle); ok {
 		return ac.in.applyQueued(c)
 	}
 	return nil
@@ -354,11 +354,11 @@ func TestAsyncCall_FinishWaitsForClaimedCompletion(t *testing.T) {
 	go func() {
 		ac.call.Store(acStashedCancelled)
 	}()
-	c, ok := ac.finish()
+	c, ok := ac.finish(acIdle)
 	if !ok || !c.cancelled || ac.call.Load() != acIdle {
 		t.Fatalf("finish = %+v %v, state %d", c, ok, ac.call.Load())
 	}
-	if _, ok := ac.finish(); ok {
+	if _, ok := ac.finish(acIdle); ok {
 		t.Fatal("a second finish returned a completion")
 	}
 }

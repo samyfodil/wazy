@@ -55,13 +55,12 @@ type AsyncCall struct {
 	// (acClaimed) or has been (acStashed with its results in early, or
 	// acStashedCancelled). Such a completion may come from a goroutine the
 	// host started, as well as from the invocation itself, so only the
-	// wrapper, once the invocation returns, applies it.
+	// wrapper, once the invocation returns, applies it. A sync-lowered call
+	// under CallAsync that returned unresolved waits on a hold (acHeld), and
+	// a completion after its wait ended is dropped (acDropped).
 	call     atomic.Uint32
 	resolved bool
 	early    []abi.Value
-	// post, when set, is the hold a sync-lowered call under CallAsync waits
-	// on: a completion made after the invocation returned goes through it.
-	post func(fn func() error)
 }
 
 const (
@@ -70,6 +69,8 @@ const (
 	acClaimed
 	acStashed
 	acStashedCancelled
+	acHeld
+	acDropped
 )
 
 // stash hands c to the wrapper if the AsyncHostFunc invocation is still on
@@ -96,26 +97,31 @@ func (ac *AsyncCall) stash(c asyncCompletion) bool {
 	}
 }
 
-// postHeld hands c to the hold the call waits on, if it has one, reporting
-// whether it did.
+// postHeld posts c to the scheduler if the call waits on a hold for it,
+// reporting whether c is taken care of.
 func (ac *AsyncCall) postHeld(c asyncCompletion) bool {
-	if ac.post == nil {
-		return false
+	for {
+		switch ac.call.Load() {
+		case acHeld:
+			if ac.call.CompareAndSwap(acHeld, acStashed) {
+				ac.in.sched.ext.post(func() error { return ac.in.applyQueued(c) }, true)
+				return true
+			}
+		case acDropped:
+			return true
+		default:
+			return false
+		}
 	}
-	if !ac.call.CompareAndSwap(acIdle, acStashed) {
-		panic(fmt.Errorf("component/instance: async import: Resolve/ResolveCancelled called twice"))
-	}
-	ac.post(func() error { return ac.in.applyQueued(c) })
-	return true
 }
 
-// finish ends the AsyncHostFunc invocation, returning the completion made
-// while it ran, if any.
-func (ac *AsyncCall) finish() (asyncCompletion, bool) {
+// finish ends the AsyncHostFunc invocation, leaving the call in idle,
+// returning the completion made while it ran, if any.
+func (ac *AsyncCall) finish(idle uint32) (asyncCompletion, bool) {
 	for {
 		switch ac.call.Load() {
 		case acRunning:
-			if ac.call.CompareAndSwap(acRunning, acIdle) {
+			if ac.call.CompareAndSwap(acRunning, idle) {
 				return asyncCompletion{}, false
 			}
 		case acClaimed:
@@ -271,29 +277,41 @@ func syncOverAsync(in *Instance, name string, fn AsyncHostFunc) HostFunc {
 		ac := &st.ac
 		ac.in, ac.st = in, st
 		ac.call.Store(acRunning)
-		if in.asyncActive.Load() {
+		if err := fn(ctx, args, ac); err != nil {
+			return nil, err
+		}
+		idle := acIdle
+		if in.asyncActive.Load() && ac.call.Load() == acRunning {
 			// CallAsync lets the host complete the call from any goroutine,
-			// so the call waits for it until ctx ends.
-			ac.post = in.sched.hold()
+			// so the call waits for it until ctx ends. Whichever of a
+			// completion, ctx and the return moves the call out of acHeld
+			// ends the hold.
+			idle = acHeld
+			x := &in.sched.ext
+			x.add()
 			waiting := true
 			stop := context.AfterFunc(ctx, func() {
-				ac.post(func() error {
-					if !waiting {
-						return nil
-					}
-					return ctx.Err()
-				})
+				if ac.call.CompareAndSwap(acHeld, acDropped) {
+					x.post(func() error {
+						if !waiting {
+							return nil
+						}
+						return ctx.Err()
+					}, true)
+				}
 			})
 			defer func() {
 				waiting = false
 				stop()
-				ac.post(func() error { return nil })
+				if ac.call.CompareAndSwap(acHeld, acDropped) {
+					x.release()
+				}
 			}()
 		}
-		if err := fn(ctx, args, ac); err != nil {
-			return nil, err
-		}
-		if c, ok := ac.finish(); ok {
+		if c, ok := ac.finish(idle); ok {
+			if idle == acHeld { // the completion beat finish to the hold
+				in.sched.ext.release()
+			}
 			if err := in.applyQueued(c); err != nil {
 				return nil, err
 			}
@@ -664,7 +682,7 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 		if ferr != nil {
 			panic(fmt.Errorf("component/instance: async import %q %q: %w", iface, funcName, ferr))
 		}
-		if c, ok := ac.finish(); ok {
+		if c, ok := ac.finish(acIdle); ok {
 			if err := in.applyQueued(c); err != nil {
 				panic(err)
 			}
