@@ -163,7 +163,7 @@ func (ac *AsyncCall) Resolve(results []abi.Value) {
 		// inside a scheduler thunk, or inside another host call (an import,
 		// or a stream/future completion callback) -- all provably on the
 		// driving goroutine.
-		panic(fmt.Errorf("component/instance: async import: Resolve called outside the instance scheduler; external completion requires CallAsync (not yet implemented)"))
+		panic(fmt.Errorf("component/instance: async import: Resolve called outside the instance scheduler; complete it from another goroutine through Instance.Hold"))
 	}
 	ac.resolved = true
 	if err := ac.st.applyResolve(results); err != nil {
@@ -210,7 +210,7 @@ func (ac *AsyncCall) ResolveCancelled() {
 		panic(fmt.Errorf("component/instance: async import: Resolve/ResolveCancelled called twice"))
 	}
 	if !ac.in.sched.pumping && ac.in.inHostCall == 0 {
-		panic(fmt.Errorf("component/instance: async import: ResolveCancelled called outside the instance scheduler; external completion requires CallAsync (not yet implemented)"))
+		panic(fmt.Errorf("component/instance: async import: ResolveCancelled called outside the instance scheduler; complete it from another goroutine through Instance.Hold"))
 	}
 	if !ac.st.cancellationRequested {
 		panic(fmt.Errorf("component/instance: async import: ResolveCancelled called without a prior subtask.cancel request"))

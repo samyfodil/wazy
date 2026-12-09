@@ -367,7 +367,7 @@ func TestAsyncCall_Resolve_OutsideSchedulerTraps(t *testing.T) {
 	st := newSubtask()
 	st.resolveFn = func([]abi.Value) error { return nil }
 	ac := &AsyncCall{in: &Instance{sched: &sched{}}, st: st} // not running, sched.pumping=false
-	requirePanicContains(t, "external completion requires CallAsync", func() { ac.Resolve(nil) })
+	requirePanicContains(t, "through Instance.Hold", func() { ac.Resolve(nil) })
 }
 
 func TestAsyncCall_Resolve_ApplyResolveErrorTraps(t *testing.T) {
@@ -502,7 +502,7 @@ func TestAsyncCall_ResolveCancelled_OutsideSchedulerTraps(t *testing.T) {
 	st := newSubtask()
 	st.cancellationRequested = true
 	ac := &AsyncCall{in: &Instance{sched: &sched{}}, st: st} // not running, sched.pumping=false
-	requirePanicContains(t, "external completion requires CallAsync", func() { ac.ResolveCancelled() })
+	requirePanicContains(t, "through Instance.Hold", func() { ac.ResolveCancelled() })
 }
 
 // ------- guestAsyncTarget.toProvider / fromProvider -------

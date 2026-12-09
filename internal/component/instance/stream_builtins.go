@@ -360,7 +360,7 @@ func requireFutureEnd(in *Instance, name string, i uint32, side endSide, elemDes
 // sched.drive.
 func wrapSchedErr(name string, err error) error {
 	if errors.Is(err, errAsyncDeadlock) {
-		return fmt.Errorf("component/instance: %s: deadlock: no pending event and the run queue is empty; an import resolved externally requires CallAsync (not yet implemented)", name)
+		return fmt.Errorf("component/instance: %s: deadlock: no pending event and the run queue is empty; an import completed from another goroutine needs Instance.Hold", name)
 	}
 	return fmt.Errorf("component/instance: %s: %w", name, err)
 }

@@ -272,7 +272,7 @@ func waitableSetWaitHostFunc(in *Instance, canon binary.Canon, memMod api.Module
 			ws.numWaiting--
 			if err != nil {
 				if errors.Is(err, errAsyncDeadlock) {
-					panic(fmt.Errorf("component/instance: waitable-set.wait: deadlock: waitable-set %d has no pending event and the run queue is empty; an import resolved externally requires CallAsync (not yet implemented)", si))
+					panic(fmt.Errorf("component/instance: waitable-set.wait: deadlock: waitable-set %d has no pending event and the run queue is empty; an import completed from another goroutine needs Instance.Hold", si))
 				}
 				panic(fmt.Errorf("component/instance: waitable-set.wait: %w", err))
 			}
