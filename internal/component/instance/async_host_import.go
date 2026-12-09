@@ -59,6 +59,9 @@ type AsyncCall struct {
 	call     atomic.Uint32
 	resolved bool
 	early    []abi.Value
+	// post, when set, is the hold a sync-lowered call under CallAsync waits
+	// on: a completion made after the invocation returned goes through it.
+	post func(fn func() error)
 }
 
 const (
@@ -91,6 +94,19 @@ func (ac *AsyncCall) stash(c asyncCompletion) bool {
 			return false
 		}
 	}
+}
+
+// postHeld hands c to the hold the call waits on, if it has one, reporting
+// whether it did.
+func (ac *AsyncCall) postHeld(c asyncCompletion) bool {
+	if ac.post == nil {
+		return false
+	}
+	if !ac.call.CompareAndSwap(acIdle, acStashed) {
+		panic(fmt.Errorf("component/instance: async import: Resolve/ResolveCancelled called twice"))
+	}
+	ac.post(func() error { return ac.in.applyQueued(c) })
+	return true
 }
 
 // finish ends the AsyncHostFunc invocation, returning the completion made
@@ -129,7 +145,7 @@ func (ac *AsyncCall) finish() (asyncCompletion, bool) {
 //     call time) and installs the SUBTASK pending-event closure, so the
 //     next WAIT driver's predicate check sees it.
 func (ac *AsyncCall) Resolve(results []abi.Value) {
-	if ac.stash(asyncCompletion{ac: ac, results: results}) {
+	if ac.stash(asyncCompletion{ac: ac, results: results}) || ac.postHeld(asyncCompletion{ac: ac, results: results}) {
 		return
 	}
 	if ac.in.asyncActive.Load() {
@@ -183,7 +199,7 @@ func (ac *AsyncCall) OnCancel(fn func()) {
 // without cancellationRequested (the reference asserts a None result
 // implies cancellation_requested).
 func (ac *AsyncCall) ResolveCancelled() {
-	if ac.stash(asyncCompletion{ac: ac, cancelled: true}) {
+	if ac.stash(asyncCompletion{ac: ac, cancelled: true}) || ac.postHeld(asyncCompletion{ac: ac, cancelled: true}) {
 		return
 	}
 	if ac.in.asyncActive.Load() {
@@ -255,6 +271,25 @@ func syncOverAsync(in *Instance, name string, fn AsyncHostFunc) HostFunc {
 		ac := &st.ac
 		ac.in, ac.st = in, st
 		ac.call.Store(acRunning)
+		if in.asyncActive.Load() {
+			// CallAsync lets the host complete the call from any goroutine,
+			// so the call waits for it until ctx ends.
+			ac.post = in.sched.hold()
+			waiting := true
+			stop := context.AfterFunc(ctx, func() {
+				ac.post(func() error {
+					if !waiting {
+						return nil
+					}
+					return ctx.Err()
+				})
+			})
+			defer func() {
+				waiting = false
+				stop()
+				ac.post(func() error { return nil })
+			}()
+		}
 		if err := fn(ctx, args, ac); err != nil {
 			return nil, err
 		}
