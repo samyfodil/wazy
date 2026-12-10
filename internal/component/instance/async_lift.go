@@ -128,7 +128,7 @@ func (in *Instance) invokeAsyncCallback(ctx context.Context, be *boundExport, ex
 	if err := in.sched.drive(func() bool { return gt.done || t.state == taskResolved }); err != nil {
 		in.reapParkedGoroutines()
 		if errors.Is(err, errAsyncDeadlock) {
-			return nil, fmt.Errorf("component/instance: export %q: deadlock: the async task is suspended but the run queue is empty and no parked task is ready; an import resolved externally requires CallAsync (not yet implemented)", exportName)
+			return nil, fmt.Errorf("component/instance: export %q: deadlock: the async task is suspended but the run queue is empty and no parked task is ready; an import completed from another goroutine needs Instance.Hold", exportName)
 		}
 		return nil, err
 	}

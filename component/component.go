@@ -98,14 +98,17 @@ type HostFunc = instance.HostFunc
 
 // AsyncHostFunc implements an async-lowered component import. It receives the
 // lifted arguments and an *AsyncCall used to deliver the result -- synchronously
-// (call.Resolve before returning) or later, from any goroutine, once the
-// call was started via Instance.CallAsync. Register it with WithAsyncImport.
+// (call.Resolve before returning) or later: from any goroutine once the call
+// was started via Instance.CallAsync, or, under any call, from work held open
+// with Instance.Hold. Register it with WithAsyncImport.
 type AsyncHostFunc = instance.AsyncHostFunc
 
 // AsyncCall is the completion handle an AsyncHostFunc receives. Call Resolve
 // with the import's results (or ResolveCancelled). Under CallAsync, Resolve may
 // be called from another goroutine after the AsyncHostFunc returns -- that is
-// how external I/O completions drive a component forward.
+// how external I/O completions drive a component forward. Under Call, take
+// Instance.Hold before returning and Resolve from the fn its post runs; that
+// fn returning an error fails the call instead.
 type AsyncCall = instance.AsyncCall
 
 // WithImport registers fn as the component's synchronous import iface/name, with

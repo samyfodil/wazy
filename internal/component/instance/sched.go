@@ -93,24 +93,44 @@ type extWork struct {
 // queues fn to run on the scheduler and ends the hold. Post exactly once.
 func (s *sched) hold() func(fn func() error) {
 	x := &s.ext
+	x.add()
+	var once sync.Once
+	return func(fn func() error) {
+		once.Do(func() { x.post(fn, true) })
+	}
+}
+
+// add starts a hold.
+func (x *extWork) add() {
 	x.mu.Lock()
 	x.held++
 	x.mu.Unlock()
-	var once sync.Once
-	return func(fn func() error) {
-		once.Do(func() {
-			x.mu.Lock()
-			x.held--
-			x.q = append(x.q, fn)
-			if x.cond != nil {
-				x.cond.Signal()
-			}
-			wake := x.wake
-			x.mu.Unlock()
-			if wake != nil {
-				wake()
-			}
-		})
+}
+
+// release ends a hold without posting.
+func (x *extWork) release() {
+	x.mu.Lock()
+	x.held--
+	if x.cond != nil {
+		x.cond.Signal()
+	}
+	x.mu.Unlock()
+}
+
+// post queues fn to run on the scheduler, ending a hold if release is set.
+func (x *extWork) post(fn func() error, release bool) {
+	x.mu.Lock()
+	if release {
+		x.held--
+	}
+	x.q = append(x.q, fn)
+	if x.cond != nil {
+		x.cond.Signal()
+	}
+	wake := x.wake
+	x.mu.Unlock()
+	if wake != nil {
+		wake()
 	}
 }
 

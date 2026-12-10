@@ -11,8 +11,8 @@ import (
 
 // TestCallAsyncExternalCompletion is the CallAsync acceptance test: an async
 // export awaits an async host import that completes from a DIFFERENT goroutine,
-// after the import call returned -- the case a blocking Call cannot express (it
-// would deadlock, "an import resolved externally requires CallAsync"). CallAsync
+// after the import call returned -- the case a blocking Call cannot express
+// without Instance.Hold (it would deadlock). CallAsync
 // returns a pending handle; Await drives it to completion once the external
 // goroutine calls Resolve. Reuses the Phase-1 await_import fixture (run-async
 // awaits the "get" () -> u32 import).

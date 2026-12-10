@@ -33,7 +33,7 @@ const (
 // async_host_import.go).
 func (in *Instance) requireSchedulable(op string) {
 	if in.activeTask != nil && !in.sched.pumping && in.inHostCall == 0 {
-		panic(fmt.Errorf("component/instance: %s called outside the instance scheduler while a task is active; external completion requires CallAsync (not yet implemented)", op))
+		panic(fmt.Errorf("component/instance: %s called outside the instance scheduler while a task is active; complete it from another goroutine through Instance.Hold", op))
 	}
 }
 

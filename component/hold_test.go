@@ -90,14 +90,27 @@ func TestHold_CallAsync(t *testing.T) {
 
 // An error the posted work returns fails the call that was waiting.
 func TestHold_PostedErrorFailsTheCall(t *testing.T) {
-	release := make(chan struct{})
 	boom := errors.New("boom")
-	inst := instantiateHold(t, release, func(*component.AsyncCall) func() error {
-		return func() error { return boom }
-	})
-	close(release)
-	if _, err := inst.Call(context.Background(), "run-async"); !errors.Is(err, boom) {
-		t.Fatalf("Call = %v, want %v", err, boom)
+	for name, call := range map[string]func(*component.Instance) error{
+		"Call": func(inst *component.Instance) error {
+			_, err := inst.Call(context.Background(), "run-async")
+			return err
+		},
+		"CallAsync": func(inst *component.Instance) error {
+			_, err := callAsync(context.Background(), inst, "run-async")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			inst := instantiateHold(t, release, func(*component.AsyncCall) func() error {
+				return func() error { return boom }
+			})
+			time.AfterFunc(10*time.Millisecond, func() { close(release) })
+			if err := call(inst); !errors.Is(err, boom) {
+				t.Fatalf("%s = %v, want %v", name, err, boom)
+			}
+		})
 	}
 }
 
