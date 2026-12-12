@@ -517,6 +517,26 @@ func TestGuestTaskReady_ParkNoneIsNeverReady(t *testing.T) {
 	}
 }
 
+func TestGuestTaskCallbackCtx_FallsBackToDriveCtx(t *testing.T) {
+	origCtx, cancelOrig := context.WithCancel(context.Background())
+	driveCtx := context.Background()
+	s := &sched{}
+	in := &Instance{sched: s}
+	gt := &guestTask{ctx: origCtx, in: in}
+
+	pop := s.pushDriveCtx(driveCtx)
+	defer pop()
+
+	if got := gt.callbackCtx(); got != origCtx {
+		t.Fatalf("callbackCtx() with live origCtx = %v, want origCtx", got)
+	}
+
+	cancelOrig()
+	if got := gt.callbackCtx(); got != driveCtx {
+		t.Fatalf("callbackCtx() with cancelled origCtx = %v, want driveCtx", got)
+	}
+}
+
 // ------- startAsyncExportTask: on_start error propagation -------
 
 func TestStartAsyncExportTask_OnStartErrorPropagates(t *testing.T) {

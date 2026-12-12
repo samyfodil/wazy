@@ -115,6 +115,7 @@ func (in *Instance) invokeAsyncCallback(ctx context.Context, be *boundExport, ex
 	gt.promoted = in.mayThreadSwitch
 	t.gt = gt
 
+	defer in.sched.pushDriveCtx(ctx)()
 	if err := gt.start(); err != nil {
 		in.reapParkedGoroutines() // a trap may strand OTHER parked promoted segments (delegated callees)
 		return nil, err
@@ -177,6 +178,7 @@ func (in *Instance) invokeStackful(ctx context.Context, be *boundExport, exportN
 	}
 	t.st = st
 
+	defer in.sched.pushDriveCtx(ctx)()
 	if err := st.startTask(); err != nil {
 		in.reapParkedGoroutines() // a trap may strand OTHER parked tasks (delegated callees)
 		return nil, err

@@ -74,7 +74,15 @@ func (x *httpHost) serve(inst *component.Instance, w http.ResponseWriter, r *htt
 		w.Header()[k] = vs
 	}
 	w.WriteHeader(int(resp.status))
-	return x.writeBody(ctx, inst, w, resp.body)
+	if err := x.writeBody(ctx, inst, w, resp.body); err != nil {
+		return err
+	}
+	if !inst.Idle() {
+		// Let any lingering handler task finish post-response work (such as
+		// freeing buffers or timers) while this request's context is still live.
+		_ = inst.Drive(ctx, inst.Idle)
+	}
+	return nil
 }
 
 // incoming is r as a request the guest receives, its body read as the guest
