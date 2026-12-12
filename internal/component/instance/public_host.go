@@ -127,6 +127,12 @@ func WithInstanceOptions(fn func() []Option) Option {
 // post an fn returning the context's error.
 func (in *Instance) Hold() (post func(fn func() error)) { return in.sched.hold() }
 
+// Idle reports whether the instance has no parked guest tasks or queued
+// scheduler work remaining.
+func (in *Instance) Idle() bool {
+	return len(in.sched.parked) == 0 && len(in.sched.runq) == 0
+}
+
 // Drive runs the instance -- its guests' parked work and the host's held
 // work -- until done reports true, as a call does while it waits. A guest
 // whose export returned before it finished, as an HTTP handler that streams
@@ -154,6 +160,7 @@ func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 		finished.Store(true)
 		stop()
 	}()
+	defer in.sched.pushDriveCtx(ctx)()
 	if err := in.sched.drive(done); err != nil {
 		if errors.Is(err, errAsyncDeadlock) {
 			return errors.New("component/instance: Drive: deadlock: nothing left to run can finish what the host waits for")

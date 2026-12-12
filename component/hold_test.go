@@ -148,6 +148,9 @@ func TestDrive(t *testing.T) {
 	if err := inst.Drive(ctx, func() bool { return true }); err != nil {
 		t.Fatalf("Drive after the context ended: %v", err)
 	}
+	if !inst.Idle() {
+		t.Fatalf("Idle() = false after Drive completed, want true")
+	}
 }
 
 // Drive is for between calls: a host call inside the instance is refused.

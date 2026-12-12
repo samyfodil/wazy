@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"context"
 	"errors"
 	"sync"
 )
@@ -39,6 +40,12 @@ type sched struct {
 	// "called from inside the scheduler" (legal) apart from "called from an
 	// arbitrary goroutine" (not, without CallAsync).
 	pumping bool
+
+	// driveCtx is the context of the currently active CallExport/Drive entry
+	// driving this scheduler. Parked tasks whose originating request context
+	// has already been cancelled fall back to driveCtx when resumed by a later
+	// call.
+	driveCtx context.Context
 
 	// parked holds every task currently suspended -- a callback lift's
 	// *guestTask (guest_task.go) or a stackful lift's *stackfulTask
@@ -199,6 +206,12 @@ func (t schedThunk) run() error {
 }
 
 // enqueue appends a completion thunk to the FIFO run queue.
+func (s *sched) pushDriveCtx(ctx context.Context) func() {
+	prev := s.driveCtx
+	s.driveCtx = ctx
+	return func() { s.driveCtx = prev }
+}
+
 func (s *sched) enqueue(f func() error) { s.runq = append(s.runq, schedThunk{fe: f}) }
 
 // enqueueVoid appends a completion thunk that never fails -- AsyncCall.Defer's

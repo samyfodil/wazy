@@ -486,6 +486,16 @@ func (gt *guestTask) runLoopAsCaller(ev eventTuple) error {
 // body, reparented here (docs/component-model-async-phase3-design.md §1.3).
 // For a PROMOTED task this runs on a fresh segment goroutine each
 // invocation (see runLoop/runSegment).
+func (gt *guestTask) callbackCtx() context.Context {
+	if gt.ctx != nil && gt.ctx.Err() == nil {
+		return gt.ctx
+	}
+	if gt.in != nil && gt.in.sched != nil && gt.in.sched.driveCtx != nil && gt.in.sched.driveCtx.Err() == nil {
+		return gt.in.sched.driveCtx
+	}
+	return gt.ctx
+}
+
 func (gt *guestTask) runLoopBody(ev eventTuple) error {
 	gt.in.enterRun(gt.t)
 	// Pooled (getUint64Slice/putUint64Slice, instance.go), not a stack
@@ -495,7 +505,7 @@ func (gt *guestTask) runLoopBody(ev eventTuple) error {
 	cbStackPtr := getUint64Slice(3)
 	cbStack := *cbStackPtr
 	cbStack[0], cbStack[1], cbStack[2] = uint64(ev.code), uint64(ev.p1), uint64(ev.p2)
-	if err := gt.be.callbackFn.CallWithStack(gt.ctx, cbStack); err != nil {
+	if err := gt.be.callbackFn.CallWithStack(gt.callbackCtx(), cbStack); err != nil {
 		putUint64Slice(cbStackPtr)
 		gt.in.leaveRun()
 		gt.in.sched.lockdown = true // guest code actually ran and trapped -- see fail's doc
