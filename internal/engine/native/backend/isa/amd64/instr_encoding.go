@@ -1415,7 +1415,13 @@ func (i *instruction) encode(c backend.Compiler) (needsLabelResolution bool) {
 		encodeLoad64(c, allocatedAmode, rbp)
 		allocatedAmode.imm32 = nativeapi.ExecutionContextOffsetOriginalStackPointer.U32()
 		encodeLoad64(c, allocatedAmode, rsp)
-		encodeRet(c)
+		if i.u1 == 0 {
+			encodeRet(c)
+			break
+		}
+		// Or jump to the host bridge, with the stack as the RET would have left it.
+		allocatedAmode.imm32 = nativeapi.ExecutionContextOffsetHostBridgeAddress.U32()
+		encodeRegMem(c, legacyPrefixesNone, 0xff, 1, 4, allocatedAmode, rexInfo(0).clearW())
 
 	case ud2:
 		c.EmitByte(0x0f)

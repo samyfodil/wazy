@@ -1725,6 +1725,9 @@ func (i *instruction) String() (str string) {
 		}
 	case exitSequence:
 		str = fmt.Sprintf("exit_sequence %s", formatVRegSized(i.rn.nr(), 64))
+		if i.u1 != 0 {
+			str = fmt.Sprintf("exit_sequence_host_bridge %s", formatVRegSized(i.rn.nr(), 64))
+		}
 	case atomicRmw:
 		m := atomicRmwOp(i.u1).String()
 		size := byte(32)

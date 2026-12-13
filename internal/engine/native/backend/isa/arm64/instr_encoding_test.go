@@ -2409,7 +2409,7 @@ func TestInstruction_encoding_store_encoding(t *testing.T) {
 func Test_encodeExitSequence(t *testing.T) {
 	t.Run("no overlap", func(t *testing.T) {
 		m := &mockCompiler{}
-		encodeExitSequence(m, x22VReg)
+		encodeExitSequence(m, x22VReg, false)
 		// ldr x29, [x22, #0x10]
 		// ldr x30, [x22, #0x20]
 		// ldr x27, [x22, #0x18]
@@ -2419,9 +2419,21 @@ func Test_encodeExitSequence(t *testing.T) {
 		require.Equal(t, "dd0a40f9de1240f9db0e40f97f030091c0035fd600000014", hex.EncodeToString(m.buf))
 		require.Equal(t, len(m.buf), exitSequenceSize)
 	})
+	t.Run("host bridge", func(t *testing.T) {
+		m := &mockCompiler{}
+		encodeExitSequence(m, x22VReg, true)
+		// ldr x29, [x22, #0x10]
+		// ldr x30, [x22, #0x20]
+		// ldr x27, [x22, #0x18]
+		// mov sp, x27
+		// ldr x27, [x22, #0x310]
+		// br  x27
+		require.Equal(t, "dd0a40f9de1240f9db0e40f97f030091db8a41f960031fd6", hex.EncodeToString(m.buf))
+		require.Equal(t, len(m.buf), exitSequenceSize)
+	})
 	t.Run("fp", func(t *testing.T) {
 		m := &mockCompiler{}
-		encodeExitSequence(m, fpVReg)
+		encodeExitSequence(m, fpVReg, false)
 		// mov x27, x29
 		// ldr x29, [x27, #0x10]
 		// ldr x30, [x27, #0x20]
@@ -2433,7 +2445,7 @@ func Test_encodeExitSequence(t *testing.T) {
 	})
 	t.Run("lr", func(t *testing.T) {
 		m := &mockCompiler{}
-		encodeExitSequence(m, lrVReg)
+		encodeExitSequence(m, lrVReg, false)
 		// mov x27, x30
 		// ldr x29, [x27, #0x10]
 		// ldr x30, [x27, #0x20]

@@ -62,7 +62,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 	mov.q %rbp, 640(%rax)
 	lea L1, %r12
 	mov.q %r12, 48(%rax)
-	exit_sequence %rax
+	exit_sequence_host_bridge %rax
 L1:
 	add $8, %rsp
 	movq 8(%rsp), %rbx
@@ -125,7 +125,7 @@ L1:
 	mov.q %rbp, 640(%rax)
 	lea L1, %r12
 	mov.q %r12, 48(%rax)
-	exit_sequence %rax
+	exit_sequence_host_bridge %rax
 L1:
 	add $8, %rsp
 	movq 96(%rax), %rdx
@@ -262,7 +262,7 @@ L1:
 	mov.q %rbp, 640(%rax)
 	lea L1, %r12
 	mov.q %r12, 48(%rax)
-	exit_sequence %rax
+	exit_sequence_host_bridge %rax
 L1:
 	add $8, %rsp
 	movsd (%rsp), %xmm0

@@ -72,7 +72,11 @@ func jccBranchLen(i *instruction) int64 {
 		// boundary. Keeping the whole sequence inside one window is sufficient
 		// (and, at 9-11 bytes, affordable): by the argument above the RET's end
 		// is then strictly below the boundary.
-		return 2*execCtxLoad64Len(i.op1.reg().RealReg()) + 1
+		base := i.op1.reg().RealReg()
+		if i.u1 != 0 {
+			return 2*execCtxLoad64Len(base) + execCtxJmp32Len(base)
+		}
+		return 2*execCtxLoad64Len(base) + 1
 	}
 	return 0
 }
@@ -87,6 +91,19 @@ func execCtxLoad64Len(base regalloc.RealReg) int64 {
 	n := int64(4) // REX.W, opcode, ModRM, disp8.
 	if base == rsp || base == r12 {
 		n++ // Those two encode ModRM.rm=100, which means "SIB follows".
+	}
+	return n
+}
+
+// execCtxJmp32Len is the exact encoded length of the host bridge variant's
+// `jmp *disp32(%base)`: [REX] + 0xFF + ModRM [+ SIB] + disp32.
+func execCtxJmp32Len(base regalloc.RealReg) int64 {
+	n := int64(6)
+	if base == rsp || base == r12 {
+		n++
+	}
+	if regEncodings[base].rexBit() != 0 {
+		n++
 	}
 	return n
 }

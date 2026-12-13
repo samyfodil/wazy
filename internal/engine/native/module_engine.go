@@ -282,6 +282,7 @@ func (m *moduleEngine) NewFunction(index wasm.Index) api.Function {
 	ce.execCtx.gcCheckTrampolineAddress = sharedFunctions.gcCheckAddress
 	ce.execCtx.memmoveAddress = memmovPtr
 	ce.execCtx.memclrAddress = memclrPtr
+	ce.execCtx.hostBridgeAddress = hostBridgeAddress
 	ce.init()
 	return ce
 }
