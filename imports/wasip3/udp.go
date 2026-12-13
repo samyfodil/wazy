@@ -347,17 +347,18 @@ func (x *netHost) fetch(s *udpSocket) {
 	go func() {
 		var d datagram
 		got := false
+		// A fetch stopped before it ran takes nothing: a datagram that came
+		// in meanwhile stays with the reader for the next receive, which must
+		// not find it already kept and complete at once.
 		select {
-		case d = <-in:
-			got = true
 		case <-stop:
-			// What the reader already holds goes to the next receive.
+		default:
 			select {
 			case d = <-in:
 				got = true
-			default:
+			case <-stop:
+			case <-done:
 			}
-		case <-done:
 		}
 		post(func() error {
 			if s.fetching == stop {
