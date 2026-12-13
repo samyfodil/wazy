@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::pin;
 use std::task::Poll;
 
-use wasip3::clocks::monotonic_clock::wait_for;
+use wasip3::clocks::monotonic_clock::{now, wait_for};
 use wasip3::sockets::ip_name_lookup::resolve_addresses;
 use wasip3::sockets::types::{
     IpAddressFamily as Family, IpSocketAddress as Addr, Ipv4SocketAddress, Ipv6SocketAddress, TcpSocket, UdpSocket,
@@ -56,6 +56,13 @@ async fn first<A: Future, B: Future>(a: A, b: B) -> Option<A::Output> {
 }
 
 const SOON: u64 = 20_000_000;
+
+/// spin keeps the guest busy for ns without yielding, so nothing the host
+/// finishes meanwhile reaches it until it is done.
+fn spin(ns: u64) {
+    let end = now() + ns;
+    while now() < end {}
+}
 
 pub fn denied() {
     println!("tcp: {:?}", TcpSocket::create(Family::Ipv4).map(|_| ()));
@@ -262,6 +269,21 @@ async fn udp(echo: SocketAddr) {
     first(u.receive(), std::future::ready(())).await;
     wait_for(SOON).await;
     p("receive kept", format!("{:?}", u.receive().await.map(|(d, _)| String::from_utf8(d).unwrap())));
+
+    // A datagram the host took for a receive the guest cancels before it
+    // hears of it is the next receive's.
+    let mut recv = Box::pin(u.receive());
+    let mut send = Box::pin(u.send(b"taken".to_vec(), Some(me)));
+    poll_fn(|cx| {
+        let _ = recv.as_mut().poll(cx);
+        let _ = send.as_mut().poll(cx);
+        Poll::Ready(())
+    })
+    .await;
+    spin(SOON);
+    drop(recv);
+    p("send taken", format!("{:?}", send.await));
+    p("receive taken", format!("{:?}", u.receive().await.map(|(d, _)| String::from_utf8(d).unwrap())));
 
     // A connected socket's receive passes over what others send it, kept
     // or not.
