@@ -30,7 +30,7 @@ func (i *instruction) encode(m *machine) {
 	switch kind := i.kind; kind {
 	case nop0, emitSourceOffsetInfo, loadConstBlockArg:
 	case exitSequence:
-		encodeExitSequence(c, i.rn.reg())
+		encodeExitSequence(c, i.rn.reg(), i.u1 != 0)
 	case ret:
 		// https://developer.arm.com/documentation/ddi0596/2020-12/Base-Instructions/RET--Return-from-subroutine-?lang=en
 		c.Emit4Bytes(encodeRet())
@@ -2534,7 +2534,9 @@ func encodeBrTableSequence(c backend.Compiler, index regalloc.VReg, targets []ui
 }
 
 // encodeExitSequence matches the implementation detail of functionABI.emitGoEntryPreamble.
-func encodeExitSequence(c backend.Compiler, ctxReg regalloc.VReg) {
+// encodeExitSequence returns to the Go code that entered, or, with bridge, jumps to the host bridge with
+// FP, LR and SP as the return would have left them.
+func encodeExitSequence(c backend.Compiler, ctxReg regalloc.VReg, bridge bool) {
 	// Restore the FP, SP and LR, and return to the Go code:
 	// 		ldr lr,  [ctxReg, #GoReturnAddress]
 	// 		ldr fp,  [ctxReg, #OriginalFramePointer]
@@ -2548,6 +2550,9 @@ func encodeExitSequence(c backend.Compiler, ctxReg regalloc.VReg) {
 		c.Emit4Bytes(encodeMov64(regNumberInEncoding[tmp], regNumberInEncoding[ctx], false, false))
 		ctxReg = tmpRegVReg
 		ctxEvicted = true
+		if bridge {
+			panic("BUG: the host bridge exit needs the execution context out of FP and LR")
+		}
 	}
 
 	restoreLr := encodeLoadOrStore(
@@ -2587,6 +2592,15 @@ func encodeExitSequence(c backend.Compiler, ctxReg regalloc.VReg) {
 	c.Emit4Bytes(restoreLr)
 	c.Emit4Bytes(restoreSpToTmp)
 	c.Emit4Bytes(movTmpToSp)
+	if bridge {
+		c.Emit4Bytes(encodeLoadOrStore(uLoad64, regNumberInEncoding[tmp], addressMode{
+			kind: addressModeKindRegUnsignedImm12,
+			rn:   ctxReg,
+			imm:  nativeapi.ExecutionContextOffsetHostBridgeAddress.I64(),
+		}))
+		c.Emit4Bytes(encodeUnconditionalBranchReg(regNumberInEncoding[tmp], false))
+		return
+	}
 	c.Emit4Bytes(encodeRet())
 	if !ctxEvicted {
 		// In order to have the fixed-length exit sequence, we need to padd the binary.

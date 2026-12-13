@@ -257,6 +257,9 @@ func (i *instruction) String() string {
 	case jmpTableIsland:
 		return fmt.Sprintf("jump_table_island: jmp_table_index=%d", i.u1)
 	case exitSequence:
+		if i.u1 != 0 {
+			return fmt.Sprintf("exit_sequence_host_bridge %s", i.op1.format(true))
+		}
 		return fmt.Sprintf("exit_sequence %s", i.op1.format(true))
 	case preemptCheck:
 		return fmt.Sprintf("testb $0x80, %s", i.op1.format(true))

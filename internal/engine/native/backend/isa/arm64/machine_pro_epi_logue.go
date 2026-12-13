@@ -818,7 +818,7 @@ func (m *machine) CompileStackGrowCallSequence() []byte {
 	cur = m.setExitCode(cur, x0VReg, nativeapi.ExitCodeGrowStack)
 
 	// Exit the execution.
-	cur = m.storeReturnAddressAndExit(cur)
+	cur = m.storeReturnAddressAndExit(cur, false)
 
 	// After the exit, restore the saved registers.
 	cur = m.restoreRegistersInExecutionContext(cur, saveRequiredRegs)

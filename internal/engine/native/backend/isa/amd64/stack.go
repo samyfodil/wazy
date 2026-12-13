@@ -113,9 +113,9 @@ func GoCallStackView(stackPointerBeforeGoCall *uint64) []uint64 {
 	//              |   SizeInBytes   |
 	//              +-----------------+ <---- stackPointerBeforeGoCall
 	//                 (low address)
-	data := unsafe.Add(unsafe.Pointer(stackPointerBeforeGoCall), 8)
 	size := *stackPointerBeforeGoCall / 8
-	return unsafe.Slice((*uint64)(data), size)
+	// An array conversion bounds the size with one compare, where unsafe.Slice checks for overflow too.
+	return (*[1 << 24]uint64)(unsafe.Add(unsafe.Pointer(stackPointerBeforeGoCall), 8))[:size:size]
 }
 
 func AdjustClonedStack(oldRsp, oldTop, rsp, rbp, top uintptr) {
