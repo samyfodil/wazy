@@ -1,0 +1,4 @@
+github.com/wago-org/wago v0.1.0-beta.17 h1:PgQ5ETB9kgUNupGsNa5/5ko8mWfTNvbBVIUQkzUwwd0=
+github.com/wago-org/wago v0.1.0-beta.17/go.mod h1:q0pPiPF6W6GZpTXbWwy+GT+r19KHSzB/gRcPUVHyntI=
+golang.org/x/sys v0.44.0 h1:ildZl3J4uzeKP07r2F++Op7E9B29JRUy+a27EibtBTQ=
+golang.org/x/sys v0.44.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
