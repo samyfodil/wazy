@@ -124,9 +124,9 @@ jobs:
       - name: Test Windows Installer
         if: runner.os == 'Windows'
         run: |
-          unzip dist/wazy_${{ needs.pre_release.outputs.VERSION }}_windows_amd64.zip
-          ./wazy version | grep ${{ needs.pre_release.outputs.VERSION }}
-        shell: bash
+          Expand-Archive dist/wazy_${{ needs.pre_release.outputs.VERSION }}_windows_amd64.zip -DestinationPath .
+          if (-not (./wazy version | Select-String -SimpleMatch '${{ needs.pre_release.outputs.VERSION }}')) { exit 1 }
+        shell: pwsh
 
   # Triggers only on the tag creation.
   release:
