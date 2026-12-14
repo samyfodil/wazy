@@ -164,8 +164,10 @@ func (m *machine) CompileGoFunctionTrampoline(exitCode nativeapi.ExitCode, sig *
 	// Save the current stack pointer.
 	cur = m.saveCurrentStackPointer(cur, x0VReg)
 
-	// Exit the execution.
-	cur = m.storeReturnAddressAndExit(cur)
+	// Exit the execution. A host function's call goes to the host bridge rather than back to the Go
+	// code that entered; see native.hostDispatch.
+	code := exitCode & nativeapi.ExitCodeMask
+	cur = m.storeReturnAddressAndExit(cur, code == nativeapi.ExitCodeCallGoFunction || code == nativeapi.ExitCodeCallGoModuleFunction)
 
 	// After the call, we need to restore the callee saved registers.
 	cur = m.restoreRegistersInExecutionContext(cur, calleeSavedRegistersSorted)
@@ -283,7 +285,7 @@ func (m *machine) CompileYieldTrampoline() []byte {
 
 	cur = m.setExitCode(cur, x0VReg, nativeapi.ExitCodeCheckModuleExitCode)
 	cur = m.saveCurrentStackPointer(cur, x0VReg)
-	cur = m.storeReturnAddressAndExit(cur)
+	cur = m.storeReturnAddressAndExit(cur, false)
 
 	// Go comes back with the execution context in x0, whose own value is restored last.
 	cur = m.restoreRegistersInExecutionContext(cur, calleeSavedRegistersSorted)
@@ -509,7 +511,8 @@ func (m *machine) setExitCode(cur *instruction, execCtr regalloc.VReg, exitCode 
 	return cur
 }
 
-func (m *machine) storeReturnAddressAndExit(cur *instruction) *instruction {
+// storeReturnAddressAndExit exits to the Go code that entered, or, with bridge, to the host bridge.
+func (m *machine) storeReturnAddressAndExit(cur *instruction, bridge bool) *instruction {
 	// Read the return address into tmp, and store it in the execution context.
 	adr := m.allocateInstr()
 	adr.asAdr(tmpRegVReg, exitSequenceSize+8)
@@ -528,6 +531,9 @@ func (m *machine) storeReturnAddressAndExit(cur *instruction) *instruction {
 	// Exit the execution.
 	trapSeq := m.allocateInstr()
 	trapSeq.asExitSequence(x0VReg)
+	if bridge {
+		trapSeq.u1 = 1
+	}
 	cur = linkInstr(cur, trapSeq)
 	return cur
 }

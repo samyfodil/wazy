@@ -197,8 +197,11 @@ func (m *machine) CompileGoFunctionTrampoline(exitCode nativeapi.ExitCode, sig *
 	cur = linkInstr(cur, saveRsp)
 	cur = linkInstr(cur, saveRbp)
 
-	// Ready to exit the execution.
-	cur = m.storeReturnAddressAndExit(cur, execCtrPtr)
+	// Ready to exit the execution. A host function's call goes to the host bridge rather than back to
+	// the Go code that entered; see native.hostDispatch.
+	code := exitCode & nativeapi.ExitCodeMask
+	bridge := code == nativeapi.ExitCodeCallGoFunction || code == nativeapi.ExitCodeCallGoModuleFunction
+	cur = m.storeReturnAddressAndExit(cur, execCtrPtr, bridge)
 
 	// We don't need the slice size anymore, so pop it.
 	cur = m.addRSP(8, cur)
@@ -337,7 +340,8 @@ func (m *machine) restoreRegistersInExecutionContext(cur *instruction, execCtx r
 	return cur
 }
 
-func (m *machine) storeReturnAddressAndExit(cur *instruction, execCtx regalloc.VReg) *instruction {
+// storeReturnAddressAndExit exits to the Go code that entered, or, with bridge, to the host bridge.
+func (m *machine) storeReturnAddressAndExit(cur *instruction, execCtx regalloc.VReg, bridge bool) *instruction {
 	readRip := m.allocateInstr()
 	cur = linkInstr(cur, readRip)
 
@@ -350,6 +354,9 @@ func (m *machine) storeReturnAddressAndExit(cur *instruction, execCtx regalloc.V
 	cur = linkInstr(cur, saveRip)
 
 	exit := m.allocateExitSeq(execCtx)
+	if bridge {
+		exit.u1 = 1
+	}
 	cur = linkInstr(cur, exit)
 
 	nop, l := m.allocateBrTarget()
@@ -391,7 +398,7 @@ func (m *machine) CompileStackGrowCallSequence() []byte {
 	cur = linkInstr(cur, saveRbp)
 
 	// Ready to exit the execution.
-	cur = m.storeReturnAddressAndExit(cur, execCtrPtr)
+	cur = m.storeReturnAddressAndExit(cur, execCtrPtr, false)
 
 	// After the exit, restore the saved registers.
 	cur = m.restoreRegistersInExecutionContext(cur, execCtrPtr, stackGrowSaveVRegs)
@@ -432,7 +439,7 @@ func (m *machine) CompileYieldTrampoline() []byte {
 	cur = linkInstr(cur, setExitCode)
 	cur = linkInstr(cur, saveRsp)
 	cur = linkInstr(cur, saveRbp)
-	cur = m.storeReturnAddressAndExit(cur, execCtx)
+	cur = m.storeReturnAddressAndExit(cur, execCtx, false)
 
 	// Go comes back with the execution context in RAX, whose own value is restored last.
 	cur = m.saveOrRestoreYieldRegisters(cur, execCtx, false)

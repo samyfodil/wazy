@@ -194,7 +194,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 	str x27, [x0, #0x38]
 	adr x27, #0x20
 	str x27, [x0, #0x30]
-	exit_sequence x0
+	exit_sequence_host_bridge x0
 	ldp x19, x20, [x0, #0x60]
 	ldp x21, x22, [x0, #0x70]
 	ldp x23, x24, [x0, #0x80]
@@ -256,7 +256,7 @@ func TestMachine_CompileGoFunctionTrampoline(t *testing.T) {
 	str x27, [x0, #0x38]
 	adr x27, #0x20
 	str x27, [x0, #0x30]
-	exit_sequence x0
+	exit_sequence_host_bridge x0
 	ldp x19, x20, [x0, #0x60]
 	ldp x21, x22, [x0, #0x70]
 	ldp x23, x24, [x0, #0x80]

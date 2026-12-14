@@ -88,15 +88,21 @@ type (
 		// Like stackReleases it lives in the padding after indexInModule, so it
 		// costs this struct nothing.
 		inFlight bool
+		// hostRecover is whether the current call's host functions run under
+		// hostCallRecover, as the snapshotter needs; see hostDispatch.
+		hostRecover bool
 		// sizeOfParamResultSlice is the size of the parameter/result slice.
 		sizeOfParamResultSlice int
 		requiredParams         int
 		// execCtx holds various information to be read/written by assembly functions.
 		execCtx executionContext
 		// execCtxPtr holds the pointer to the executionContext which doesn't change after callEngine is created.
-		execCtxPtr        uintptr
-		numberOfResults   int
-		stackIteratorImpl stackIterator
+		execCtxPtr      uintptr
+		numberOfResults int
+		// stackIteratorImpl is the iterator listeners get, made by their first call.
+		stackIteratorImpl *stackIterator
+		// ctx is the current call's context, for hostDispatch, nil between calls.
+		ctx context.Context
 		// gcExec is this call engine's registration with the store's collector, nil unless its module's calls
 		// register (moduleEngine.gcEnabled). Every call re-registers the same one, so a call does not allocate.
 		//
@@ -107,6 +113,9 @@ type (
 		// pendingException holds the most recently caught exception, so handler
 		// code can read its params after re-entry.
 		pendingException *wasm.Exception
+		// hostThrew is the exception a host function hostDispatch ran threw, for
+		// callWithStack's loop to throw into the guest.
+		hostThrew *wasm.Exception
 	}
 
 	// executionContext is the struct to be read/written by assembly functions.
@@ -212,6 +221,9 @@ type (
 		// osrBuffer is where one-pass code moving to its optimized code for a loop leaves its locals: see
 		// callEngine.tierUp.
 		osrBuffer *uint64
+		// hostBridgeAddress is the entry of hostBridge, where a host function's
+		// trampoline goes to run it. See hostDispatch.
+		hostBridgeAddress uintptr
 	}
 )
 
@@ -564,13 +576,14 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 	// which the existing ones are deliberately counted to avoid (see the release
 	// defer's comment): it cost ~12% on a plain synchronous component call.
 	c.inFlight = true
+	c.ctx, c.hostRecover = ctx, snapshotEnabled
 
 	if nativeapi.StackGuardCheckEnabled {
 		c.eng = c.parent.parent.parent
 		// This build's stack is the one init() allocated and never recycles, so it is already stable to scan.
 		c.registerGC(paramResultStack)
 		defer func() {
-			c.inFlight = false
+			c.inFlight, c.ctx = false, nil
 			if e := c.gcExec; e != nil {
 				e.Unregister()
 			}
@@ -603,7 +616,7 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 		// Registered only now: a collection reads c.stack, so this call must own one first.
 		c.registerGC(paramResultStack)
 		defer func() {
-			c.inFlight = false
+			c.inFlight, c.ctx = false, nil
 			// Unregister first: a collection may call ScanGCRoots right up until it returns, and that
 			// reads c.stack -- which the release below hands to whichever call takes it out of the pool
 			// next. Doing it here rather than in a defer of its own also makes the ordering a property
@@ -823,30 +836,15 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			c.parkIfPaused()
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
-		case nativeapi.ExitCodeCallGoFunction:
-			index := nativeapi.GoFunctionIndexFromExitCode(ec)
-			f := hostModuleGoFuncFromOpaque[api.GoFunction](index, c.execCtx.goFunctionCallCalleeModuleContextOpaque)
-			stack := goCallStackView(c.execCtx.stackPointerBeforeGoCall)
-			// A host function can block for as long as it likes, and this call's wasm stack does not move
-			// while it does, so this is a parking point too: otherwise a collection would wait on an
-			// execution that is never going to reach a loop header.
-			c.gcExec.EnterGo()
-			var exn *wasm.Exception
-			if snapshotEnabled || c.eng.catches.Load() {
-				exn = callGoFunctionRecover(c, ctx, f, stack)
-			} else {
-				f.Call(ctx, stack)
-			}
-			c.gcExec.LeaveGo()
-			c.afterHostCall(ctx)
-			// Back to the native code.
-			c.parkIfPaused()
-			if exn != nil {
-				c.throwFromHost(exn)
+		case nativeapi.ExitCodeCallGoFunction, nativeapi.ExitCodeCallGoModuleFunction:
+			// Where the host bridge runs host functions, the loop only throws what one threw.
+			if c.hostThrew == nil && !hostDispatch(c) {
+				afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
 				break
 			}
-			c.execCtx.exitCode = nativeapi.ExitCodeOK
-			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
+			exn := c.hostThrew
+			c.hostThrew = nil
+			c.throwFromHost(exn)
 		case nativeapi.ExitCodeCallGoFunctionWithListener:
 			index := nativeapi.GoFunctionIndexFromExitCode(ec)
 			f := hostModuleGoFuncFromOpaque[api.GoFunction](index, c.execCtx.goFunctionCallCalleeModuleContextOpaque)
@@ -870,29 +868,6 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			// Call Listener.After, unless the function threw.
 			if exn == nil {
 				listener.After(ctx, callerModule, def, s)
-			}
-			c.gcExec.LeaveGo()
-			c.afterHostCall(ctx)
-			// Back to the native code.
-			c.parkIfPaused()
-			if exn != nil {
-				c.throwFromHost(exn)
-				break
-			}
-			c.execCtx.exitCode = nativeapi.ExitCodeOK
-			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
-		case nativeapi.ExitCodeCallGoModuleFunction:
-			index := nativeapi.GoFunctionIndexFromExitCode(ec)
-			f := hostModuleGoFuncFromOpaque[api.GoModuleFunction](index, c.execCtx.goFunctionCallCalleeModuleContextOpaque)
-			mod := c.callerModuleInstance()
-			stack := goCallStackView(c.execCtx.stackPointerBeforeGoCall)
-			// A host function can block for as long as it likes; see ExitCodeCallGoFunction above.
-			c.gcExec.EnterGo()
-			var exn *wasm.Exception
-			if snapshotEnabled || c.eng.catches.Load() {
-				exn = callGoModuleFunctionRecover(c, ctx, f, mod, stack)
-			} else {
-				f.Call(ctx, mod, stack)
 			}
 			c.gcExec.LeaveGo()
 			c.afterHostCall(ctx)
@@ -1293,8 +1268,11 @@ func copyStackInto(top, sp, fp uintptr, newStack []byte) (newSP, newFP, newTop u
 }
 
 func (c *callEngine) stackIterator(onHostCall bool) api.StackIterator {
+	if c.stackIteratorImpl == nil {
+		c.stackIteratorImpl = &stackIterator{}
+	}
 	c.stackIteratorImpl.reset(c, onHostCall)
-	return &c.stackIteratorImpl
+	return c.stackIteratorImpl
 }
 
 // stackIterator implements api.StackIterator.
