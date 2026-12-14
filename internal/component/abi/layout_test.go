@@ -794,12 +794,12 @@ func TestDiscriminantTypeMatchesCeilLog2(t *testing.T) {
 func TestPrimDescIndices(t *testing.T) {
 	for i, d := range primDescs {
 		name := d.(binary.PrimitiveDesc).Prim
-		got, ok := primDesc(name)
+		got, ok := PrimDesc(name)
 		if !ok || got != primDescs[i] {
-			t.Errorf("primDesc(%q) = (%v, %v), want (%v, true)", name, got, ok, primDescs[i])
+			t.Errorf("PrimDesc(%q) = (%v, %v), want (%v, true)", name, got, ok, primDescs[i])
 		}
 	}
-	if got, ok := primDesc("not-a-primitive"); ok || got != nil {
-		t.Errorf("primDesc(%q) = (%v, %v), want (nil, false)", "not-a-primitive", got, ok)
+	if got, ok := PrimDesc("not-a-primitive"); ok || got != nil {
+		t.Errorf("PrimDesc(%q) = (%v, %v), want (nil, false)", "not-a-primitive", got, ok)
 	}
 }

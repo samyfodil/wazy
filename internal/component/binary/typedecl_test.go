@@ -196,23 +196,31 @@ func readComponentDecl(buf []byte, off int) (int, error) {
 }
 
 // An `eq` export names the resource it equals: wasi:http's
-// `type trailers = fields`, and an alias of that alias.
+// `type trailers = fields`, and an alias of that alias. One that equals no
+// export, or loops, is its own name. ResourceName runs per call, so it does
+// not allocate.
 func TestInstanceDescResourceName(t *testing.T) {
 	body := []byte{
-		0x05,       // five declarations
+		0x08,       // eight declarations
 		0x01, 0x73, // type 0: string
 		0x04, 0x00, 0x06, 'f', 'i', 'e', 'l', 'd', 's', 0x03, 0x01, // export "fields" (sub resource): type 1
 		0x04, 0x00, 0x01, 't', 0x03, 0x00, 0x01, // export "t" (eq 1): type 2
 		0x04, 0x00, 0x01, 'u', 0x03, 0x00, 0x02, // export "u" (eq 2): type 3
 		0x04, 0x00, 0x01, 's', 0x03, 0x00, 0x00, // export "s" (eq 0): type 4, not a resource
+		0x04, 0x00, 0x01, 'f', 0x01, 0x00, // export "f": a func, no type index
+		0x04, 0x00, 0x01, 'v', 0x03, 0x00, 0x05, // export "v" (eq 5): type 5, itself
+		0x04, 0x00, 0x01, 'w', 0x03, 0x00, 0x63, // export "w" (eq 99): type 6, out of range
 	}
 	d, off, err := readInstancetypeDesc(body, 0)
 	if err != nil || off != len(body) {
 		t.Fatalf("read %d of %d bytes: %v", off, len(body), err)
 	}
-	for name, want := range map[string]string{"fields": "fields", "t": "fields", "u": "fields", "s": "s", "missing": "missing"} {
+	for name, want := range map[string]string{"fields": "fields", "t": "fields", "u": "fields", "s": "s", "v": "v", "w": "w", "missing": "missing"} {
 		if got := d.ResourceName(name); got != want {
 			t.Errorf("ResourceName(%q) = %q, want %q", name, got, want)
 		}
+	}
+	if n := testing.AllocsPerRun(100, func() { d.ResourceName("u") }); n != 0 {
+		t.Errorf("ResourceName allocates %v times", n)
 	}
 }
