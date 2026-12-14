@@ -395,12 +395,8 @@ func TestHTTP3_LingerIntoNextRequest(t *testing.T) {
 	echoOK(t, srv.URL, strings.NewReader("again"), `body="again"`)
 }
 
-// A task that never ends holds up no request, and stops running with no
-// request once leftoverLimit passes.
+// A task that never ends holds up no request.
 func TestHTTP3_LingerForever(t *testing.T) {
-	limit := leftoverLimit
-	t.Cleanup(func() { leftoverLimit = limit })
-	leftoverLimit = 200 * time.Millisecond
 	_, srv, _ := serveLinger(t)
 	for i := 0; i < 3; i++ {
 		start := time.Now()
@@ -410,7 +406,7 @@ func TestHTTP3_LingerForever(t *testing.T) {
 			t.Fatalf("round %d took %v", i, d)
 		}
 	}
-	time.Sleep(3 * leftoverLimit)
+	time.Sleep(time.Second)
 	echoOK(t, srv.URL, strings.NewReader("later"), `body="later"`)
 }
 

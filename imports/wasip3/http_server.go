@@ -7,17 +7,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/samyfodil/wazy/component"
 )
 
 type handlerKey struct{}
-
-// leftoverLimit is how long Handler runs the work a guest left after its
-// response while no request comes; what is still unfinished then waits for
-// the next request.
-var leftoverLimit = 30 * time.Second
 
 // handlerState serializes the requests one instance serves: an instance runs
 // one guest call at a time.
@@ -35,8 +29,8 @@ type handlerState struct {
 // With. It serves one request at a time, streaming each body both ways; a
 // server that wants more at once gives each its own instance. A guest task
 // that carries on after its response, as one freeing what it wrote, runs on
-// with no request until it finishes or for a limited time, and with the next
-// request after that.
+// with no request until it finishes, and within the next request's call once
+// one comes.
 func Handler(inst *component.Instance) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st, _ := inst.HostState(handlerKey{}).(*handlerState)
@@ -68,10 +62,10 @@ func Handler(inst *component.Instance) http.Handler {
 }
 
 // runLeftover runs inst's leftover work on another goroutine, once the
-// request holding mu is done, until it finishes, leftoverLimit passes or a
-// request comes.
+// request holding mu is done, until it finishes, a request comes or inst
+// closes.
 func (st *handlerState) runLeftover(inst *component.Instance) {
-	ctx, cancel := context.WithTimeout(context.Background(), leftoverLimit)
+	ctx, cancel := context.WithCancel(context.Background())
 	st.leftover.Store(&cancel)
 	go func() {
 		defer cancel()
