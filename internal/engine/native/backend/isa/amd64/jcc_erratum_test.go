@@ -49,11 +49,15 @@ func TestExitSequenceLengthWithinBound(t *testing.T) {
 	for _, base := range gpRegs {
 		t.Run(fmt.Sprintf("base=%d", base), func(t *testing.T) {
 			c, _, m := newSetupWithMockContext()
-			i := m.allocateExitSeq(regalloc.FromRealReg(base, regalloc.RegTypeInt))
-			bound := jccBranchLen(i)
-			i.encode(c)
-			require.Equal(t, bound, int64(len(c.buf)),
-				"exit sequence for base %d encoded to %d bytes, jccBranchLen said %d", base, len(c.buf), bound)
+			for _, bridge := range [...]uint64{0, 1} {
+				c.buf = c.buf[:0]
+				i := m.allocateExitSeq(regalloc.FromRealReg(base, regalloc.RegTypeInt))
+				i.u1 = bridge
+				bound := jccBranchLen(i)
+				i.encode(c)
+				require.Equal(t, bound, int64(len(c.buf)),
+					"exit sequence (bridge %d) for base %d encoded to %d bytes, jccBranchLen said %d", bridge, base, len(c.buf), bound)
+			}
 		})
 	}
 }

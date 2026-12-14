@@ -74,6 +74,8 @@ udp receive cancelled at once: None
 udp receive waiting: Ok("waiting")
 udp send kept: Ok(())
 udp receive kept: Ok("kept")
+udp send taken: Ok(())
+udp receive taken: Ok("taken")
 udp stray kept: Ok(())
 udp stray waiting: Ok(())
 udp peer after strays: Ok(())

@@ -793,6 +793,26 @@ func TestResolveTypeRef(t *testing.T) {
 	if _, err := resolveTypeRef(&binary.TypeRef{}, resolve); err == nil {
 		t.Error("expected an error resolving a TypeRef with neither a primitive nor an index")
 	}
+	// A primitive resolves to a pre-boxed descriptor, as the ABI's does:
+	// this runs per value per call.
+	ref := &binary.TypeRef{Primitive: "u32"}
+	if n := testing.AllocsPerRun(100, func() { _, _ = resolveTypeRef(ref, resolve) }); n != 0 {
+		t.Errorf("resolveTypeRef of a primitive allocates %v times", n)
+	}
+	if got, ok := lookupElemRef(ref, resolve); !ok || got != (binary.PrimitiveDesc{Prim: "u32"}) {
+		t.Errorf("lookupElemRef(u32) = %v, %v", got, ok)
+	}
+	if n := testing.AllocsPerRun(100, func() { lookupElemRef(ref, resolve) }); n != 0 {
+		t.Errorf("lookupElemRef of a primitive allocates %v times", n)
+	}
+	// A name the decoder never produces still resolves, boxed.
+	odd := &binary.TypeRef{Primitive: "u128"}
+	if got, err := resolveTypeRef(odd, resolve); err != nil || got != (binary.PrimitiveDesc{Prim: "u128"}) {
+		t.Errorf("resolveTypeRef(u128) = %v, %v", got, err)
+	}
+	if got, ok := lookupElemRef(odd, resolve); !ok || got != (binary.PrimitiveDesc{Prim: "u128"}) {
+		t.Errorf("lookupElemRef(u128) = %v, %v", got, ok)
+	}
 }
 
 func TestFuncResultTypeRefs(t *testing.T) {

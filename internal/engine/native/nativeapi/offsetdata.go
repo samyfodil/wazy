@@ -115,6 +115,9 @@ const (
 	// ExecutionContextOffsetOSRBuffer is the offset of `osrBuffer`, where one-pass code moving to the
 	// optimizer's code for a loop it is in leaves its locals, one in each 8 bytes, for that code to read.
 	ExecutionContextOffsetOSRBuffer Offset = 776
+	// ExecutionContextOffsetHostBridgeAddress is the offset of `hostBridgeAddress`, the entry of the
+	// assembly a host function's trampoline jumps to, to run the function on the goroutine's stack.
+	ExecutionContextOffsetHostBridgeAddress Offset = 784
 )
 
 // AssertSavedRegistersFit panics if a save/restore layout that ends at absolute offset end
