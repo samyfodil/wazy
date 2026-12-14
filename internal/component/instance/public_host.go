@@ -128,7 +128,7 @@ func WithInstanceOptions(fn func() []Option) Option {
 func (in *Instance) Hold() (post func(fn func() error)) { return in.sched.hold() }
 
 // Idle reports whether the instance has no parked guest tasks or queued
-// scheduler work remaining.
+// scheduler work remaining. Like Drive, call it between calls.
 func (in *Instance) Idle() bool {
 	return len(in.sched.parked) == 0 && len(in.sched.runq) == 0
 }
@@ -139,7 +139,7 @@ func (in *Instance) Idle() bool {
 // its body after returning the response, carries on here. Call it between
 // calls, not from a host call. It fails once nothing left to run can make
 // done true, with what a guest trapped with, or with ctx's error once ctx
-// ends.
+// ends. Close stops a Drive running on another goroutine and waits for it.
 func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 	if in.sched.pumping || in.inHostCall > 0 || in.activeTask != nil {
 		return errors.New("component/instance: Drive called from inside the instance")
@@ -147,6 +147,23 @@ func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 	if in.sched.lockdown {
 		return in.cannotEnter("Drive")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	d := &driveStop{cancel: cancel, done: make(chan struct{})}
+	in.amu.Lock()
+	if in.closed {
+		in.amu.Unlock()
+		cancel()
+		return errors.New("component/instance: Drive: the instance is closed")
+	}
+	in.driving = d
+	in.amu.Unlock()
+	defer func() {
+		in.amu.Lock()
+		in.driving = nil
+		in.amu.Unlock()
+		cancel()
+		close(d.done)
+	}()
 	var finished atomic.Bool
 	stop := context.AfterFunc(ctx, func() {
 		in.sched.hold()(func() error {
@@ -160,7 +177,6 @@ func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 		finished.Store(true)
 		stop()
 	}()
-	defer in.sched.pushDriveCtx(ctx)()
 	if err := in.sched.drive(done); err != nil {
 		if errors.Is(err, errAsyncDeadlock) {
 			return errors.New("component/instance: Drive: deadlock: nothing left to run can finish what the host waits for")
@@ -168,6 +184,13 @@ func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 		return err
 	}
 	return nil
+}
+
+// driveStop is how Close stops a Drive running on another goroutine and
+// waits for it to return.
+type driveStop struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // HostState returns the value registered under key by WithHostState, or nil.

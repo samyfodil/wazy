@@ -153,6 +153,34 @@ func TestDrive(t *testing.T) {
 	}
 }
 
+// Close stops a Drive running on another goroutine, and a Drive after Close
+// is refused.
+func TestDrive_Close(t *testing.T) {
+	inst := instantiateHold(t, make(chan struct{}), resolve42)
+	ctx := context.Background()
+	running := make(chan struct{})
+	post := inst.Hold()
+	inst.Hold() // never posted: Drive waits on it
+	errc := make(chan error, 1)
+	go func() { errc <- inst.Drive(ctx, func() bool { return false }) }()
+	post(func() error { close(running); return nil })
+	<-running
+	if err := inst.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case err := <-errc:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Drive stopped by Close = %v, want %v", err, context.Canceled)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Drive still ran after Close")
+	}
+	if err := inst.Drive(ctx, func() bool { return true }); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("Drive after Close = %v, want refused", err)
+	}
+}
+
 // Drive is for between calls: a host call inside the instance is refused.
 func TestDrive_FromInside(t *testing.T) {
 	ctx := context.Background()

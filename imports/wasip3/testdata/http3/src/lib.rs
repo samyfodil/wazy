@@ -7,7 +7,10 @@
 //! setters accept and refuse. Anything else is echoed back: the method,
 //! path, x-test header, body and x-trailer trailer, as a 201 with a
 //! content-type header and an x-done trailer, the body written after handle
-//! returns.
+//! returns. /linger and /forever answer at once and keep their task running
+//! after the body: /linger writes "linger done" to stderr 500 ms later,
+//! /forever never ends.
+use wasip3::clocks::monotonic_clock::wait_for;
 use wasip3::http::client;
 use wasip3::http::types::{ErrorCode, Fields, Method, Request, RequestOptions, Response, Scheme};
 use wasip3::{wit_bindgen, wit_future, wit_stream};
@@ -23,6 +26,8 @@ impl wasip3::exports::http::handler::Guest for Service {
             "/fetch" => return fetch(request).await,
             "/proxy" => return proxy(request).await,
             "/fields" => return fields(request).await,
+            "/linger" => return linger(false),
+            "/forever" => return linger(true),
             _ => {}
         }
         let method = request.get_method();
@@ -57,6 +62,25 @@ impl wasip3::exports::http::handler::Guest for Service {
         });
         Ok(response)
     }
+}
+
+fn linger(forever: bool) -> Result<Response, ErrorCode> {
+    let (mut tx, rx) = wit_stream::new();
+    let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
+    let (response, _) = Response::new(Fields::new(), Some(rx), trailers_rx);
+    drop(trailers_tx);
+    wit_bindgen::spawn_local(async move {
+        tx.write_all(b"lingering\n".to_vec()).await;
+        drop(tx);
+        loop {
+            wait_for(500_000_000).await;
+            if !forever {
+                eprintln!("linger done");
+                return;
+            }
+        }
+    });
+    Ok(response)
 }
 
 async fn fetch(request: Request) -> Result<Response, ErrorCode> {
