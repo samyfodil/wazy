@@ -397,32 +397,42 @@ func TestHTTP3_LingerIntoNextRequest(t *testing.T) {
 
 // A task that never ends holds up no request.
 func TestHTTP3_LingerForever(t *testing.T) {
-	_, srv, _ := serveLinger(t)
-	for i := 0; i < 3; i++ {
-		start := time.Now()
-		getBody(t, srv.URL+"/forever")
-		echoOK(t, srv.URL, strings.NewReader("next"), `body="next"`)
-		if d := time.Since(start); d > 5*time.Second {
-			t.Fatalf("round %d took %v", i, d)
-		}
+	// /spin's task never waits on the host, so only a check between its
+	// steps stops it.
+	for _, path := range []string{"/forever", "/spin"} {
+		t.Run(path[1:], func(t *testing.T) {
+			_, srv, _ := serveLinger(t)
+			for i := 0; i < 3; i++ {
+				start := time.Now()
+				getBody(t, srv.URL+path)
+				echoOK(t, srv.URL, strings.NewReader("next"), `body="next"`)
+				if d := time.Since(start); d > 5*time.Second {
+					t.Fatalf("round %d took %v", i, d)
+				}
+			}
+			time.Sleep(time.Second)
+			echoOK(t, srv.URL, strings.NewReader("later"), `body="later"`)
+		})
 	}
-	time.Sleep(time.Second)
-	echoOK(t, srv.URL, strings.NewReader("later"), `body="later"`)
 }
 
 // Closing the instance stops the work left running after a response.
 func TestHTTP3_LingerClose(t *testing.T) {
-	inst, srv, _ := serveLinger(t)
-	getBody(t, srv.URL+"/forever")
-	done := make(chan error, 1)
-	go func() { done <- inst.Close(context.Background()) }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close waited on the work left after the response")
+	for _, path := range []string{"/forever", "/spin"} {
+		t.Run(path[1:], func(t *testing.T) {
+			inst, srv, _ := serveLinger(t)
+			getBody(t, srv.URL+path)
+			done := make(chan error, 1)
+			go func() { done <- inst.Close(context.Background()) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close waited on the work left after the response")
+			}
+		})
 	}
 }
 

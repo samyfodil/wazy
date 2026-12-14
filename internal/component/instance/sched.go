@@ -3,6 +3,7 @@ package instance
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 // errAsyncDeadlock is the single-threaded translation of canon_lift's
@@ -84,6 +85,10 @@ type extWork struct {
 	cond *sync.Cond
 	held int
 	q    []func() error
+	// posted is len(q) > 0, read without mu: a drive takes posted work
+	// between its steps, so a guest that never stops making progress, as one
+	// yielding in a loop, cannot starve the host's completions.
+	posted atomic.Bool
 	// wake, when set, is told of every post: a CallAsync's Await waits on
 	// a condition of its own.
 	wake func()
@@ -124,6 +129,7 @@ func (x *extWork) post(fn func() error, release bool) {
 		x.held--
 	}
 	x.q = append(x.q, fn)
+	x.posted.Store(true)
 	if x.cond != nil {
 		x.cond.Signal()
 	}
@@ -154,15 +160,12 @@ func (s *sched) takeExt(block bool) bool {
 	}
 	clear(x.q)
 	x.q = x.q[:0]
+	x.posted.Store(false)
 	return true
 }
 
 // extPosted reports whether external work has posted something not yet taken.
-func (s *sched) extPosted() bool {
-	s.ext.mu.Lock()
-	defer s.ext.mu.Unlock()
-	return len(s.ext.q) > 0
-}
+func (s *sched) extPosted() bool { return s.ext.posted.Load() }
 
 // parkedTask is what sched can park/resume: a callback guestTask (its parked
 // state is plain Go fields) or a stackfulTask (its parked state is a live
@@ -290,6 +293,9 @@ func (s *sched) drive(pred func() bool) error { return s.driveScoped(nil, pred) 
 // driveScoped is drive with stepScoped's instance restriction.
 func (s *sched) driveScoped(only *Instance, pred func() bool) error {
 	for !pred() {
+		if s.extPosted() {
+			s.takeExt(false)
+		}
 		progressed, err := s.stepScoped(only)
 		if err != nil {
 			return err
@@ -311,6 +317,9 @@ func (s *sched) driveToQuiescence(pred func() bool) (done bool, err error) {
 	for {
 		if pred() {
 			return true, nil
+		}
+		if s.extPosted() {
+			s.takeExt(false)
 		}
 		progressed, e := s.step()
 		if e != nil {

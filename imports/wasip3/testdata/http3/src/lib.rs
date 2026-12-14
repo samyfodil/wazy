@@ -9,7 +9,8 @@
 //! content-type header and an x-done trailer, the body written after handle
 //! returns. /linger and /forever answer at once and keep their task running
 //! after the body: /linger writes "linger done" to stderr 2 s later,
-//! /forever never ends.
+//! /forever never ends, and /spin never ends without ever waiting on the
+//! host, yielding again and again.
 use wasip3::clocks::monotonic_clock::wait_for;
 use wasip3::http::client;
 use wasip3::http::types::{ErrorCode, Fields, Method, Request, RequestOptions, Response, Scheme};
@@ -26,8 +27,9 @@ impl wasip3::exports::http::handler::Guest for Service {
             "/fetch" => return fetch(request).await,
             "/proxy" => return proxy(request).await,
             "/fields" => return fields(request).await,
-            "/linger" => return linger(false),
-            "/forever" => return linger(true),
+            "/linger" => return linger(Linger::Once),
+            "/forever" => return linger(Linger::Forever),
+            "/spin" => return linger(Linger::Spin),
             _ => {}
         }
         let method = request.get_method();
@@ -64,7 +66,13 @@ impl wasip3::exports::http::handler::Guest for Service {
     }
 }
 
-fn linger(forever: bool) -> Result<Response, ErrorCode> {
+enum Linger {
+    Once,
+    Forever,
+    Spin,
+}
+
+fn linger(mode: Linger) -> Result<Response, ErrorCode> {
     let (mut tx, rx) = wit_stream::new();
     let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
     let (response, _) = Response::new(Fields::new(), Some(rx), trailers_rx);
@@ -73,8 +81,11 @@ fn linger(forever: bool) -> Result<Response, ErrorCode> {
         tx.write_all(b"lingering\n".to_vec()).await;
         drop(tx);
         loop {
-            wait_for(2_000_000_000).await;
-            if !forever {
+            match mode {
+                Linger::Spin => wit_bindgen::yield_async().await,
+                _ => wait_for(2_000_000_000).await,
+            }
+            if let Linger::Once = mode {
                 eprintln!("linger done");
                 return;
             }

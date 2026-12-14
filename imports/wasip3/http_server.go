@@ -87,9 +87,7 @@ func (st *handlerState) runLeftover(inst *component.Instance) {
 		if st.waiting.Load() != 0 {
 			return
 		}
-		// ctx is checked between steps as well: a task that never waits on
-		// the host would otherwise never let Drive see it end.
-		_ = inst.Drive(ctx, func() bool { return ctx.Err() != nil || inst.Idle() })
+		_ = inst.Drive(ctx, inst.Idle)
 	}()
 }
 
