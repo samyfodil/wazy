@@ -971,6 +971,9 @@ func sameElemRef(as elemSpace, a *binary.TypeRef, bs elemSpace, b *binary.TypeRe
 
 func lookupElemRef(ref *binary.TypeRef, resolve abi.Resolver) (binary.TypeDesc, bool) {
 	if ref.Primitive != "" {
+		if d, ok := abi.PrimDesc(ref.Primitive); ok {
+			return d, true
+		}
 		return binary.PrimitiveDesc{Prim: ref.Primitive}, true
 	}
 	if ref.TypeIndex == nil || resolve == nil {

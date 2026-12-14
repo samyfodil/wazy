@@ -607,8 +607,9 @@ var primDescs = [...]binary.TypeDesc{
 	binary.PrimitiveDesc{Prim: "error-context"},
 }
 
-// primDesc returns name's pre-boxed descriptor, if name is a primitive.
-func primDesc(name string) (binary.TypeDesc, bool) {
+// PrimDesc returns name's pre-boxed descriptor, if name is a primitive:
+// boxing a PrimitiveDesc into a TypeDesc allocates.
+func PrimDesc(name string) (binary.TypeDesc, bool) {
 	switch name {
 	case "bool":
 		return primDescs[0], true
@@ -647,7 +648,7 @@ func resolveType(ref *binary.TypeRef, resolve Resolver) (binary.TypeDesc, error)
 		return nil, fmt.Errorf("nil type reference")
 	}
 	if ref.Primitive != "" {
-		if d, ok := primDesc(ref.Primitive); ok {
+		if d, ok := PrimDesc(ref.Primitive); ok {
 			return d, nil
 		}
 		return binary.PrimitiveDesc{Prim: ref.Primitive}, nil
