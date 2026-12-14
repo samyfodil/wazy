@@ -2838,6 +2838,9 @@ func funcResultTypeRefs(fd binary.FuncDesc) []binary.TypeRef {
 // binary.TypeDesc, failing loud instead of returning a nil descriptor.
 func resolveTypeRef(ref *binary.TypeRef, resolve abi.Resolver) (binary.TypeDesc, error) {
 	if ref.Primitive != "" {
+		if d, ok := abi.PrimDesc(ref.Primitive); ok {
+			return d, nil
+		}
 		return binary.PrimitiveDesc{Prim: ref.Primitive}, nil
 	}
 	if ref.TypeIndex == nil {

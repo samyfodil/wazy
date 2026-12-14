@@ -413,35 +413,59 @@ func (d InstanceDesc) ResourceName(name string) string {
 	if _, eq := d.Exports[name]; !eq {
 		return name
 	}
-	// The export declarations by the local type index each one adds.
-	type slot struct {
-		name string
-		eq   bool
-		of   uint32
-	}
-	var slots []slot
-	at := -1
-	for _, decl := range d.Decls {
-		switch {
-		case decl.Kind == TypeDeclType, decl.Kind == TypeDeclAlias && decl.Alias.Sort == 0x03:
-			slots = append(slots, slot{})
-		case (decl.Kind == TypeDeclExport || decl.Kind == TypeDeclImport) && decl.Desc.Sort == 0x03:
-			if decl.Name == name {
-				at = len(slots)
+	// Each declaration that adds a local type index, and the index it adds.
+	at, n := -1, 0
+	for i := range d.Decls {
+		if adds, export := typeSlot(&d.Decls[i]); adds {
+			if export && d.Decls[i].Name == name {
+				at = n
 			}
-			slots = append(slots, slot{name: decl.Name, eq: decl.Desc.Eq, of: decl.Desc.Index})
+			n++
 		}
 	}
-	for range len(slots) {
-		if at < 0 || at >= len(slots) || slots[at].name == "" {
+	for range n {
+		decl := d.typeDecl(at)
+		if decl == nil {
 			return name
 		}
-		if !slots[at].eq {
-			return slots[at].name
+		if !decl.Desc.Eq {
+			return decl.Name
 		}
-		at = int(slots[at].of)
+		at = int(decl.Desc.Index)
 	}
 	return name
+}
+
+// typeSlot reports whether decl adds a local type index, and whether it does
+// as an export or import.
+func typeSlot(decl *TypeDecl) (adds, export bool) {
+	switch {
+	case decl.Kind == TypeDeclType, decl.Kind == TypeDeclAlias && decl.Alias.Sort == 0x03:
+		return true, false
+	case (decl.Kind == TypeDeclExport || decl.Kind == TypeDeclImport) && decl.Desc.Sort == 0x03:
+		return true, true
+	}
+	return false, false
+}
+
+// typeDecl is the export or import declaration that adds local type index
+// at, or nil if another kind of declaration adds it or none does.
+func (d InstanceDesc) typeDecl(at int) *TypeDecl {
+	n := 0
+	for i := range d.Decls {
+		adds, export := typeSlot(&d.Decls[i])
+		if !adds {
+			continue
+		}
+		if n == at {
+			if export {
+				return &d.Decls[i]
+			}
+			return nil
+		}
+		n++
+	}
+	return nil
 }
 
 // unresolvedAliasError is resolveAlias's refusal of an export alias it
