@@ -187,8 +187,9 @@ type Instance struct {
 	acond       *sync.Cond        // signalled on a queued completion or on finish
 	mailbox     []asyncCompletion // external completions awaiting the driver
 	pending     *PendingCall      // the outstanding CallAsync, if any
-	driving     *driveStop        // the running Drive, which Close stops before it reaps
+	driving     bool              // a Drive runs, which Close stops before it reaps
 	closed      bool              // Close has begun: a Drive starting now is refused
+	dcond       *sync.Cond        // Close waits on it for a running Drive to return
 
 	// exports maps a component export name to the binding that backs it.
 	exports map[string]*boundExport
@@ -2612,11 +2613,18 @@ func (in *Instance) Close(ctx context.Context) error {
 	}
 	in.amu.Lock()
 	in.closed = true
-	d := in.driving
+	driving := in.driving
 	in.amu.Unlock()
-	if d != nil {
-		d.cancel()
-		<-d.done
+	if driving {
+		in.sched.ext.post(func() error { return errDriveClosed }, false)
+		in.amu.Lock()
+		if in.dcond == nil {
+			in.dcond = sync.NewCond(&in.amu)
+		}
+		for in.driving {
+			in.dcond.Wait()
+		}
+		in.amu.Unlock()
 	}
 	// Reap every parked goroutine (stackful task or promoted callback-task
 	// segment) in the shared scheduler BEFORE closing core modules

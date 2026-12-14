@@ -147,23 +147,14 @@ func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 	if in.sched.lockdown {
 		return in.cannotEnter("Drive")
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	d := &driveStop{cancel: cancel, done: make(chan struct{})}
 	in.amu.Lock()
 	if in.closed {
 		in.amu.Unlock()
-		cancel()
-		return errors.New("component/instance: Drive: the instance is closed")
+		return errDriveClosed
 	}
-	in.driving = d
+	in.driving = true
 	in.amu.Unlock()
-	defer func() {
-		in.amu.Lock()
-		in.driving = nil
-		in.amu.Unlock()
-		cancel()
-		close(d.done)
-	}()
+	defer in.endDrive()
 	var finished atomic.Bool
 	stop := context.AfterFunc(ctx, func() {
 		in.sched.hold()(func() error {
@@ -186,11 +177,16 @@ func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 	return nil
 }
 
-// driveStop is how Close stops a Drive running on another goroutine and
-// waits for it to return.
-type driveStop struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+var errDriveClosed = errors.New("component/instance: Drive: the instance is closed")
+
+// endDrive tells a Close waiting on this Drive that it returned.
+func (in *Instance) endDrive() {
+	in.amu.Lock()
+	in.driving = false
+	if in.dcond != nil {
+		in.dcond.Broadcast()
+	}
+	in.amu.Unlock()
 }
 
 // HostState returns the value registered under key by WithHostState, or nil.

@@ -18,6 +18,8 @@ type handlerKey struct{}
 type handlerState struct {
 	mu sync.Mutex
 	x  *httpHost
+	// handler is the wasi:http/handler export, found on the first request.
+	handler string
 	// waiting counts the requests waiting for mu or holding it, and leftover
 	// stops the goroutine running the last response's leftover work: a
 	// request takes the instance from it.
@@ -50,7 +52,7 @@ func Handler(inst *component.Instance) http.Handler {
 		// with it.
 		ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 		hangUp := context.AfterFunc(r.Context(), cancel)
-		err := st.x.serve(ctx, inst, w, r)
+		err := st.serve(ctx, inst, w, r)
 		hangUp()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -77,17 +79,19 @@ func (st *handlerState) runLeftover(inst *component.Instance) {
 	}()
 }
 
-func (x *httpHost) serve(ctx context.Context, inst *component.Instance, w http.ResponseWriter, r *http.Request) error {
-	handler := ""
-	for _, e := range inst.InstanceExports() {
-		if strings.HasPrefix(e, "wasi:http/handler@0.3.") {
-			handler = e
-			break
+func (st *handlerState) serve(ctx context.Context, inst *component.Instance, w http.ResponseWriter, r *http.Request) error {
+	if st.handler == "" {
+		for _, e := range inst.InstanceExports() {
+			if strings.HasPrefix(e, "wasi:http/handler@0.3.") {
+				st.handler = e
+				break
+			}
+		}
+		if st.handler == "" {
+			return fmt.Errorf("wasip3: the component exports no wasi:http/handler@0.3")
 		}
 	}
-	if handler == "" {
-		return fmt.Errorf("wasip3: the component exports no wasi:http/handler@0.3")
-	}
+	x, handler := st.x, st.handler
 	m := incoming(r)
 	resources := inst.ResourcesFor(handler)
 	handle := resources.NewOwn(requestTag, x.requests.add(m))

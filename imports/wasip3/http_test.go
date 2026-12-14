@@ -384,7 +384,7 @@ func TestHTTP3_LingerIntoNextRequest(t *testing.T) {
 	getBody(t, srv.URL+"/linger")
 	pr, pw := io.Pipe()
 	go func() {
-		time.Sleep(time.Second)
+		time.Sleep(3 * time.Second)
 		_, _ = io.WriteString(pw, "late")
 		pw.Close()
 	}()

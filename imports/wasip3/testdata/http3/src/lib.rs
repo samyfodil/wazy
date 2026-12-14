@@ -8,7 +8,7 @@
 //! path, x-test header, body and x-trailer trailer, as a 201 with a
 //! content-type header and an x-done trailer, the body written after handle
 //! returns. /linger and /forever answer at once and keep their task running
-//! after the body: /linger writes "linger done" to stderr 500 ms later,
+//! after the body: /linger writes "linger done" to stderr 2 s later,
 //! /forever never ends.
 use wasip3::clocks::monotonic_clock::wait_for;
 use wasip3::http::client;
@@ -73,7 +73,7 @@ fn linger(forever: bool) -> Result<Response, ErrorCode> {
         tx.write_all(b"lingering\n".to_vec()).await;
         drop(tx);
         loop {
-            wait_for(500_000_000).await;
+            wait_for(2_000_000_000).await;
             if !forever {
                 eprintln!("linger done");
                 return;

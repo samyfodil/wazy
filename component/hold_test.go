@@ -170,8 +170,8 @@ func TestDrive_Close(t *testing.T) {
 	}
 	select {
 	case err := <-errc:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Drive stopped by Close = %v, want %v", err, context.Canceled)
+		if err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Fatalf("Drive stopped by Close = %v, want it closed", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Drive still ran after Close")
