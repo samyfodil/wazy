@@ -66,16 +66,30 @@ func Handler(inst *component.Instance) http.Handler {
 // runLeftover runs inst's leftover work on another goroutine, once the
 // request holding mu is done, until it finishes, a request comes or inst
 // closes.
+//
+// The goroutine publishes its stop only once it holds mu, and looks at
+// waiting again after: a request counts itself in waiting before it takes
+// leftover, so it either finds this stop or is seen here. Publishing before
+// taking mu would let a request that came in between, finding nothing to
+// stop, wait on mu behind a Drive no one stops, as the stop of a later
+// response's goroutine overwrote this one's.
 func (st *handlerState) runLeftover(inst *component.Instance) {
-	ctx, cancel := context.WithCancel(context.Background())
-	st.leftover.Store(&cancel)
 	go func() {
-		defer cancel()
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		if st.waiting.Load() == 0 {
-			_ = inst.Drive(ctx, inst.Idle)
+		if st.waiting.Load() != 0 {
+			return
 		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		st.leftover.Store(&cancel)
+		defer st.leftover.CompareAndSwap(&cancel, nil)
+		if st.waiting.Load() != 0 {
+			return
+		}
+		// ctx is checked between steps as well: a task that never waits on
+		// the host would otherwise never let Drive see it end.
+		_ = inst.Drive(ctx, func() bool { return ctx.Err() != nil || inst.Idle() })
 	}()
 }
 

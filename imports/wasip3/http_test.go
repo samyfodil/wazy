@@ -425,3 +425,31 @@ func TestHTTP3_LingerClose(t *testing.T) {
 		t.Fatal("Close waited on the work left after the response")
 	}
 }
+
+// Requests that come together while each leaves a task running never wait
+// behind the leftover work of one before them.
+func TestHTTP3_LingerConcurrent(t *testing.T) {
+	inst, srv, _ := serveLinger(t)
+	// Runs before srv.Close, which would wait on a stuck request.
+	t.Cleanup(func() { inst.Close(context.Background()) })
+	for round := 0; round < 200; round++ {
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if resp, err := http.Get(srv.URL + "/forever"); err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}()
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("round %d: a request waited behind leftover work no one stopped", round)
+		}
+	}
+}
