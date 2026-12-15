@@ -28,7 +28,9 @@ func CompilerSupports(features api.CoreFeatures) bool {
 
 func compilerPlatformSupports(features api.CoreFeatures) bool {
 	switch runtime.GOOS {
-	case "linux", "darwin", "freebsd", "netbsd", "windows":
+	// GOOS=android builds with the linux files, but reports itself as android. Where SELinux refuses
+	// executable memory, executableMmapSupported says so.
+	case "linux", "android", "darwin", "freebsd", "netbsd", "windows":
 		if runtime.GOARCH == "arm64" {
 			if features.IsEnabled(experimental.CoreFeaturesThreads) {
 				return CpuFeatures.Has(CpuFeatureArm64Atomic)
