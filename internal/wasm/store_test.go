@@ -1015,7 +1015,17 @@ func TestModuleInstance_applyData(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, []byte{0xa, 0xf, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x5}, m.Memories[0].Buffer)
-		require.Equal(t, [][]byte{{0xa, 0xf}, {0x1, 0x5}}, m.DataInstances)
+		require.Equal(t, [][]byte{nil, nil}, m.DataInstances)
+	})
+	t.Run("passive kept", func(t *testing.T) {
+		m := &ModuleInstance{Memories: []*MemoryInstance{{Buffer: make([]byte, 4)}}}
+		err := m.applyData([]DataSegment{
+			{OffsetExpression: NewConstantExpressionFromI32(0), Init: []byte{0xa}},
+			{Passive: true, Init: []byte{0xb}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, []byte{0xa, 0, 0, 0}, m.Memories[0].Buffer)
+		require.Equal(t, [][]byte{nil, {0xb}}, m.DataInstances)
 	})
 	t.Run("error", func(t *testing.T) {
 		m := &ModuleInstance{Memories: []*MemoryInstance{{Buffer: make([]byte, 5)}}}

@@ -377,8 +377,11 @@ func (m *ModuleInstance) applyData(data []DataSegment) error {
 	m.DataInstances = make([][]byte, len(data))
 	for i := range data {
 		d := &data[i]
-		m.DataInstances[i] = d.Init
-		if !d.IsPassive() {
+		// An active segment is dropped once it is copied, as instantiation runs data.drop on it: only a
+		// passive one is left for memory.init and array.new_data.
+		if d.IsPassive() {
+			m.DataInstances[i] = d.Init
+		} else {
 			offset := evaluateConstExprScalarInModuleInstance(&d.OffsetExpression, m)
 			if d.MemoryIndex >= uint32(len(m.Memories)) {
 				return fmt.Errorf("%s[%d]: unknown memory %d", SectionIDName(SectionIDData), i, d.MemoryIndex)
