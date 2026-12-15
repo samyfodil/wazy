@@ -441,7 +441,12 @@ func (m *Module) validateBeforeFunctionBodies(enabledFeatures api.CoreFeatures) 
 		return
 	}
 
-	err = m.validateExports(enabledFeatures, functions, globals, memories, tables, tags)
+	if err = m.validateExports(enabledFeatures, functions, globals, memories, tables, tags); err != nil {
+		return
+	}
+
+	// Before the bodies, which index the type section by a tag's type.
+	err = m.validateTagSection()
 	return
 }
 
@@ -453,11 +458,7 @@ func (m *Module) validateAfterFunctionBodies(enabledFeatures api.CoreFeatures, t
 		return err
 	}
 
-	if err := m.validateDataCountSection(); err != nil {
-		return err
-	}
-
-	return m.validateTagSection()
+	return m.validateDataCountSection()
 }
 
 func (m *Module) validateConcreteRefTypes() error {
@@ -568,6 +569,13 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 		return fmt.Errorf("code count (%d) != function count (%d)", codeCount, functionCount)
 	}
 
+	// A body may call a function after it, so every type index is checked before any body is walked.
+	for idx, typeIndex := range m.FunctionSection {
+		if typeIndex >= typeCount {
+			return fmt.Errorf("invalid %s: type section index %d out of range", m.funcDesc(SectionIDFunction, Index(idx)), typeIndex)
+		}
+	}
+
 	declaredFuncIndexes, err := m.declaredFunctionIndexes(enabledFeatures)
 	if err != nil {
 		return err
@@ -588,10 +596,7 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 	m.callEffects = newCallEffectsBuilder(m, uint32(len(functions)-len(m.FunctionSection)))
 	m.ForeignFuncRefs = m.foreignFuncRefs(declaredFuncIndexes, functions, globals, tags)
 	m.entryChecks = newEntryCheckBuilder(m, uint32(len(functions)-len(m.FunctionSection)))
-	for idx, typeIndex := range m.FunctionSection {
-		if typeIndex >= typeCount {
-			return fmt.Errorf("invalid %s: type section index %d out of range", m.funcDesc(SectionIDFunction, Index(idx)), typeIndex)
-		}
+	for idx := range m.FunctionSection {
 		c := &m.CodeSection[idx]
 		if c.GoFunc != nil {
 			m.mayThrow.mark(Index(idx))

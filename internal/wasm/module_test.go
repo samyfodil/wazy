@@ -562,6 +562,57 @@ func TestModule_validateGlobals(t *testing.T) {
 	})
 }
 
+// A body that reaches a type by an index not yet checked fails validation
+// rather than panicking: a call to a later function, or a local tag.
+func TestModule_Validate_typeIndexBeforeBodies(t *testing.T) {
+	tests := []struct {
+		name string
+		m    Module
+		want string
+	}{
+		{
+			name: "call to a later function",
+			m: Module{
+				TypeSection:     []FunctionType{v_v},
+				FunctionSection: []Index{0, 99},
+				CodeSection: []Code{
+					{Body: []byte{OpcodeCall, 1, OpcodeEnd}},
+					{Body: []byte{OpcodeEnd}},
+				},
+			},
+			want: "invalid function[1]: type section index 99 out of range",
+		},
+		{
+			name: "throw of a local tag",
+			m: Module{
+				TypeSection:     []FunctionType{v_v},
+				FunctionSection: []Index{0},
+				TagSection:      []Tag{{Type: 99}},
+				CodeSection:     []Code{{Body: []byte{OpcodeThrow, 0, OpcodeEnd}}},
+			},
+			want: "tag[0] type index out of range",
+		},
+		{
+			name: "try_table catching a local tag",
+			m: Module{
+				TypeSection:     []FunctionType{v_v},
+				FunctionSection: []Index{0},
+				TagSection:      []Tag{{Type: 99}},
+				CodeSection: []Code{{Body: []byte{
+					OpcodeBlock, 0x40, OpcodeTryTable, 0x40, 1, 0, 0, 0, OpcodeEnd, OpcodeEnd, OpcodeEnd,
+				}}},
+			},
+			want: "tag[0] type index out of range",
+		},
+	}
+	for i := range tests {
+		tc := &tests[i]
+		t.Run(tc.name, func(t *testing.T) {
+			require.EqualError(t, tc.m.Validate(api.CoreFeaturesV3), tc.want)
+		})
+	}
+}
+
 func TestModule_validateFunctions(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
 		m := Module{
