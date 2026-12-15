@@ -43,7 +43,9 @@ func main() {
 
 	// Creates two wazy.Runtimes with the same compilation cache.
 	runtimeFoo := wazy.NewRuntimeWithConfig(ctx, runtimeConfig)
+	defer runtimeFoo.Close(ctx)
 	runtimeBar := wazy.NewRuntimeWithConfig(ctx, runtimeConfig)
+	defer runtimeBar.Close(ctx)
 
 	// Instantiate two modules on separate Runtimes with identical configuration, which allows each instance
 	// has the isolated states of "env" module.
