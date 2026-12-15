@@ -158,7 +158,10 @@ func (c *compiler) initializeStack() {
 // compiler is in charge of lowering raw Wasm function body to get compilationResult.
 // This is created per *wasm.Module and reused for all functions in it to reduce memory allocations.
 type compiler struct {
-	module                     *wasm.Module
+	module *wasm.Module
+	// listened is set when a function of the module has a listener: its tail calls then run as calls, so
+	// the listener sees the caller's After and the callee's Before.
+	listened                   bool
 	enabledFeatures            api.CoreFeatures
 	callFrameStackSizeInUint64 int
 	stack                      []unsignedType
@@ -485,6 +488,15 @@ func (c *compiler) compile(sig *wasm.FunctionType, body []byte, localTypes []was
 // wasm.PreemptBudget acts every time.
 func entryCheckUnits(work uint32) uint64 {
 	return min(max(uint64(work)/(wasm.PreemptBudget/checkEvery), 1), checkEvery)
+}
+
+// emitTailCallAsCall emits a tail call as call, a call op, followed by a return from functionFrame. The
+// call is marked as a tail call: the handlers around it do not catch what it throws.
+func (c *compiler) emitTailCallAsCall(call unionOperation, functionFrame *controlFrame) {
+	call.B3 = true
+	c.emit(call)
+	c.emit(newOperationDrop(c.getFrameDropRange(functionFrame, false)))
+	c.emit(newOperationBr(functionFrame.asLabel()))
 }
 
 // checkForeignCall checks before a call, if foreign, that may run another module's
@@ -3746,14 +3758,9 @@ operatorSwitch:
 		functionFrame := c.controlFrames.functionFrame()
 		// Currently we do not support imported functions, we treat them as regular calls.
 		// For details, see internal/engine/RATIONALE.md
-		if _, _, isImport := fdef.Import(); isImport {
-			c.checkForeignCall(true)
-			c.emit(newOperationCall(index))
-			dropOp := newOperationDrop(c.getFrameDropRange(functionFrame, false))
-
-			// Cleanup the stack and then jmp to function frame's continuation (meaning return).
-			c.emit(dropOp)
-			c.emit(newOperationBr(functionFrame.asLabel()))
+		if _, _, isImport := fdef.Import(); isImport || c.listened {
+			c.checkForeignCall(isImport)
+			c.emitTailCallAsCall(newOperationCall(index), functionFrame)
 		} else {
 			c.emit(newOperationTailCallReturnCall(index))
 		}
@@ -3774,6 +3781,11 @@ operatorSwitch:
 		functionFrame := c.controlFrames.functionFrame()
 		dropRange := c.getFrameDropRange(functionFrame, false)
 		c.checkForeignCall(c.module.ForeignFuncRefs)
+		if c.listened {
+			c.emitTailCallAsCall(newOperationCallIndirect(typeIndex, tableIndex), functionFrame)
+			c.markUnreachable()
+			break
+		}
 		op := newOperationTailCallReturnCallIndirect(typeIndex, tableIndex)
 		op.U3 = c.addSideTable([]uint64{dropRange.AsU64(), uint64(functionFrame.asLabel())})
 		c.emit(op)
@@ -3791,6 +3803,11 @@ operatorSwitch:
 		functionFrame := c.controlFrames.functionFrame()
 		dropRange := c.getFrameDropRange(functionFrame, false)
 		c.checkForeignCall(c.module.ForeignFuncRefs)
+		if c.listened {
+			c.emitTailCallAsCall(newOperationCallRef(index), functionFrame)
+			c.markUnreachable()
+			break
+		}
 		op := newOperationReturnCallRef(index)
 		op.U3 = c.addSideTable([]uint64{dropRange.AsU64(), uint64(functionFrame.asLabel())})
 		c.emit(op)

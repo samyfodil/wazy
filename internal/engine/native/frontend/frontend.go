@@ -117,8 +117,10 @@ type Compiler struct {
 	mutableGlobalVariablesIndexes []wasm.Index // index to ^.
 	// declaresSubtypes is set when the module's type section declares any
 	// subtype relation. See declareModuleInvariants.
-	declaresSubtypes     bool
-	needListener         bool
+	declaresSubtypes bool
+	needListener     bool
+	// tailCallAsCall is set while listenedTailCall lowers a tail call as a call.
+	tailCallAsCall       bool
 	needSourceOffsetInfo bool
 	// br is reused during lowering.
 	br            *bytes.Reader
