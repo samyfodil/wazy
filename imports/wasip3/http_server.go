@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/samyfodil/wazy/component"
 )
@@ -17,11 +18,21 @@ type handlerKey struct{}
 type handlerState struct {
 	mu sync.Mutex
 	x  *httpHost
+	// handler is the wasi:http/handler export, found on the first request.
+	handler string
+	// waiting counts the requests waiting for mu or holding it, and leftover
+	// stops the goroutine running the last response's leftover work: a
+	// request takes the instance from it.
+	waiting  atomic.Int32
+	leftover atomic.Pointer[context.CancelFunc]
 }
 
 // Handler serves HTTP with inst's wasi:http/handler, an instance made with
 // With. It serves one request at a time, streaming each body both ways; a
-// server that wants more at once gives each its own instance.
+// server that wants more at once gives each its own instance. A guest task
+// that carries on after its response, as one freeing what it wrote, runs on
+// with no request until it finishes, and within the next request's call once
+// one comes.
 func Handler(inst *component.Instance) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st, _ := inst.HostState(handlerKey{}).(*handlerState)
@@ -29,26 +40,70 @@ func Handler(inst *component.Instance) http.Handler {
 			http.Error(w, "wasip3: the instance was not made with wasip3.With", http.StatusInternalServerError)
 			return
 		}
+		st.waiting.Add(1)
+		if stop := st.leftover.Swap(nil); stop != nil {
+			(*stop)()
+		}
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		if err := st.x.serve(inst, w, r); err != nil {
+		defer st.waiting.Add(-1)
+		// A hang-up cancels the guest's call only while it makes the
+		// response: its task may outlive the response, and r's context ends
+		// with it.
+		ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+		hangUp := context.AfterFunc(r.Context(), cancel)
+		err := st.serve(ctx, inst, w, r)
+		hangUp()
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		if !inst.Idle() {
+			st.runLeftover(inst)
 		}
 	})
 }
 
-func (x *httpHost) serve(inst *component.Instance, w http.ResponseWriter, r *http.Request) error {
-	handler := ""
-	for _, e := range inst.InstanceExports() {
-		if strings.HasPrefix(e, "wasi:http/handler@0.3.") {
-			handler = e
-			break
+// runLeftover runs inst's leftover work on another goroutine, once the
+// request holding mu is done, until it finishes, a request comes or inst
+// closes.
+//
+// The goroutine publishes its stop only once it holds mu, and looks at
+// waiting again after: a request counts itself in waiting before it takes
+// leftover, so it either finds this stop or is seen here. Publishing before
+// taking mu would let a request that came in between, finding nothing to
+// stop, wait on mu behind a Drive no one stops, as the stop of a later
+// response's goroutine overwrote this one's.
+func (st *handlerState) runLeftover(inst *component.Instance) {
+	go func() {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if st.waiting.Load() != 0 {
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		st.leftover.Store(&cancel)
+		defer st.leftover.CompareAndSwap(&cancel, nil)
+		if st.waiting.Load() != 0 {
+			return
+		}
+		_ = inst.Drive(ctx, inst.Idle)
+	}()
+}
+
+func (st *handlerState) serve(ctx context.Context, inst *component.Instance, w http.ResponseWriter, r *http.Request) error {
+	if st.handler == "" {
+		for _, e := range inst.InstanceExports() {
+			if strings.HasPrefix(e, "wasi:http/handler@0.3.") {
+				st.handler = e
+				break
+			}
+		}
+		if st.handler == "" {
+			return fmt.Errorf("wasip3: the component exports no wasi:http/handler@0.3")
 		}
 	}
-	if handler == "" {
-		return fmt.Errorf("wasip3: the component exports no wasi:http/handler@0.3")
-	}
-	ctx := r.Context()
+	x, handler := st.x, st.handler
 	m := incoming(r)
 	resources := inst.ResourcesFor(handler)
 	handle := resources.NewOwn(requestTag, x.requests.add(m))

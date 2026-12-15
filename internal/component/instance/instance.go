@@ -183,10 +183,13 @@ type Instance struct {
 
 	// --- CallAsync (host-side non-blocking calls, callasync.go) ---
 	asyncActive atomic.Bool       // a CallAsync is outstanding; external AsyncCall.Resolve queues instead of erroring
-	amu         sync.Mutex        // guards mailbox, pending, PendingCall.closed, and acond
+	amu         sync.Mutex        // guards mailbox, pending, driving, PendingCall.closed, and acond
 	acond       *sync.Cond        // signalled on a queued completion or on finish
 	mailbox     []asyncCompletion // external completions awaiting the driver
 	pending     *PendingCall      // the outstanding CallAsync, if any
+	driving     bool              // a Drive runs, which Close stops before it reaps
+	closed      bool              // Close has begun: a Drive starting now is refused
+	dcond       *sync.Cond        // Close waits on it for a running Drive to return
 
 	// exports maps a component export name to the binding that backs it.
 	exports map[string]*boundExport
@@ -2607,6 +2610,21 @@ func (in *Instance) Close(ctx context.Context) error {
 	in.amu.Unlock()
 	if p != nil {
 		in.finishAsync(p, nil, errCallAsyncCancelled)
+	}
+	in.amu.Lock()
+	in.closed = true
+	driving := in.driving
+	in.amu.Unlock()
+	if driving {
+		in.sched.ext.post(func() error { return errDriveClosed }, false)
+		in.amu.Lock()
+		if in.dcond == nil {
+			in.dcond = sync.NewCond(&in.amu)
+		}
+		for in.driving {
+			in.dcond.Wait()
+		}
+		in.amu.Unlock()
 	}
 	// Reap every parked goroutine (stackful task or promoted callback-task
 	// segment) in the shared scheduler BEFORE closing core modules

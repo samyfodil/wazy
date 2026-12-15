@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/samyfodil/wazy"
 	"github.com/samyfodil/wazy/component"
@@ -289,6 +291,175 @@ func TestHandler_Refuses(t *testing.T) {
 		Handler(inst).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 		if w.Code != 500 || !strings.Contains(w.Body.String(), want) {
 			t.Errorf("got %d %q, want 500 saying %q", w.Code, w.Body.String(), want)
+		}
+	}
+}
+
+// syncWriter is a guest's stderr a test reads while the guest writes it.
+type syncWriter struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *syncWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
+}
+
+func serveLinger(t *testing.T) (*component.Instance, *httptest.Server, *syncWriter) {
+	t.Helper()
+	ctx := context.Background()
+	r := wazy.NewRuntime(ctx)
+	t.Cleanup(func() { r.Close(ctx) })
+	stderr := &syncWriter{}
+	inst, err := component.Instantiate(ctx, r, http3Wasm, With(Config{Stderr: stderr})...)
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	t.Cleanup(func() { inst.Close(ctx) })
+	srv := httptest.NewServer(Handler(inst))
+	t.Cleanup(srv.Close)
+	return inst, srv, stderr
+}
+
+func getBody(t *testing.T, url string) string {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET %s: %d %q %v", url, resp.StatusCode, b, err)
+	}
+	return string(b)
+}
+
+func echoOK(t *testing.T, url string, body io.Reader, want string) {
+	t.Helper()
+	resp, err := http.Post(url+"/echo", "text/plain", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 201 || !strings.Contains(string(got), want) {
+		t.Fatalf("echo: %d %q, want 201 with %q", resp.StatusCode, got, want)
+	}
+}
+
+// A task that carries on after its response does not hold the response
+// back, and runs to its end with no request to carry it.
+func TestHTTP3_Linger(t *testing.T) {
+	_, srv, stderr := serveLinger(t)
+	if got := getBody(t, srv.URL+"/linger"); got != "lingering\n" {
+		t.Fatalf("body %q", got)
+	}
+	if s := stderr.String(); s != "" {
+		t.Fatalf("stderr %q as the response ended: it waited for the task", s)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(stderr.String(), "linger done") {
+		if time.Now().After(deadline) {
+			t.Fatal("the task left after the response never finished")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	echoOK(t, srv.URL, strings.NewReader("after"), `body="after"`)
+}
+
+// Work a request left runs inside the next request's call, under its own
+// call's context: the request's context, which ends with its response,
+// would trap it there and leave the instance unusable (#166).
+func TestHTTP3_LingerIntoNextRequest(t *testing.T) {
+	_, srv, stderr := serveLinger(t)
+	getBody(t, srv.URL+"/linger")
+	pr, pw := io.Pipe()
+	go func() {
+		time.Sleep(3 * time.Second)
+		_, _ = io.WriteString(pw, "late")
+		pw.Close()
+	}()
+	echoOK(t, srv.URL, pr, `body="late"`)
+	if !strings.Contains(stderr.String(), "linger done") {
+		t.Fatalf("stderr %q: the left task did not run during the next request", stderr.String())
+	}
+	echoOK(t, srv.URL, strings.NewReader("again"), `body="again"`)
+}
+
+// A task that never ends holds up no request.
+func TestHTTP3_LingerForever(t *testing.T) {
+	// /spin's task never waits on the host, so only a check between its
+	// steps stops it.
+	for _, path := range []string{"/forever", "/spin"} {
+		t.Run(path[1:], func(t *testing.T) {
+			_, srv, _ := serveLinger(t)
+			for i := 0; i < 3; i++ {
+				start := time.Now()
+				getBody(t, srv.URL+path)
+				echoOK(t, srv.URL, strings.NewReader("next"), `body="next"`)
+				if d := time.Since(start); d > 5*time.Second {
+					t.Fatalf("round %d took %v", i, d)
+				}
+			}
+			time.Sleep(time.Second)
+			echoOK(t, srv.URL, strings.NewReader("later"), `body="later"`)
+		})
+	}
+}
+
+// Closing the instance stops the work left running after a response.
+func TestHTTP3_LingerClose(t *testing.T) {
+	for _, path := range []string{"/forever", "/spin"} {
+		t.Run(path[1:], func(t *testing.T) {
+			inst, srv, _ := serveLinger(t)
+			getBody(t, srv.URL+path)
+			done := make(chan error, 1)
+			go func() { done <- inst.Close(context.Background()) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close waited on the work left after the response")
+			}
+		})
+	}
+}
+
+// Requests that come together while each leaves a task running never wait
+// behind the leftover work of one before them.
+func TestHTTP3_LingerConcurrent(t *testing.T) {
+	inst, srv, _ := serveLinger(t)
+	// Runs before srv.Close, which would wait on a stuck request.
+	t.Cleanup(func() { inst.Close(context.Background()) })
+	for round := 0; round < 200; round++ {
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if resp, err := http.Get(srv.URL + "/forever"); err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}()
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("round %d: a request waited behind leftover work no one stopped", round)
 		}
 	}
 }

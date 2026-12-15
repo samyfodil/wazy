@@ -125,3 +125,57 @@ func TestSched_PumpSnapshotPropagatesError(t *testing.T) {
 		t.Fatalf("pumpSnapshot = %v, want boom", err)
 	}
 }
+
+// spinner is a parked task that is always ready, as a guest yielding in a
+// loop: every step makes progress.
+type spinner struct {
+	steps int
+	post  func(func() error) // posted on the third step
+}
+
+func (p *spinner) ready() bool         { return true }
+func (p *spinner) instance() *Instance { return nil }
+func (p *spinner) resumeReady() error {
+	p.steps++
+	if p.steps == 3 {
+		p.post(func() error { return nil })
+	}
+	if p.steps > 100 {
+		return errors.New("the host's completion starved behind a task that never stops")
+	}
+	return nil
+}
+
+// A drive takes what the host posts while a task keeps making progress.
+func TestSched_DriveTakesExtBetweenSteps(t *testing.T) {
+	drives := map[string]func(*sched, func() bool) error{
+		"drive": func(s *sched, pred func() bool) error { return s.drive(pred) },
+		"driveToQuiescence": func(s *sched, pred func() bool) error {
+			done, err := s.driveToQuiescence(pred)
+			if err == nil && !done {
+				err = errors.New("not done")
+			}
+			return err
+		},
+	}
+	for name, drive := range drives {
+		t.Run(name, func(t *testing.T) {
+			var s sched
+			ran := false
+			post := s.hold()
+			p := &spinner{post: func(fn func() error) {
+				post(func() error { ran = true; return fn() })
+			}}
+			s.park(p)
+			if err := drive(&s, func() bool { return ran }); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if p.steps != 3 {
+				t.Fatalf("the completion ran after %d steps, want 3", p.steps)
+			}
+			if s.extPosted() {
+				t.Fatal("the completion is still posted")
+			}
+		})
+	}
+}

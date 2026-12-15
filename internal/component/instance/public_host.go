@@ -127,13 +127,19 @@ func WithInstanceOptions(fn func() []Option) Option {
 // post an fn returning the context's error.
 func (in *Instance) Hold() (post func(fn func() error)) { return in.sched.hold() }
 
+// Idle reports whether the instance has no parked guest tasks or queued
+// scheduler work remaining. Like Drive, call it between calls.
+func (in *Instance) Idle() bool {
+	return len(in.sched.parked) == 0 && len(in.sched.runq) == 0
+}
+
 // Drive runs the instance -- its guests' parked work and the host's held
 // work -- until done reports true, as a call does while it waits. A guest
 // whose export returned before it finished, as an HTTP handler that streams
 // its body after returning the response, carries on here. Call it between
 // calls, not from a host call. It fails once nothing left to run can make
 // done true, with what a guest trapped with, or with ctx's error once ctx
-// ends.
+// ends. Close stops a Drive running on another goroutine and waits for it.
 func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 	if in.sched.pumping || in.inHostCall > 0 || in.activeTask != nil {
 		return errors.New("component/instance: Drive called from inside the instance")
@@ -141,6 +147,14 @@ func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 	if in.sched.lockdown {
 		return in.cannotEnter("Drive")
 	}
+	in.amu.Lock()
+	if in.closed {
+		in.amu.Unlock()
+		return errDriveClosed
+	}
+	in.driving = true
+	in.amu.Unlock()
+	defer in.endDrive()
 	var finished atomic.Bool
 	stop := context.AfterFunc(ctx, func() {
 		in.sched.hold()(func() error {
@@ -161,6 +175,18 @@ func (in *Instance) Drive(ctx context.Context, done func() bool) error {
 		return err
 	}
 	return nil
+}
+
+var errDriveClosed = errors.New("component/instance: Drive: the instance is closed")
+
+// endDrive tells a Close waiting on this Drive that it returned.
+func (in *Instance) endDrive() {
+	in.amu.Lock()
+	in.driving = false
+	if in.dcond != nil {
+		in.dcond.Broadcast()
+	}
+	in.amu.Unlock()
 }
 
 // HostState returns the value registered under key by WithHostState, or nil.
