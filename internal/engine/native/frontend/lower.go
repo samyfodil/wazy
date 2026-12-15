@@ -3848,7 +3848,11 @@ func (c *Compiler) lowerCurrentOpcode() {
 		if c.m.ForeignFuncRefs {
 			c.checkFirst()
 		}
-		c.lowerTailCallReturnCallIndirect(typeIndex, tableIndex)
+		if c.needListener {
+			c.listenedTailCall(func() { c.lowerCallIndirect(typeIndex, tableIndex) })
+		} else {
+			c.lowerTailCallReturnCallIndirect(typeIndex, tableIndex)
+		}
 		state.unreachable = true
 
 	case wasm.OpcodeTailCallReturnCall:
@@ -3861,7 +3865,11 @@ func (c *Compiler) lowerCurrentOpcode() {
 		if fnIndex < c.m.ImportFunctionCount {
 			c.checkFirst()
 		}
-		c.lowerTailCallReturnCall(fnIndex)
+		if c.needListener {
+			c.listenedTailCall(func() { c.lowerCall(fnIndex) })
+		} else {
+			c.lowerTailCallReturnCall(fnIndex)
+		}
 		state.unreachable = true
 
 	case wasm.OpcodeThrow:
@@ -4184,7 +4192,11 @@ func (c *Compiler) lowerCurrentOpcode() {
 		if c.m.ForeignFuncRefs {
 			c.checkFirst()
 		}
-		c.lowerTailCallReturnCallRef(typeIndex)
+		if c.needListener {
+			c.listenedTailCall(func() { c.lowerCallRef(typeIndex) })
+		} else {
+			c.lowerTailCallReturnCallRef(typeIndex)
+		}
 		state.unreachable = true
 
 	default:
@@ -4483,6 +4495,18 @@ func (c *Compiler) lowerCallIndirect(typeIndex, tableIndex uint32) {
 	}
 
 	c.reloadAfterCall()
+}
+
+// listenedTailCall lowers a tail call made by a function with a listener, with lower, as a call followed by a
+// return: the listener then sees the caller's After once the callee's comes, as each Before has its After.
+// The caller's frame stays, so a listened tail recursion takes stack as calls do. The call resumes no
+// catch, since a tail call leaves the try_table handlers around it.
+func (c *Compiler) listenedTailCall(lower func()) {
+	c.tailCallAsCall = true
+	lower()
+	c.tailCallAsCall = false
+	c.callListenerAfter()
+	c.lowerReturn(c.ssaBuilder)
 }
 
 func (c *Compiler) lowerTailCallReturnCall(fnIndex uint32) {
@@ -6348,7 +6372,7 @@ func (c *Compiler) innermostCatchLanding() ssa.BasicBlock {
 // zero, so the check costs a load and a not-taken branch.
 func (c *Compiler) emitCatchCheck(call *ssa.Instruction) {
 	landing := c.innermostCatchLanding()
-	if landing == nil {
+	if landing == nil || c.tailCallAsCall {
 		return
 	}
 	call.MarkMayThrow()

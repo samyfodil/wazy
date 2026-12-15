@@ -344,6 +344,9 @@ func matchCatchClause(exnRefOf func(*wasm.Exception) uint64, kind byte, clauseTa
 // This function is pure — it does not modify callEngine state.
 func searchExceptionTable(exn *wasm.Exception, frame *callFrame) (*exceptionTableCatchClause, []uint64) {
 	table := frame.f.parent.exceptionTable
+	if len(table) == 0 || tailCallAsCall(frame) {
+		return nil, nil
+	}
 	pc := frame.pc
 	for i := len(table) - 1; i >= 0; i-- {
 		entry := &table[i]
@@ -797,6 +800,12 @@ func (e *engine) CompileModule(ctx context.Context, module *wasm.Module, listene
 	irCompiler, err := newCompiler(e.enabledFeatures, callFrameStackSize, module)
 	if err != nil {
 		return err
+	}
+	for _, lsn := range listeners {
+		if lsn != nil {
+			irCompiler.listened = true
+			break
+		}
 	}
 	var lazy *lazyModule
 	if api.GetInterpreterLazyLowering(ctx) {
@@ -5925,6 +5934,22 @@ func (ce *callEngine) callNativeFuncRare(ctx context.Context, m *wasm.ModuleInst
 		// which is a bug in whatever constructed the body.
 		panic(fmt.Sprintf("BUG: unspecialized %s reached execution; lowerIR must specialize this operation before dispatch", op.Kind))
 	}
+}
+
+// tailCallAsCall reports whether frame is at a tail call running as a call, which leaves the handlers around
+// it: what the callee throws passes them by.
+func tailCallAsCall(frame *callFrame) bool {
+	body := frame.f.parent.body
+	if frame.pc >= uint64(len(body)) {
+		return false
+	}
+	switch op := &body[frame.pc]; op.Kind {
+	case operationKindTailCallReturnCallIndirect, operationKindReturnCallRef:
+		return true // to another module's function, which these run as a call
+	case operationKindCall, operationKindCallIndirect, operationKindCallRef:
+		return op.B3
+	}
+	return false
 }
 
 func (ce *callEngine) dropForTailCall(frame *callFrame, f *function) {
