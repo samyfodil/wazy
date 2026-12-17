@@ -93,6 +93,8 @@ func (f *replayTestFunc) run(t *testing.T, memLen uint64, p, q uint32) string {
 				r = arg(cur.v) + arg(cur.v2)
 			case OpcodeIsub:
 				r = arg(cur.v) - arg(cur.v2)
+			case OpcodeBor:
+				r = arg(cur.v) | arg(cur.v2)
 			case OpcodeIcmp:
 				x, y, cond := cur.IcmpData()
 				var is bool
@@ -103,6 +105,8 @@ func (f *replayTestFunc) run(t *testing.T, memLen uint64, p, q uint32) string {
 					is = arg(x) < arg(y)
 				case IntegerCmpCondUnsignedGreaterThan:
 					is = arg(x) > arg(y)
+				case IntegerCmpCondUnsignedGreaterThanOrEqual:
+					is = arg(x) >= arg(y)
 				case IntegerCmpCondSignedLessThan:
 					is = int64(arg(x)) < int64(arg(y))
 				default:
