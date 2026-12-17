@@ -392,3 +392,26 @@ func guardedOrNil(blk *basicBlock) *Instruction {
 	}
 	return nil
 }
+
+// TestPassGuardBoundsChecks_afterReplay checks that a load only the widened check of a replay shows in
+// bounds stays after the replay's branch, where the next check compares what it loads.
+func TestPassGuardBoundsChecks_afterReplay(t *testing.T) {
+	withMergeBoundsChecks(t, true)
+	build := func() *replayTestFunc {
+		f := newReplayTestFunc()
+		a := f.b.AllocateInstruction().AsLoad(f.addr(f.memLen, f.p, 8, 8), 8, TypeI32).Insert(f.b).Return()
+		f.load(a, 0)
+		f.store(f.q, 0, f.k(1))
+		f.load(f.p, 16)
+		return f.done()
+	}
+	const memLen = 64
+	for _, p := range []uint32{0, memLen - 24, memLen - 16, memLen - 8, memLen, 1<<32 - 1} {
+		want := build().run(t, memLen, p, 0)
+		f := build()
+		passReplayBoundsChecksOpt(f.b)
+		passMergeBoundsChecksOpt(f.b)
+		passGuardBoundsChecksOpt(f.b)
+		require.Equal(t, want, f.run(t, memLen, p, 0), "p %#x", p)
+	}
+}

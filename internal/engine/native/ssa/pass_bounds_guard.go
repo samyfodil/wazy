@@ -18,7 +18,8 @@ const (
 //
 // Nothing observable runs between the branch and the check, so a trap is the one the check had, at its
 // place in the source. A load what the check compares takes is in bounds ahead of the branch as it was
-// after it: no check of the block comes before it, so what showed it in bounds dominates the branch too.
+// after it: no check of the block comes before it, so what showed it in bounds dominates the branch too,
+// unless that is the branch itself, the widened check a replay branches on. No load moves ahead of that one.
 //
 // The blocks it makes take their places in the order and under the dominators the function has, each right
 // after the block that branches to it, rather than those being computed again.
@@ -129,6 +130,16 @@ func guardedBoundsCheck(blk *basicBlock) *Instruction {
 	return nil
 }
 
+// readsMemory reports whether an instruction of op loads.
+func readsMemory(op Opcode) bool {
+	switch op {
+	case OpcodeLoad, OpcodeUload8, OpcodeSload8, OpcodeUload16, OpcodeSload16, OpcodeUload32, OpcodeSload32,
+		OpcodeLoadSplat, OpcodeVZeroExtLoad, OpcodeAtomicLoad:
+		return true
+	}
+	return false
+}
+
 // isForwarding reports whether blk does nothing but jump on, taking no parameters.
 func isForwarding(blk *basicBlock) bool {
 	return blk.rootInstr != nil && blk.rootInstr == blk.currentInstr && blk.rootInstr.opcode == OpcodeJump &&
@@ -197,7 +208,7 @@ func (b *builder) guardBoundsCheck(guard, in, out, blk *basicBlock, chk, br *Ins
 				return true
 			}
 		}
-		if visits == guardBoundsMax {
+		if visits == guardBoundsMax || out.replaysBounds && readsMemory(instr.opcode) {
 			return false
 		}
 		visits++
