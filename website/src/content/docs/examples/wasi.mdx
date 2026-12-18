@@ -55,7 +55,7 @@ The whole example lives in one directory, with each guest's source next to the b
       - test.txt
     - tinygo/
       - cat.go
-      - cat.wasm 49 KB
+      - cat.wasm 41 KB
     - cargo-wasi/
       - cat.rs
       - Cargo.toml
@@ -114,7 +114,7 @@ Without it, as here, the output is a command rather than the reactor
 [Adding two numbers](../hello-world/) instantiates: its entry point is `_start` and it runs to
 completion.
 `-scheduler=none` then drops the goroutine scheduler this program never uses, and `--no-debug` the
-debug sections. The result is 49 KB.
+debug sections. The result is 41 KB.
 
 </TabItem>
 <TabItem label="Rust">

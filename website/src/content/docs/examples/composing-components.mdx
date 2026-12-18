@@ -225,12 +225,10 @@ func main() {}
 ```bash collapse={1-5}
 WIT="$(mktemp -d)"
 cp greeter.wit build.wit "$WIT/"
-mkdir -p "$WIT/deps/cli"
-cp "$(tinygo env TINYGOROOT)"/lib/wasi-cli/wit/*.wit "$WIT/deps/cli/"
-cp -r "$(tinygo env TINYGOROOT)"/lib/wasi-cli/wit/deps/* "$WIT/deps/"
+cp -r "$(tinygo env TINYGOROOT)"/lib/wasi-libc/wasi/p2/wit/deps "$WIT/"
 
-tinygo build -target=wasip2 --wit-package "$WIT" --wit-world provider-tinygo -o provider.wasm ./provider
-tinygo build -target=wasip2 --wit-package "$WIT" --wit-world consumer-tinygo -o consumer.wasm ./consumer
+tinygo build -target=wasip2 -no-debug --wit-package "$WIT" --wit-world provider-tinygo -o provider.wasm ./provider
+tinygo build -target=wasip2 -no-debug --wit-package "$WIT" --wit-world consumer-tinygo -o consumer.wasm ./consumer
 
 rm -rf "$WIT"
 ```
