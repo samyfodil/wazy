@@ -8,10 +8,10 @@
 // greeter.wit -- same package, so they are included by name.
 world provider-tinygo {
   include provider;
-  include wasi:cli/imports@0.2.0;
+  include wasi:cli/imports@0.2.12;
 }
 
 world consumer-tinygo {
   include consumer;
-  include wasi:cli/imports@0.2.0;
+  include wasi:cli/imports@0.2.12;
 }

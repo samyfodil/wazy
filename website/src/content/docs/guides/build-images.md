@@ -14,7 +14,7 @@ ran on wazy.
 | --- | --- | --- | --- |
 | `ghcr.io/samyfodil/wazy-build-rust` | `1.99.1-cc0.21.1` | Rust 1.99.1 (`wasm32-wasip1`, `wasm32-wasip2`), cargo-component 0.21.1 | command, proxy |
 | `ghcr.io/samyfodil/wazy-build-go` | `1.26.10` | Go 1.26.10 | command |
-| `ghcr.io/samyfodil/wazy-build-tinygo` | `0.43.0-go1.26.10` | TinyGo 0.43.0, Go 1.26.10, wit-bindgen-go 0.7.0 | command, proxy |
+| `ghcr.io/samyfodil/wazy-build-tinygo` | `0.45.0-go1.26.10` | TinyGo 0.45.0, Go 1.26.10, wit-bindgen-go 0.7.0 | command, proxy |
 | `ghcr.io/samyfodil/wazy-build-c` | `34.0` | wasi-sdk 34.0 (clang 23), C and C++ | command, proxy |
 | `ghcr.io/samyfodil/wazy-build-python` | `0.25.1-py3.13.9` | componentize-py 0.25.1, Python 3.13.9 | command, proxy |
 | `ghcr.io/samyfodil/wazy-build-js` | `1.39.0-cjs0.23.0-node22.23.4` | jco 1.39.0, componentize-js 0.23.0, Node 22.23.4 | command, proxy |
