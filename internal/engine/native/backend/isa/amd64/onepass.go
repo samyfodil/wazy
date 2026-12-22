@@ -58,6 +58,9 @@ func (m *machine) Compile(ctx context.Context, mod *wasm.Module, localIndex wasm
 // Declined implements backend.FastCompiler.
 func (m *machine) Declined() string { return m.onePass.Declined }
 
+// Loops implements backend.FastCompiler.
+func (m *machine) Loops() int { return len(m.onePass.LoopCalls) }
+
 type (
 	onePass struct {
 		// Scan is the body, and what the walk over it ahead of compiling it found.

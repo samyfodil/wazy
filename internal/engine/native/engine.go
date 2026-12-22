@@ -62,10 +62,11 @@ type (
 		// collector. See collectorEnabled.
 		enabledFeatures api.CoreFeatures
 
-		// tierMu guards the optimizer's queue of hot functions, tierPending, and whether its worker is
-		// running. See tierWorker.
+		// tierMu guards the optimizer's queue of hot functions, tierPending, its queue of functions with
+		// loops not yet asked for, tierEager, and whether its worker is running. See tierWorker.
 		tierMu      sync.Mutex
 		tierPending []tierJob
+		tierEager   []tierJob
 		tierRunning bool
 		// tierClosed is set by Close, after which nothing is queued; tierWG waits for the worker.
 		tierClosed bool
@@ -165,6 +166,9 @@ type (
 		// tier is the module's tiering, made by tierSlots.
 		tier     *tierState
 		tierOnce sync.Once
+		// loopFuncs is the local functions with loops the one-pass compiler took, the smallest first,
+		// which the optimizer recompiles once the module is first instantiated: see tierSlots.
+		loopFuncs []wasm.Index
 	}
 
 	executables struct {
@@ -536,6 +540,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 		offsPerFunc []backend.SourceOffsetInfo
 		ehEntries   []nativeapi.EhEntry
 		frameSize   int64
+		loops       int
 	}
 	compiledFuncs := make([]compiledFunc, len(module.CodeSection))
 	// The first function that fails stops the rest; how the caller's context ends is not this one's business.
@@ -565,7 +570,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 			fidx := wasm.Index(i + importedFns)
 			fctx := functionContext(ctx, module, i, fidx)
 			needListener := len(listeners) > i && listeners[i] != nil
-			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets, true, -1)
+			body, relsPerFunc, ehEntries, frameSize, loops, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets, true, -1)
 			if err != nil {
 				failureOnce.Do(func() { failure = fmt.Errorf("compile function %d/%d: %v", i, len(module.CodeSection)-1, err) })
 				failed.Store(true)
@@ -574,7 +579,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 			// The relocations and the source offsets belong to the backend, which reuses them for the next
 			// function; the body and the exception entries are the function's own already.
 			compiledFuncs[i] = compiledFunc{
-				fctx, body, slices.Clone(relsPerFunc), slices.Clone(be.SourceOffsetInfo()), ehEntries, frameSize,
+				fctx, body, slices.Clone(relsPerFunc), slices.Clone(be.SourceOffsetInfo()), ehEntries, frameSize, loops,
 			}
 		}
 		if sharedTTM == nil {
@@ -599,6 +604,14 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 	if sharedTTM != nil {
 		cm.tryTableInfo = sharedTTM.Table()
 	}
+	for i := range compiledFuncs {
+		if compiledFuncs[i].loops > 0 {
+			cm.loopFuncs = append(cm.loopFuncs, wasm.Index(i))
+		}
+	}
+	slices.SortStableFunc(cm.loopFuncs, func(a, b wasm.Index) int {
+		return len(module.CodeSection[a].Body) - len(module.CodeSection[b].Body)
+	})
 	for i := range compiledFuncs {
 		fn := &compiledFuncs[i]
 		relocator.appendFunction(fn.fctx, module, cm, i, wasm.Index(i+importedFns), fn.body, fn.relsPerFunc, fn.offsPerFunc, fn.ehEntries, fn.frameSize)
@@ -811,6 +824,7 @@ func OnePassStats() (taken, declined int64) { return onePassTaken.Load(), onePas
 type fastCompiler interface {
 	CompileFast(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) ([]byte, []backend.RelocationInfo, bool)
 	FastDeclined() string
+	FastLoops() int
 }
 
 func (e *engine) compileLocalWasmFunction(
@@ -824,7 +838,8 @@ func (e *engine) compileLocalWasmFunction(
 	offsets *nativeapi.ModuleContextOffsetData,
 	onePass bool,
 	osrLoop int,
-) (body []byte, rels []backend.RelocationInfo, ehEntries []nativeapi.EhEntry, frameSize int64, err error) {
+) (body []byte, rels []backend.RelocationInfo, ehEntries []nativeapi.EhEntry, frameSize int64, loops int, err error) {
+	loops = -1
 	if onePass && tiers(module) && !needListener && localFunctionIndex >= nativeapi.FastCompileFirst && localFunctionIndex < nativeapi.FastCompileEnd {
 		if op, ok := be.(fastCompiler); ok {
 			if _, rels, ok := op.CompileFast(ctx, module, localFunctionIndex, offsets); ok {
@@ -832,7 +847,7 @@ func (e *engine) compileLocalWasmFunction(
 				if nativeapi.PrintTiering {
 					fmt.Fprintf(os.Stderr, "onepass take %d %d\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body))
 				}
-				return be.TakeBuf(), rels, nil, be.FrameSize(), nil
+				return be.TakeBuf(), rels, nil, be.FrameSize(), op.FastLoops(), nil
 			}
 			onePassDeclined.Add(1)
 			if nativeapi.PrintTiering {
@@ -884,7 +899,7 @@ func (e *engine) compileLocalWasmFunction(
 	// machine code.
 	original, rels, err := be.Compile(ctx)
 	if err != nil {
-		return nil, nil, nil, 0, fmt.Errorf("ssa->machine code: %v", err)
+		return nil, nil, nil, 0, -1, fmt.Errorf("ssa->machine code: %v", err)
 	}
 
 	// Resolve this function's pending exception side-table entries (offsets
@@ -899,7 +914,7 @@ func (e *engine) compileLocalWasmFunction(
 	// Take ownership of the backend's buffer (== original) instead of cloning it:
 	// the caller keeps it in relocator.bodies until it is copied into the mmap'd
 	// executable, and be allocates a fresh buffer for the next function.
-	return be.TakeBuf(), rels, ehEntries, frameSize, nil
+	return be.TakeBuf(), rels, ehEntries, frameSize, -1, nil
 }
 
 // rebaseEhTables adds the executable's base address to every offset in

@@ -33,3 +33,16 @@ func TierUpThenOSRForTest(mod api.Module, index wasm.Index, loop uint32) (entryF
 	cm.tierUpJobs([]tierJob{{cm: cm, index: index}, {cm: cm, index: index, loop: loop}})
 	return entryFirst, osrMade
 }
+
+// TierEntryForTest reports whether local function index of mod has optimized code installed.
+func TierEntryForTest(mod api.Module, index wasm.Index) bool {
+	cm := mod.(*wasm.ModuleInstance).Engine.(*moduleEngine).parent
+	return atomic.LoadUintptr(&cm.tier.slots[index].entry) != 0
+}
+
+// SetTierEagerBytesForTest sets tierEagerBytes, and returns what undoes it.
+func SetTierEagerBytesForTest(n int) (restore func()) {
+	old := tierEagerBytes
+	tierEagerBytes = n
+	return func() { tierEagerBytes = old }
+}

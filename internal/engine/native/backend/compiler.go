@@ -489,6 +489,8 @@ type FastCompiler interface {
 	Compile(ctx context.Context, m *wasm.Module, localIndex wasm.Index, offsets *nativeapi.ModuleContextOffsetData) bool
 	// Declined is why Compile last left a function.
 	Declined() string
+	// Loops is how many loops the function Compile last took has.
+	Loops() int
 }
 
 // CompileFast compiles local function localIndex of m with the machine's FastCompiler, and returns its
@@ -503,6 +505,14 @@ func (c *compiler) CompileFast(ctx context.Context, m *wasm.Module, localIndex w
 		return nil, nil, false
 	}
 	return c.buf, c.relocations, true
+}
+
+// FastLoops is how many loops the function CompileFast last took has.
+func (c *compiler) FastLoops() int {
+	if op, ok := c.mach.(FastCompiler); ok {
+		return op.Loops()
+	}
+	return 0
 }
 
 // FastDeclined is why CompileFast last left a function.
