@@ -22,7 +22,7 @@ func TestLegacyExceptions(t *testing.T) {
 			{Params: []wasm.ValueType{i32}},
 		},
 		TagSection:      []wasm.Tag{{Type: 3}, {Type: 2}}, // $e (i32), $pair (i32 i64)
-		FunctionSection: []wasm.Index{1, 1, 0, 1, 1},
+		FunctionSection: []wasm.Index{1, 1, 0, 1, 1, 0, 0},
 		CodeSection: []wasm.Code{
 			// local.get 0 try (param i32) (result i32) i32.const 1 i32.add throw $e catch $e i32.const 10 i32.mul end
 			{Body: []byte{
@@ -70,6 +70,12 @@ func TestLegacyExceptions(t *testing.T) {
 				wasm.OpcodeDrop, wasm.OpcodeI32Const, 9, wasm.OpcodeThrow, 0, wasm.OpcodeLegacyCatch, 0,
 				wasm.OpcodeEnd, wasm.OpcodeEnd,
 			}},
+			// try (result i32) try (result i32) try (result i32)
+			//   try (result i32) i32.const 0 throw $e delegate 0
+			// end catch_all i32.const 2 end catch_all i32.const 1 end
+			legacyDelegateThrough(0),
+			// The same, delegating past the clauseless try and the catch_all around it.
+			legacyDelegateThrough(2),
 		},
 		ExportSection: []wasm.Export{
 			{Name: "params", Type: wasm.ExternTypeFunc, Index: 0},
@@ -77,6 +83,8 @@ func TestLegacyExceptions(t *testing.T) {
 			{Name: "past_catch_all", Type: wasm.ExternTypeFunc, Index: 2},
 			{Name: "branches", Type: wasm.ExternTypeFunc, Index: 3},
 			{Name: "br_try", Type: wasm.ExternTypeFunc, Index: 4},
+			{Name: "to_clauseless", Type: wasm.ExternTypeFunc, Index: 5},
+			{Name: "past_handler", Type: wasm.ExternTypeFunc, Index: 6},
 		},
 	})
 	ctx := context.Background()
@@ -96,6 +104,8 @@ func TestLegacyExceptions(t *testing.T) {
 				{"branches", 3, 105},
 				{"br_try", 1, 3},
 				{"br_try", 0, 9},
+				{"to_clauseless", 0, 2},
+				{"past_handler", 0, 1},
 			} {
 				f := mod.ExportedFunction(tc.name)
 				var args []uint64
@@ -108,4 +118,17 @@ func TestLegacyExceptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// legacyDelegateThrough returns a body whose innermost try throws and delegates to label l: 0 is a try
+// without clauses, inside one whose catch_all returns 2, inside one whose catch_all returns 1.
+func legacyDelegateThrough(l byte) wasm.Code {
+	return wasm.Code{Body: []byte{
+		wasm.OpcodeLegacyTry, 0x7f, wasm.OpcodeLegacyTry, 0x7f, wasm.OpcodeLegacyTry, 0x7f,
+		wasm.OpcodeLegacyTry, 0x7f, wasm.OpcodeI32Const, 0, wasm.OpcodeThrow, 0, wasm.OpcodeLegacyDelegate, l,
+		wasm.OpcodeEnd,
+		wasm.OpcodeLegacyCatchAll, wasm.OpcodeI32Const, 2, wasm.OpcodeEnd,
+		wasm.OpcodeLegacyCatchAll, wasm.OpcodeI32Const, 1, wasm.OpcodeEnd,
+		wasm.OpcodeEnd,
+	}}
 }

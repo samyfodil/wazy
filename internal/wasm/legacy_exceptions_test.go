@@ -163,6 +163,26 @@ func TestLegacyExceptions_Translate(t *testing.T) {
 			},
 			features: api.CoreFeatureGC | api.CoreFeatureTypedFunctionReferences,
 		},
+		{
+			name: "a GC instruction and a try_table catch_all in a try",
+			// try i32.const 1 ref.i31 drop try_table (catch_all 0) end catch_all end
+			body: []byte{
+				OpcodeLegacyTry, 0x40,
+				OpcodeI32Const, 1, OpcodeGCPrefix, OpcodeGCRefI31, OpcodeDrop,
+				OpcodeTryTable, 0x40, 1, CatchKindCatchAll, 0, OpcodeEnd,
+				OpcodeLegacyCatchAll, OpcodeEnd, OpcodeEnd,
+			},
+			want: []byte{
+				OpcodeBlock, 0x40, OpcodeBlock, 0x40,
+				OpcodeTryTable, 0x40, 1, CatchKindCatchAll, 0,
+				OpcodeI32Const, 1, OpcodeGCPrefix, OpcodeGCRefI31, OpcodeDrop,
+				OpcodeTryTable, 0x40, 1, CatchKindCatchAll, 2, OpcodeEnd,
+				OpcodeEnd, OpcodeBr, 1,
+				OpcodeEnd,
+				OpcodeEnd, OpcodeEnd,
+			},
+			features: api.CoreFeatureGC | api.CoreFeatureTypedFunctionReferences,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := legacyModule(tc.result, tc.body...)
@@ -201,6 +221,32 @@ func TestLegacyExceptions_Invalid(t *testing.T) {
 		{"no end", "function body must end with END opcode", []byte{OpcodeLegacyTry, 0x40, OpcodeEnd}},
 		{"truncated immediate", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeI32Const, 0x80}},
 		{"handler leaving too much", "too many results", []byte{OpcodeLegacyTry, 0x40, OpcodeLegacyCatch, 0, OpcodeLegacyCatchAll, OpcodeEnd, OpcodeEnd}},
+		{"block of an unknown type", "read block", []byte{OpcodeLegacyTry, 0x40, OpcodeBlock, 0x10}},
+		{"try of an unknown type", "read block", []byte{OpcodeLegacyTry, 0x40, OpcodeLegacyTry, 0x10}},
+		{"try_table of an unknown type", "read block", []byte{OpcodeLegacyTry, 0x40, OpcodeTryTable, 0x10}},
+		{"truncated br_table", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeBrTable}},
+		{"truncated GC opcode", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeGCPrefix}},
+		{"truncated br_on_cast", "unexpected end of br_on_cast", []byte{OpcodeLegacyTry, 0x40, OpcodeGCPrefix, OpcodeGCBrOnCast}},
+		{"truncated br_on_cast label", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeGCPrefix, OpcodeGCBrOnCast, 3}},
+		{"truncated br_on_cast types", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeGCPrefix, OpcodeGCBrOnCast, 3, 0}},
+		{"truncated try_table", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeTryTable, 0x40}},
+		{"try_table without its clauses", "unexpected end of try_table", []byte{OpcodeLegacyTry, 0x40, OpcodeTryTable, 0x40, 1}},
+		{"try_table catch without a tag", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeTryTable, 0x40, 1, CatchKindCatch}},
+		{"try_table catch_all without a label", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeTryTable, 0x40, 1, CatchKindCatchAll}},
+		{"catch without a tag", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeLegacyCatch}},
+		{"delegate without a label", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeLegacyTry, 0x40, OpcodeLegacyDelegate}},
+		{"load without a memarg", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeI32Load}},
+		{"truncated memarg", "EOF", []byte{OpcodeLegacyTry, 0x40, OpcodeI32Load, 0x80}},
+		{"memarg without its memory", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeI32Load, memArgMultiMemoryFlag}},
+		{"memarg without its offset", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeI32Load, 0}},
+		{"select t without a count", "EOF", []byte{OpcodeLegacyTry, 0x40, OpcodeTypedSelect}},
+		{"select t without its types", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeTypedSelect, 1}},
+		{"select t without a heap type", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeTypedSelect, 1, 0x63}},
+		{"prefix without an opcode", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeMiscPrefix}},
+		{"truncated prefixed opcode", "EOF", []byte{OpcodeLegacyTry, 0x40, OpcodeMiscPrefix, 0x80}},
+		{"lane access without a memarg", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeVecPrefix, OpcodeVecV128Load8Lane}},
+		{"lane access without a lane", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeVecPrefix, OpcodeVecV128Load8Lane, 0, 0}},
+		{"f32.const without its bits", "unexpected end of function body", []byte{OpcodeLegacyTry, 0x40, OpcodeF32Const, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := legacyModule(nil, tc.body...).Validate(legacyFeatures)
