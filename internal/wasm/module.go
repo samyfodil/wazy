@@ -596,6 +596,7 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 	m.callEffects = newCallEffectsBuilder(m, uint32(len(functions)-len(m.FunctionSection)))
 	m.ForeignFuncRefs = m.foreignFuncRefs(declaredFuncIndexes, functions, globals, tags)
 	m.entryChecks = newEntryCheckBuilder(m, uint32(len(functions)-len(m.FunctionSection)))
+	var legacy *legacyTranslator
 	for idx := range m.FunctionSection {
 		c := &m.CodeSection[idx]
 		if c.GoFunc != nil {
@@ -603,7 +604,18 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 			m.callEffects.mark(Index(idx), callEffectsAll)
 			continue
 		}
-		if err = m.validateFunction(vs, enabledFeatures, Index(idx), functions, globals, memories, tables, tags, declaredFuncIndexes, br); err != nil {
+		edges := len(m.entryChecks.edges)
+		err = m.validateFunction(vs, enabledFeatures, Index(idx), functions, globals, memories, tables, tags, declaredFuncIndexes, br)
+		if err == errLegacyExceptions {
+			if legacy == nil {
+				legacy = &legacyTranslator{m: m, tags: tags, features: enabledFeatures, br: br}
+			}
+			if err = legacy.translate(c, &m.TypeSection[m.FunctionSection[idx]]); err == nil {
+				m.entryChecks.rewind(Index(idx), edges, uint32(len(c.Body)))
+				err = m.validateFunction(vs, enabledFeatures, Index(idx), functions, globals, memories, tables, tags, declaredFuncIndexes, br)
+			}
+		}
+		if err != nil {
 			m.mayThrow, m.entryChecks, m.callEffects, m.tailCallsOut = nil, nil, nil, nil
 			return fmt.Errorf("invalid %s: %w", m.funcDesc(SectionIDFunction, Index(idx)), err)
 		}

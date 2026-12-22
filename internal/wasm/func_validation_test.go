@@ -5138,9 +5138,7 @@ func TestValidation_LegacyExceptionHandlingOpcodes(t *testing.T) {
 			t.Run("with EH enabled", func(t *testing.T) {
 				err := m.validateFunction(&stacks{}, api.CoreFeaturesV2|api.CoreFeatureExceptionHandling,
 					0, []Index{0}, nil, nil, nil, nil, nil, bytes.NewReader(nil))
-				require.Error(t, err)
-				require.Contains(t, err.Error(), "legacy exception handling instruction")
-				require.Contains(t, err.Error(), "wasm-opt --translate-to-exnref")
+				require.Equal(t, errLegacyExceptions, err)
 			})
 			t.Run("without EH enabled", func(t *testing.T) {
 				err := m.validateFunction(&stacks{}, api.CoreFeaturesV2,

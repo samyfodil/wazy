@@ -195,6 +195,7 @@ jobs:
             imports/wasi_http/testdata/http
             imports/http_handler/nethttp/internal/tck/testdata
             imports/http_handler/nethttp/testdata/panic_on_handle_request.wasm
+            internal/integration_test/graphviz/testdata/graphviz.wasm
           if-no-files-found: error
           retention-days: 1
 
