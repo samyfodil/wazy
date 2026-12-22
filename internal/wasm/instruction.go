@@ -32,7 +32,7 @@ const (
 	// OpcodeThrowRef re-throws the exception referenced by an exnref value.
 	OpcodeThrowRef Opcode = 0x0a
 
-	// Legacy exception handling opcodes (not supported; use wasm-opt --translate-to-exnref)
+	// Legacy exception handling opcodes, which validation translates to try_table and throw_ref.
 
 	OpcodeLegacyTry     Opcode = 0x06
 	OpcodeLegacyCatch   Opcode = 0x07
@@ -66,7 +66,7 @@ const (
 	OpcodeSelect      Opcode = 0x1b
 	OpcodeTypedSelect Opcode = 0x1c
 
-	// Legacy exception handling opcodes (not supported; use wasm-opt --translate-to-exnref)
+	// Legacy exception handling opcodes, which validation translates to try_table and throw_ref.
 
 	OpcodeLegacyDelegate Opcode = 0x18
 	OpcodeLegacyCatchAll Opcode = 0x19

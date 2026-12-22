@@ -114,6 +114,13 @@ func (b *entryCheckBuilder) markUnbounded(idx Index) {
 	}
 }
 
+// rewind forgets what was recorded of the local function idx since the builder had edges edges, for
+// a body walked again, now size bytes long.
+func (b *entryCheckBuilder) rewind(idx Index, edges int, size uint32) {
+	b.edges = b.edges[:edges]
+	b.indirect[idx], b.unbounded[idx], b.size[idx] = 0, false, size
+}
+
 // solve returns, per local function, whether it needs a preemption check on
 // entry, how much wasm code a call to it runs at most: zero unless that is sure
 // to be short (see entryCheckBuilder) and within PreemptBudget, and, for one

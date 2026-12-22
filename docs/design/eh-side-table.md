@@ -25,9 +25,9 @@ throw stop paying for machinery they never use.
 
 1. Parse the block type and the catch clauses. Each `catchClause{kind, tagIndex,
    labelIdx}` is one of `catch` / `catch_ref` / `catch_all` / `catch_all_ref`
-   (`lower.go:3565-3583`). Legacy `try/catch/delegate/rethrow` are rejected at
-   validation (`func_validation.go:2294`), so the only dialect we support is
-   `try_table` + `throw` + `throw_ref`.
+   (`lower.go:3565-3583`). Validation translates legacy `try/catch/delegate/rethrow`
+   to this form (`internal/wasm/legacy_exceptions.go`), so the only dialect the
+   engines see is `try_table` + `throw` + `throw_ref`.
 2. Register per-`try_table` metadata and get a module-local **try-table ID**:
    `tryTableMetadata.Append(TryTableInfo{CatchClauses, NumLocals, ReuseLocals})`
    (`lower.go:3593-3598`). `NumLocals = params + locals`. `ReuseLocals` is set when this

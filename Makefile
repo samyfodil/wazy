@@ -207,6 +207,7 @@ spec_version_extended_const := 0a394e3cc9e08e0bcc3fc550916ccc9b1c71f981
 spectest_exception_handling_dir := $(spectest_base_dir)/exception-handling
 spectest_exception_handling_testdata_dir := $(spectest_exception_handling_dir)/testdata
 spec_version_exception_handling := 13734f8fb871a5dab939070f893adbd90bffe28c
+spectest_exception_handling_legacy_testdata_dir := $(spectest_base_dir)/exception-handling-legacy/testdata
 
 spectest_relaxed_simd_dir := $(spectest_base_dir)/relaxed-simd
 spectest_relaxed_simd_testdata_dir := $(spectest_relaxed_simd_dir)/testdata
@@ -269,6 +270,7 @@ build.spectest:
 	@$(MAKE) build.spectest.tail_call
 	@$(MAKE) build.spectest.extended_const
 	@$(MAKE) build.spectest.exception_handling
+	@$(MAKE) build.spectest.exception_handling_legacy
 	@$(MAKE) build.spectest.typed_function_references
 	@$(MAKE) build.spectest.relaxed_simd
 	@$(MAKE) build.spectest.multi_memory
@@ -393,6 +395,17 @@ build.spectest.exception_handling: $(wasm_tools)
 		$(wasm_tools) json-from-wast --wasm-dir . -o $$(basename $$f .wast).json $$f || true; \
 	done
 	@rm -f $(spectest_exception_handling_testdata_dir)/*.wast
+
+.PHONY: build.spectest.exception_handling_legacy
+build.spectest.exception_handling_legacy: $(wast2json) # wasm-tools no longer parses the legacy text syntax
+	@$(call clean_fetched,$(spectest_exception_handling_legacy_testdata_dir))
+	@cd $(spectest_exception_handling_legacy_testdata_dir) \
+		&& $(gh_api_curl) 'https://api.github.com/repos/WebAssembly/spec/contents/test/legacy/exceptions/core?ref=$(spec_version_exception_handling)' \
+		| jq -r '.[]| .download_url' | grep -E ".wast" | xargs -Iurl curl -sJL url -O
+	@cd $(spectest_exception_handling_legacy_testdata_dir) && for f in `find . -name '*.wast'`; do \
+		$(wast2json) --enable-exceptions --enable-tail-call --debug-names $$f; \
+	done
+	@rm -f $(spectest_exception_handling_legacy_testdata_dir)/*.wast
 
 .PHONY: build.spectest.typed_function_references
 build.spectest.typed_function_references: $(wasm_tools)
@@ -605,8 +618,25 @@ guest_testdata := \
 	imports/http_handler/nethttp/internal/tck/testdata/tck.wasm=https://raw.githubusercontent.com/http-wasm/http-wasm-host-go/$(http_wasm_version)/tck/tck.wasm \
 	imports/http_handler/nethttp/testdata/panic_on_handle_request.wasm=https://raw.githubusercontent.com/http-wasm/http-wasm-host-go/$(http_wasm_version)/internal/test/testdata/error/panic_on_handle_request.wasm
 
+# @hpcc-js/wasm-graphviz, Graphviz compiled with Emscripten, whose C++ exceptions use the legacy
+# exception-handling instructions. The package embeds the module, encoded, in its JavaScript, so node
+# loads the package and keeps the bytes it instantiates.
+graphviz_version := 1.32.1
+graphviz_integrity := sha512-n3PfxUOhPbk1SDDuw1iMqI1+99B2AsYcn5i5kWJkvLgmEdjm00oe85pBQNr/7BlZQAaVBoeynuaUGD3+s2NVVg==
+
+.PHONY: build.graphviz
+build.graphviz:
+	@mkdir -p build/graphviz
+	@curl -fsSL --retry 5 --retry-all-errors -o build/graphviz/graphviz.tgz \
+		https://registry.npmjs.org/@hpcc-js/wasm-graphviz/-/wasm-graphviz-$(graphviz_version).tgz
+	@test "sha512-$$(openssl dgst -sha512 -binary build/graphviz/graphviz.tgz | openssl base64 -A)" = "$(graphviz_integrity)" \
+		|| (echo "wasm-graphviz-$(graphviz_version).tgz is not the package npm published"; exit 1)
+	@tar -xzf build/graphviz/graphviz.tgz -C build/graphviz package/dist/index.js
+	@node internal/integration_test/graphviz/extract.mjs build/graphviz/package/dist/index.js \
+		internal/integration_test/graphviz/testdata/graphviz.wasm
+
 .PHONY: build.guest_testdata
-build.guest_testdata:
+build.guest_testdata: build.graphviz
 	@for g in $(guest_testdata); do \
 		curl -fsSL --retry 5 --retry-all-errors $${g#*=} -o $${g%%=*} || exit 1; \
 	done

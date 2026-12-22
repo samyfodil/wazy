@@ -2582,7 +2582,7 @@ func (m *Module) validateFunctionWithMaxStackValues(
 		} else if enabledFeatures.IsEnabled(api.CoreFeatureExceptionHandling) &&
 			(op == OpcodeLegacyTry || op == OpcodeLegacyCatch || op == OpcodeLegacyRethrow ||
 				op == OpcodeLegacyDelegate || op == OpcodeLegacyCatchAll) {
-			return fmt.Errorf("legacy exception handling instruction 0x%x not supported; recompile with wasm-opt --translate-to-exnref", op)
+			return errLegacyExceptions
 		} else {
 			return fmt.Errorf("invalid instruction 0x%x", op)
 		}
