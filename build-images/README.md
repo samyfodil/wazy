@@ -8,7 +8,7 @@ passed the tests described below, on linux/amd64 and on linux/arm64.
 | --- | --- | --- | --- | --- | --- |
 | [`ghcr.io/samyfodil/wazy-build-rust`](rust/README.md) | `1.99.1-cc0.21.1` | Rust 1.99.1 (`wasm32-wasip1`, `wasm32-wasip2`), cargo-component 0.21.1 | command, proxy | 426 MB / 1222 MB | 1120 MB |
 | [`ghcr.io/samyfodil/wazy-build-go`](go/README.md) | `1.26.10` | Go 1.26.10 | command | 134 MB / 399 MB | 403 MB |
-| [`ghcr.io/samyfodil/wazy-build-tinygo`](tinygo/README.md) | `0.43.0-go1.26.10` | TinyGo 0.43.0, Go 1.26.10, wit-bindgen-go 0.7.0 | command, proxy | 222 MB / 635 MB | 625 MB |
+| [`ghcr.io/samyfodil/wazy-build-tinygo`](tinygo/README.md) | `0.45.0-go1.26.10` | TinyGo 0.45.0, Go 1.26.10, wit-bindgen-go 0.7.0 | command, proxy | 229 MB / 656 MB | 625 MB |
 | [`ghcr.io/samyfodil/wazy-build-c`](c/README.md) | `34.0` | wasi-sdk 34.0 (clang 23), C and C++ | command, proxy | 172 MB / 498 MB | 505 MB |
 | [`ghcr.io/samyfodil/wazy-build-python`](python/README.md) | `0.25.1-py3.13.9` | componentize-py 0.25.1, Python 3.13.9 | command, proxy | 100 MB / 273 MB | 281 MB |
 | [`ghcr.io/samyfodil/wazy-build-js`](js/README.md) | `1.39.0-cjs0.23.0-node22.23.4` | jco 1.39.0, componentize-js 0.23.0, Node 22.23.4 | command, proxy | 213 MB / 675 MB | 693 MB |

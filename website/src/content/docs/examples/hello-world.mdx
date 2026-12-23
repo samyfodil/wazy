@@ -35,7 +35,7 @@ exercises the whole path: embed, instantiate, call.
   - README.md
   - testdata
     - add.go the guest, ten lines
-    - **add.wasm** 104 KB, committed
+    - **add.wasm** 10 KB, committed
 </FileTree>
 
 ## The guest
@@ -64,13 +64,13 @@ TinyGo builds it:
 (cd testdata; tinygo build -buildmode=c-shared -target=wasip1 -o add.wasm add.go)
 ```
 
-`make build.examples.tinygo` adds `-scheduler=none --no-debug`, and CI pins TinyGo 0.39.0. The
-result is 104 KB of Wasm for a three-line function: TinyGo links its runtime, its allocator and its
+`make build.examples.tinygo` adds `-scheduler=none --no-debug`, and CI pins TinyGo 0.45.0. The
+result is 10 KB of Wasm for a three-line function: TinyGo links its runtime, its allocator and its
 WASI shims into every guest, and that fixed cost dominates anything this small.
 
 `-buildmode=c-shared` decides the *shape* of the output, and it is the flag this example depends
 on. The committed binary exports `memory`, the allocator TinyGo needs for it (`malloc`, `free`,
-`calloc`, `realloc`), the asyncify hooks, `add` itself — and, in place of `_start`, an
+`calloc`, `realloc`), `add` itself — and, in place of `_start`, an
 `_initialize`. Hold on to that last one; the host has to know it.
 
 ## The host
