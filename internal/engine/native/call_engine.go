@@ -428,15 +428,20 @@ func (c *callEngine) addInlinedFrames(builder wasmdebug.ErrorBuilder, addr uintp
 // the loop it belongs to is also the hot path for host calls, and that loop is
 // easier to read when each arm is short.
 func (c *callEngine) yieldToGo(ctx context.Context, m *wasm.ModuleInstance) {
-	if err := m.FailIfClosed(); err != nil {
-		panic(err)
-	}
-	c.watchContext(ctx)
-	c.failIfCanceled(ctx)
+	c.failIfStopped(ctx, m)
 	runtime.Gosched()
 	if err := m.FailIfClosed(); err != nil {
 		panic(err)
 	}
+	c.failIfCanceled(ctx)
+}
+
+// failIfStopped is yieldToGo's check before its yield: it panics if m was closed or ctx canceled.
+func (c *callEngine) failIfStopped(ctx context.Context, m *wasm.ModuleInstance) {
+	if err := m.FailIfClosed(); err != nil {
+		panic(err)
+	}
+	c.watchContext(ctx)
 	c.failIfCanceled(ctx)
 }
 
@@ -938,10 +943,21 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)
 		case nativeapi.ExitCodeCheckModuleExitCode:
+			yield := true
 			if c.execCtx.tierUpRequest != 0 {
-				c.tierUp()
+				// One-pass code that ran out of its budget exits here too. The yield gets a worker it
+				// started going, but one already at work would, with one P, keep this call waiting for
+				// a whole time slice. A preemption asked for meanwhile is still served, by the next check.
+				yield = c.tierUp()
+				if tierExitHook != nil {
+					tierExitHook(yield)
+				}
 			}
-			c.yieldToGo(ctx, m)
+			if yield {
+				c.yieldToGo(ctx, m)
+			} else {
+				c.failIfStopped(ctx, m)
+			}
 			c.parkIfPaused()
 			c.execCtx.exitCode = nativeapi.ExitCodeOK
 			afterGoFunctionCallEntrypointAsm(c.execCtx.goCallReturnAddress, c.execCtxPtr, uintptr(unsafe.Pointer(c.execCtx.stackPointerBeforeGoCall)), c.execCtx.framePointerBeforeGoCall)

@@ -273,3 +273,37 @@ func TestTierOSROptimizedE2E(t *testing.T) {
 	require.Equal(t, uint64(v*1000), res[0])
 	require.Equal(t, int64(1), osr()-before)
 }
+
+// TestTierBusyWorkerNoYield checks that a function that runs out of its budget while the optimizer's
+// worker is already at work goes on without yielding to it, and that one which starts the worker yields.
+func TestTierBusyWorkerNoYield(t *testing.T) {
+	restore, ok := native.SetTierBudgetForTest(2)
+	if !ok {
+		t.Skip("no tiering on this architecture")
+	}
+	defer restore()
+	exits, restoreExits := native.TierExitsForTest()
+	defer restoreExits()
+
+	ctx := context.Background()
+	r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+	defer r.Close(ctx)
+	mod, err := r.Instantiate(ctx, tierModule())
+	require.NoError(t, err)
+
+	release := native.BusyTierWorkerForTest(mod)
+	res, err := mod.ExportedFunction("sum").Call(ctx, 1000)
+	release()
+	require.NoError(t, err)
+	require.Equal(t, uint64(499500), res[0])
+	require.Equal(t, []bool{false}, exits())
+
+	outer := mod.ExportedFunction("outer")
+	for range 3 {
+		res, err = outer.Call(ctx, 41)
+		require.NoError(t, err)
+		require.Equal(t, uint64(42), res[0])
+	}
+	got := exits()
+	require.True(t, len(got) > 1 && got[1], "exits: %v", got)
+}

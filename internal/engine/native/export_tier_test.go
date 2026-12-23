@@ -1,6 +1,8 @@
 package native
 
 import (
+	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/samyfodil/wazy/api"
@@ -32,4 +34,48 @@ func TierUpThenOSRForTest(mod api.Module, index wasm.Index, loop uint32) (entryF
 	defer func() { tierOSRHook = nil }()
 	cm.tierUpJobs([]tierJob{{cm: cm, index: index}, {cm: cm, index: index, loop: loop}})
 	return entryFirst, osrMade
+}
+
+// SetTierBudgetForTest has every function the one-pass compiler takes ask for the optimizer after budget's
+// work, which the optimizer's worker then does as usual, and returns what undoes it, and false where this
+// architecture cannot tier.
+func SetTierBudgetForTest(budget int64) (restore func(), ok bool) {
+	if !tieringSupported {
+		return nil, false
+	}
+	b := tierBudget
+	tierBudget = budget
+	return func() { tierBudget = b }, true
+}
+
+// BusyTierWorkerForTest has mod's engine act as though its optimizer's worker were running, until release,
+// which drops what was queued meanwhile.
+func BusyTierWorkerForTest(mod api.Module) (release func()) {
+	e := mod.(*wasm.ModuleInstance).Engine.(*moduleEngine).parent.parent
+	e.tierMu.Lock()
+	e.tierRunning = true
+	e.tierMu.Unlock()
+	return func() {
+		e.tierMu.Lock()
+		e.tierRunning, e.tierPending = false, nil
+		e.tierMu.Unlock()
+	}
+}
+
+// TierExitsForTest records, until restore, whether each budget exit yielded.
+func TierExitsForTest() (exits func() []bool, restore func()) {
+	var mu sync.Mutex
+	var got []bool
+	tierExitHook = func(yielded bool) {
+		mu.Lock()
+		got = append(got, yielded)
+		mu.Unlock()
+	}
+	return func() []bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(got)
+		}, func() {
+			tierExitHook = nil
+		}
 }
