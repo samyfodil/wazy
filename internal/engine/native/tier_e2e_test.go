@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"math/bits"
 	"testing"
+	"time"
 
 	"github.com/samyfodil/wazy"
 	"github.com/samyfodil/wazy/api"
@@ -272,4 +273,45 @@ func TestTierOSROptimizedE2E(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(v*1000), res[0])
 	require.Equal(t, int64(1), osr()-before)
+}
+
+// TestTierUpLoopsE2E instantiates a module without calling it, and checks that the optimizer recompiles
+// its function with a loop, and only that one, by itself, and that the function gives the same result
+// from that code. With no room for eager recompiles, nothing is recompiled until asked.
+func TestTierUpLoopsE2E(t *testing.T) {
+	if !native.TieringSupported() {
+		t.Skip("no tiering on this architecture")
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		bytes int
+		want  bool
+	}{{"eager", 1 << 20, true}, {"capped", 0, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer native.SetTierEagerBytesForTest(tc.bytes)()
+			r := wazy.NewRuntimeWithConfig(ctx, wazy.NewRuntimeConfigCompiler())
+			defer r.Close(ctx)
+			before, _, _, _ := native.TierStats()
+			mod, err := r.Instantiate(ctx, tierModule())
+			require.NoError(t, err)
+			if tc.want {
+				deadline := time.Now().Add(30 * time.Second)
+				for !native.TierEntryForTest(mod, 0) {
+					require.True(t, time.Now().Before(deadline), "sum was not recompiled")
+					time.Sleep(time.Millisecond)
+				}
+				done, _, _, _ := native.TierStats()
+				require.Equal(t, int64(1), done-before)
+			} else {
+				time.Sleep(20 * time.Millisecond)
+				require.False(t, native.TierEntryForTest(mod, 0))
+			}
+			require.False(t, native.TierEntryForTest(mod, 1))
+			require.False(t, native.TierEntryForTest(mod, 2))
+			res, err := mod.ExportedFunction("sum").Call(ctx, 1000)
+			require.NoError(t, err)
+			require.Equal(t, uint64(499500), res[0])
+		})
+	}
 }

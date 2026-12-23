@@ -117,9 +117,58 @@ func (cm *compiledModule) tierSlots() []tierSlot {
 			if codes := cm.parent.loadTierCode(cm.module); cm.installTierCode(codes) {
 				tierLoaded.Add(int64(len(codes)))
 			}
+			if !tierSync {
+				cm.tierUpLoops()
+			}
 		}
 	})
 	return cm.tier.slots
+}
+
+// tierEagerBytes caps how much wasm code, in function bodies, tierUpLoops has the optimizer recompile
+// before it is asked: what the optimizer gets through in a few milliseconds.
+var tierEagerBytes = 256 << 10
+
+// tierUpLoops has the optimizer recompile the module's functions with loops at once, the smallest first,
+// up to tierEagerBytes of them, rather than once their one-pass code has done tierBudget's work. A
+// function with a loop is where a module spends its time, and a call that makes one pass through its
+// loops ends before that budget runs out: a fresh instance per request runs one-pass code every time.
+func (cm *compiledModule) tierUpLoops() {
+	var jobs []tierJob
+	size := 0
+	for _, index := range cm.loopFuncs {
+		size += len(cm.module.CodeSection[index].Body)
+		if size > tierEagerBytes {
+			break
+		}
+		jobs = append(jobs, tierJob{cm: cm, index: index})
+	}
+	if len(jobs) > 0 {
+		cm.parent.enqueueTierUps(nil, jobs)
+	}
+}
+
+// tierEagerChunk is how much wasm code, in function bodies, the worker recompiles from tierEager before
+// it installs what it made and looks for hot functions again.
+const tierEagerChunk = 4 << 10
+
+// claimEager drops from jobs, the functions with loops tierUpLoops queued, those already asked for, and
+// marks the rest asked for, so that what runs hot meanwhile is recompiled once.
+func (cm *compiledModule) claimEager(jobs []tierJob) []tierJob {
+	t := cm.tier
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return nil
+	}
+	mine := jobs[:0]
+	for _, j := range jobs {
+		if !t.requested[j.index] && cm.module.CodeSection[j.index].Body != nil {
+			t.requested[j.index] = true
+			mine = append(mine, j)
+		}
+	}
+	return mine
 }
 
 // tierUp serves a request compiled code left in the execution context: see onePass.tierCount. A
@@ -192,12 +241,19 @@ func (e *engine) enqueueTierUp(j tierJob) {
 		j.cm.tierUpJobs([]tierJob{j})
 		return
 	}
+	e.enqueueTierUps([]tierJob{j}, nil)
+}
+
+// enqueueTierUps adds hot to the optimizer's queue and eager to its queue of functions not yet asked for,
+// and starts its worker if it is not running.
+func (e *engine) enqueueTierUps(hot, eager []tierJob) {
 	e.tierMu.Lock()
 	if e.tierClosed {
 		e.tierMu.Unlock()
 		return
 	}
-	e.tierPending = append(e.tierPending, j)
+	e.tierPending = append(e.tierPending, hot...)
+	e.tierEager = append(e.tierEager, eager...)
 	start := !e.tierRunning
 	if start {
 		e.tierRunning = true
@@ -214,18 +270,34 @@ func (e *engine) enqueueTierUp(j tierJob) {
 func (e *engine) stopTiering() {
 	e.tierMu.Lock()
 	e.tierClosed = true
-	e.tierPending = nil
+	e.tierPending, e.tierEager = nil, nil
 	e.tierMu.Unlock()
 	e.tierWG.Wait()
 }
 
-// tierWorker recompiles what is queued, a module's functions at a time, until the queue is empty.
+// tierWorker recompiles what is queued, a module's functions at a time, until the queues are empty: the
+// hot functions first, and the functions with loops not yet asked for tierEagerChunk at a time, in
+// between.
 func (e *engine) tierWorker() {
 	defer e.tierWG.Done()
 	for {
 		e.tierMu.Lock()
 		jobs := e.tierPending
 		e.tierPending = nil
+		if len(jobs) == 0 && len(e.tierEager) > 0 {
+			cm, size, n := e.tierEager[0].cm, 0, 0
+			for n < len(e.tierEager) && e.tierEager[n].cm == cm && (n == 0 || size < tierEagerChunk) {
+				size += len(cm.module.CodeSection[e.tierEager[n].index].Body)
+				n++
+			}
+			chunk := slices.Clone(e.tierEager[:n])
+			e.tierEager = e.tierEager[n:]
+			e.tierMu.Unlock()
+			if mine := cm.claimEager(chunk); len(mine) > 0 {
+				cm.tierUpJobs(mine)
+			}
+			continue
+		}
 		if len(jobs) == 0 {
 			e.tierRunning = false
 			e.tierMu.Unlock()
@@ -468,7 +540,7 @@ func (cm *compiledModule) compileForTier(ctx context.Context, index wasm.Index, 
 			nativeapi.PerfMap.Take()
 		}
 	}()
-	body, rels, eh, _, err := cm.parent.compileLocalWasmFunction(ctx, cm.module, index, fe, u.builder, u.be, false, &cm.offsets, false, osrLoop)
+	body, rels, eh, _, _, err := cm.parent.compileLocalWasmFunction(ctx, cm.module, index, fe, u.builder, u.be, false, &cm.offsets, false, osrLoop)
 	if err != nil || len(eh) > 0 {
 		if nativeapi.PrintTiering {
 			fmt.Fprintf(os.Stderr, "tier: function %d: %v, %d exception entries\n", index, err, len(eh))
