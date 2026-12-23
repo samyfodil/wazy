@@ -719,7 +719,7 @@ func (m *Module) addDeclaredFunctionIndexes(enabledFeatures api.CoreFeatures, re
 			case v&elementInitExprReference != 0:
 				// Rare path: fall back to the general evaluator over the stored expression, exactly as
 				// before, since it may itself contain a ref.func (e.g. buried in an extended-const form).
-				constExprType(
+				_, _ = constExprType(
 					&elem.Exprs[v&^elementInitExprReference],
 					func(globalIndex Index) (ValueType, uint64, uint64, error) {
 						vt, err := m.resolveConstExprGlobalType(enabledFeatures, SectionIDElement, Index(i), globalIndex)

@@ -26,6 +26,9 @@ func TestCompileFunctionsAllocs(t *testing.T) {
 		// It turns append(s, make([]T, n)...) into an allocation the compiler otherwise elides.
 		t.Skip("the race detector's instrumentation allocates")
 	}
+	if _, err := os.Stat("../../../go.mod"); err != nil {
+		t.Skip("reads its modules from the source tree")
+	}
 	paths, err := filepath.Glob("../../integration_test/engine/testdata/*.wasm")
 	require.NoError(t, err)
 	paths = append(paths, "../../integration_test/bench/testdata/case.wasm")
