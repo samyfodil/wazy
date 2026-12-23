@@ -124,24 +124,25 @@ func (cm *compiledModule) tierSlots() []tierSlot {
 
 // tierUp serves a request compiled code left in the execution context: see onePass.tierCount. A
 // request from a loop's header also gets the loop an OSR entry, and execCtx.osrBuffer room for the
-// function's locals, for the move to it.
-func (c *callEngine) tierUp() {
+// function's locals, for the move to it. It reports whether it started the optimizer's worker.
+func (c *callEngine) tierUp() (started bool) {
 	index := wasm.Index(c.execCtx.tierUpRequest - 1)
 	loop := uint32(c.execCtx.tierUpLoop)
 	c.execCtx.tierUpRequest, c.execCtx.tierUpLoop = 0, 0
 	cm := moduleInstanceFromOpaquePtr(c.execCtx.tierUpModuleContextPtr).Engine.(*moduleEngine).parent
-	cm.requestTierUp(index)
+	started = cm.requestTierUp(index)
 	if loop == 0 {
-		return
+		return started
 	}
 	m := cm.module
 	locals := len(m.TypeSection[m.FunctionSection[index]].Params) + len(m.CodeSection[index].LocalTypes)
 	c.execCtx.osrBuffer = &make([]uint64, max(locals, 1))[0]
-	cm.requestOSR(index, loop)
+	return cm.requestOSR(index, loop) || started
 }
 
-// requestTierUp queues local function index for the optimizer, once.
-func (cm *compiledModule) requestTierUp(index wasm.Index) {
+// requestTierUp queues local function index for the optimizer, once, and reports whether that started
+// the optimizer's worker.
+func (cm *compiledModule) requestTierUp(index wasm.Index) bool {
 	t := cm.tier
 	atomic.StoreInt64(&t.slots[index].budget, math.MaxInt64)
 	t.mu.Lock()
@@ -151,9 +152,7 @@ func (cm *compiledModule) requestTierUp(index wasm.Index) {
 	if nativeapi.PrintTiering {
 		fmt.Fprintf(os.Stderr, "tier: function %d asks, skip %t\n", index, skip)
 	}
-	if !skip {
-		cm.parent.enqueueTierUp(tierJob{cm: cm, index: index})
-	}
+	return !skip && cm.parent.enqueueTierUp(tierJob{cm: cm, index: index})
 }
 
 // tierSync has the optimizer recompile a function as soon as it asks, before it goes on, so that tests
@@ -170,8 +169,9 @@ func TierUpEagerlyForTesting(budget int64) (restore func()) {
 	return func() { tierSync, tierBudget = sync, b }
 }
 
-// requestOSR queues an OSR entry for the loop-th loop, counted from one, of local function index, once.
-func (cm *compiledModule) requestOSR(index wasm.Index, loop uint32) {
+// requestOSR queues an OSR entry for the loop-th loop, counted from one, of local function index, once,
+// and reports whether that started the optimizer's worker.
+func (cm *compiledModule) requestOSR(index wasm.Index, loop uint32) bool {
 	t := cm.tier
 	key := [2]uint32{uint32(index), loop}
 	t.mu.Lock()
@@ -181,21 +181,20 @@ func (cm *compiledModule) requestOSR(index wasm.Index, loop uint32) {
 	}
 	t.osrRequested[key] = true
 	t.mu.Unlock()
-	if !skip {
-		cm.parent.enqueueTierUp(tierJob{cm: cm, index: index, loop: loop})
-	}
+	return !skip && cm.parent.enqueueTierUp(tierJob{cm: cm, index: index, loop: loop})
 }
 
-// enqueueTierUp adds j to the optimizer's queue, and starts its worker if it is not running.
-func (e *engine) enqueueTierUp(j tierJob) {
+// enqueueTierUp adds j to the optimizer's queue, and starts its worker if it is not running, which it
+// reports.
+func (e *engine) enqueueTierUp(j tierJob) bool {
 	if tierSync {
 		j.cm.tierUpJobs([]tierJob{j})
-		return
+		return false
 	}
 	e.tierMu.Lock()
 	if e.tierClosed {
 		e.tierMu.Unlock()
-		return
+		return false
 	}
 	e.tierPending = append(e.tierPending, j)
 	start := !e.tierRunning
@@ -207,6 +206,7 @@ func (e *engine) enqueueTierUp(j tierJob) {
 	if start {
 		go e.tierWorker()
 	}
+	return start
 }
 
 // stopTiering drops what is queued for the optimizer and waits for the worker to finish what it is
@@ -299,6 +299,10 @@ func (cm *compiledModule) tierUpJobs(jobs []tierJob) {
 		cm.parent.saveTierCode(cm)
 	}
 }
+
+// tierExitHook, when set, is told of each exit one-pass code makes for running out of its budget, and
+// whether the call yielded to the optimizer's worker there.
+var tierExitHook func(yielded bool)
 
 // tierOSRHook, when set, is told of each OSR entry as it is installed.
 var tierOSRHook func(cm *compiledModule, index wasm.Index)
