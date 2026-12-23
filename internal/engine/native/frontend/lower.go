@@ -5429,6 +5429,7 @@ func (c *Compiler) memOpSetup(memIndex wasm.Index, baseAddr ssa.Value, constOffs
 	// Record the bound ceil for this baseAddr is known to be safe for the subsequent memory access in the same block.
 	if !c.multiMemory {
 		c.recordKnownSafeBound(baseAddrID, ceil, address)
+		c.noteCheckedAdd(baseAddr)
 	}
 	return
 }
@@ -5456,20 +5457,28 @@ func (c *Compiler) memOpSetup(memIndex wasm.Index, baseAddr ssa.Value, constOffs
 // the access needs no bounds check of its own. C passes the address of a stack slot as such a sum,
 // which inlining turns into accesses through it.
 func (c *Compiler) derivedSafeAddress(memIndex wasm.Index, baseAddr ssa.Value, ceil uint64) (ssa.Value, bool) {
-	x, y, ok := c.addOf(baseAddr)
+	x, k, ok := c.constAddOf(baseAddr)
 	if !ok {
 		return ssa.ValueInvalid, false
 	}
-	k, isConst := c.constOf(y)
-	if !isConst {
-		if k, isConst = c.constOf(x); !isConst {
+	known := c.getKnownSafeBound(x.ID())
+	if !known.valid() {
+		// baseAddr is y + (k - j) for an address y = x + j checked before it: the same to 32 bits.
+		y, j, ok := c.checkedAddBelow(x.ID(), k)
+		if !ok {
 			return ssa.ValueInvalid, false
 		}
-		x = y
+		x, k, known = y, k-j, c.getKnownSafeBound(y.ID())
 	}
-	known := c.getKnownSafeBound(x.ID())
-	if !known.valid() || k+ceil > known.bound {
-		return ssa.ValueInvalid, false
+	if k+ceil > known.bound {
+		// x is at most maxMem - known.bound, so x + k does not wrap while maxMem - known.bound + k < 2^32:
+		// then checking x for k + ceil bytes checks baseAddr for ceil, on the same base as x's other
+		// accesses, such as the fields of a record, so the checks can merge.
+		if c.memoryMaxPages[memIndex]*uint64(wasm.MemoryPageSize)+k >= 1<<32+known.bound {
+			return ssa.ValueInvalid, false
+		}
+		c.memOpSetup(memIndex, x, 0, k+ceil)
+		known = c.getKnownSafeBound(x.ID())
 	}
 	builder := c.ssaBuilder
 	base := ssa.ValueInvalid
@@ -5487,7 +5496,42 @@ func (c *Compiler) derivedSafeAddress(memIndex wasm.Index, baseAddr ssa.Value, c
 	kv := builder.AllocateInstruction().AsIconst64(k).Insert(builder).Return()
 	address := builder.AllocateInstruction().AsIadd(base, kv).Insert(builder).Return()
 	c.recordKnownSafeBound(baseAddr.ID(), known.bound-k, address)
+	c.noteCheckedAdd(baseAddr)
 	return address, true
+}
+
+// constAddOf returns x and k when v is x + k, for a 32-bit constant k, zero-extended.
+func (c *Compiler) constAddOf(v ssa.Value) (x ssa.Value, k uint64, ok bool) {
+	x, y, ok := c.addOf(v)
+	if !ok {
+		return ssa.ValueInvalid, 0, false
+	}
+	if k, ok = c.constOf(y); ok {
+		return x, k, true
+	}
+	k, ok = c.constOf(x)
+	return y, k, ok
+}
+
+// checkedAddsScanned is how many of the latest checkedAdds checkedAddBelow looks through.
+const checkedAddsScanned = 32
+
+// noteCheckedAdd adds v to checkedAdds when it is x + j, for a constant j.
+func (c *Compiler) noteCheckedAdd(v ssa.Value) {
+	if x, j, ok := c.constAddOf(v); ok {
+		c.checkedAdds = append(c.checkedAdds, checkedAdd{x: x.ID(), j: j, y: v})
+	}
+}
+
+// checkedAddBelow returns the latest address y = x + j, for a j below k, still known to be safe.
+func (c *Compiler) checkedAddBelow(x ssa.ValueID, k uint64) (y ssa.Value, j uint64, ok bool) {
+	for i := len(c.checkedAdds) - 1; i >= max(0, len(c.checkedAdds)-checkedAddsScanned); i-- {
+		a := c.checkedAdds[i]
+		if a.x == x && a.j < k && c.getKnownSafeBound(a.y.ID()).valid() {
+			return a.y, a.j, true
+		}
+	}
+	return ssa.ValueInvalid, 0, false
 }
 
 // constOf returns v's value, zero-extended, when v is a 32-bit constant.

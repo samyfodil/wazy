@@ -135,6 +135,9 @@ type Compiler struct {
 
 	knownSafeBounds    [] /* ssa.ValueID to */ knownSafeBound
 	knownSafeBoundsSet []ssa.ValueID
+	// checkedAdds is the addresses x + j, for a constant j, that this function checked, the latest last.
+	// An access through x + k is checked through one while its check holds: see derivedSafeAddress.
+	checkedAdds []checkedAdd
 	// wraps is each value's latest i32.wrap_i64 and the block that computed it, so that addresses wrapped
 	// from one value are one value wherever that block dominates, which the bounds checks' caches and
 	// passes are keyed by. Entries of another function have another wrapGen.
@@ -321,6 +324,7 @@ func (c *Compiler) scratch() Compiler {
 		clauseSlab:                        c.clauseSlab[:0],
 		localTTM:                          localTryTableMetadata{table: c.localTTM.table[:0]},
 		pendingClauseArena:                c.pendingClauseArena[:0],
+		checkedAdds:                       c.checkedAdds[:0],
 		pointers:                          c.pointers[:0],
 		bounds:                            c.bounds[:0],
 		preds:                             c.preds[:0],
@@ -695,6 +699,7 @@ func (c *Compiler) Init(idx, typIndex wasm.Index, typ *wasm.FunctionType, localT
 	c.clearSafeBounds()
 	c.wrapGen++
 	c.displacedBases = c.displacedBases[:0]
+	c.checkedAdds = c.checkedAdds[:0]
 	c.varLengthKnownSafeBoundWithIDPool.Reset()
 	c.knownSafeBoundsAtTheEndOfBlocks = c.knownSafeBoundsAtTheEndOfBlocks[:0]
 }
@@ -1012,6 +1017,13 @@ func (c *Compiler) recordKnownSafeBound(v ssa.ValueID, safeBound uint64, absolut
 	} else if safeBound > exiting.bound {
 		c.knownSafeBounds[v].bound = safeBound
 	}
+}
+
+// checkedAdd is an address y = x + j, for a constant j, that was checked: see Compiler.checkedAdds.
+type checkedAdd struct {
+	x ssa.ValueID
+	j uint64
+	y ssa.Value
 }
 
 // clearSafeBounds clears the known safe bounds.
