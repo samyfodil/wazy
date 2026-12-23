@@ -417,9 +417,10 @@ func (i *instruction) encodeVecMap(c backend.Compiler) {
 		}
 		vzeroupper(c)
 	}
-	imms := []byte{0x4e}
+	// The lane shuffles that fold a register's halves, then its quarters when its lanes are 4 bytes.
+	imms := []byte{0x4e, 0xb1}[:1]
 	if e == 4 {
-		imms = append(imms, 0xb1)
+		imms = imms[:2]
 	}
 	for k, red := range p.Reduces {
 		acc := byte(p.Invs + k)

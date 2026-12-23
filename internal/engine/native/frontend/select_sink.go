@@ -52,7 +52,10 @@ func (c *Compiler) sinkSelect(cond, v1, v2 ssa.Value) (ssa.Value, bool) {
 	// What a later instruction could still take a value from: the stack, the locals, and the block's
 	// instructions. The work takes an instruction along only when nothing else does.
 	blk := builder.CurrentBlock()
-	held := map[ssa.Value]bool{cond: true, keep: true}
+	s := &c.sink
+	s.reset(builder)
+	held, inBlock, uses := s.held, s.inBlock, s.uses
+	held[cond], held[keep] = true, true
 	for _, v := range state.values {
 		held[v] = true
 	}
@@ -61,8 +64,6 @@ func (c *Compiler) sinkSelect(cond, v1, v2 ssa.Value) (ssa.Value, bool) {
 			held[v] = true
 		}
 	}
-	inBlock := map[*ssa.Instruction]bool{}
-	uses := map[ssa.Value]int{}
 	for instr := blk.Root(); instr != nil; instr = instr.Next() {
 		inBlock[instr] = true
 		a1, a2, a3, vs := instr.Args()
@@ -75,43 +76,18 @@ func (c *Compiler) sinkSelect(cond, v1, v2 ssa.Value) (ssa.Value, bool) {
 			uses[v]++
 		}
 	}
-	tree := map[*ssa.Instruction]bool{}
-	cost := 0
-	var walk func(v ssa.Value, users int)
-	walk = func(v ssa.Value, users int) {
-		instr := builder.InstructionOfValue(v)
-		if instr == nil || !inBlock[instr] || tree[instr] || held[v] || uses[v] != users {
-			return // A leaf: computed either way.
-		}
-		switch instr.Opcode() {
-		case ssa.OpcodeImul:
-			cost += 4
-		case ssa.OpcodeIadd, ssa.OpcodeIsub, ssa.OpcodeBand, ssa.OpcodeBor, ssa.OpcodeBxor,
-			ssa.OpcodeIshl, ssa.OpcodeUshr, ssa.OpcodeSshr, ssa.OpcodeRotl, ssa.OpcodeRotr:
-			cost++
-		default:
-			return
-		}
-		tree[instr] = true
-		x, y := instr.Arg2()
-		if x == y {
-			walk(x, 2)
-		} else {
-			walk(x, 1)
-			walk(y, 1)
-		}
-	}
-	walk(work, 0) // The select it goes to is not in the block yet.
-	if cost < selectSinkMinCost {
+	s.walk(work, 0) // The select it goes to is not in the block yet.
+	if s.cost < selectSinkMinCost {
 		return ssa.ValueInvalid, false
 	}
 
-	moved := make([]*ssa.Instruction, 0, len(tree))
+	moved := s.moved[:0]
 	for instr := blk.Root(); instr != nil; instr = instr.Next() {
-		if tree[instr] {
+		if s.tree[instr] {
 			moved = append(moved, instr)
 		}
 	}
+	s.moved = moved
 	workBlk, join := builder.AllocateBasicBlock(), builder.AllocateBasicBlock()
 	result := join.AddParam(builder, work.Type())
 	skip := builder.AllocateInstruction()
@@ -137,6 +113,67 @@ func (c *Compiler) sinkSelect(cond, v1, v2 ssa.Value) (ssa.Value, bool) {
 	builder.Seal(join)
 	c.initializeCurrentBlockKnownBounds()
 	return result, true
+}
+
+// selectSink is sinkSelect's scratch, kept from one select to the next. held is what a later instruction
+// could still take a value from, inBlock the block's instructions, uses how many of them take each value,
+// and tree the arithmetic the work is computed by, which costs cost.
+type selectSink struct {
+	builder ssa.Builder
+	held    map[ssa.Value]bool
+	inBlock map[*ssa.Instruction]bool
+	uses    map[ssa.Value]int
+	tree    map[*ssa.Instruction]bool
+	cost    int
+	moved   []*ssa.Instruction
+}
+
+func (s *selectSink) reset(builder ssa.Builder) {
+	if s.held == nil {
+		s.held, s.inBlock, s.uses, s.tree = map[ssa.Value]bool{}, map[*ssa.Instruction]bool{}, map[ssa.Value]int{}, map[*ssa.Instruction]bool{}
+	}
+	clear(s.held)
+	clear(s.inBlock)
+	clear(s.uses)
+	clear(s.tree)
+	s.builder, s.cost = builder, 0
+}
+
+// emptied is s holding nothing of the function it last looked at, for a pooled Compiler.
+func (s selectSink) emptied() selectSink {
+	if s.held != nil {
+		clear(s.held)
+		clear(s.inBlock)
+		clear(s.uses)
+		clear(s.tree)
+	}
+	clear(s.moved[:cap(s.moved)])
+	return selectSink{held: s.held, inBlock: s.inBlock, uses: s.uses, tree: s.tree, moved: s.moved[:0]}
+}
+
+// walk adds v's arithmetic to tree where v has users uses and nothing else holds it.
+func (s *selectSink) walk(v ssa.Value, users int) {
+	instr := s.builder.InstructionOfValue(v)
+	if instr == nil || !s.inBlock[instr] || s.tree[instr] || s.held[v] || s.uses[v] != users {
+		return // A leaf: computed either way.
+	}
+	switch instr.Opcode() {
+	case ssa.OpcodeImul:
+		s.cost += 4
+	case ssa.OpcodeIadd, ssa.OpcodeIsub, ssa.OpcodeBand, ssa.OpcodeBor, ssa.OpcodeBxor,
+		ssa.OpcodeIshl, ssa.OpcodeUshr, ssa.OpcodeSshr, ssa.OpcodeRotl, ssa.OpcodeRotr:
+		s.cost++
+	default:
+		return
+	}
+	s.tree[instr] = true
+	x, y := instr.Arg2()
+	if x == y {
+		s.walk(x, 2)
+	} else {
+		s.walk(x, 1)
+		s.walk(y, 1)
+	}
 }
 
 // sinkCost adds to cost what the arithmetic v is computed by could come to, counting it as sinkSelect

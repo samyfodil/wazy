@@ -1,5 +1,7 @@
 package ssa
 
+import "slices"
+
 // TypeInvalid is the result type of an OpcodeVecMap that does not reduce: it returns nothing.
 const TypeInvalid = typeInvalid
 
@@ -22,6 +24,21 @@ type VecProgram struct {
 	// Strides, when set, is how many bytes each pointer advances per element. A pointer whose stride is
 	// not the size of Elem is only loaded from, a lane at a time.
 	Strides []uint32
+
+	// Memory kept from one use of the program to the next: strides backs Strides, and last and regs
+	// are Assign's.
+	strides []uint32
+	last    []int
+	regs    []uint8
+}
+
+// SetStrides sets Strides to n strides of def each, in memory p keeps.
+func (p *VecProgram) SetStrides(n int, def uint32) {
+	p.strides = slices.Grow(p.strides[:0], n)[:n]
+	for k := range p.strides {
+		p.strides[k] = def
+	}
+	p.Strides = p.strides
 }
 
 // Strided reports whether pointer k steps by other than an element.
@@ -179,7 +196,8 @@ func (p *VecProgram) Assign(fold bool) ([]uint8, bool) {
 	if fixed > VecMapRegs {
 		return nil, false
 	}
-	last := make([]int, len(p.Ops))
+	last := slices.Grow(p.last[:0], len(p.Ops))[:len(p.Ops)]
+	p.last = last
 	for i := range last {
 		last[i] = -1
 	}
@@ -196,7 +214,8 @@ func (p *VecProgram) Assign(fold bool) ([]uint8, bool) {
 	for _, red := range p.Reduces {
 		last[red.Root] = len(p.Ops)
 	}
-	regs := make([]uint8, len(p.Ops))
+	regs := zeroed(p.regs, len(p.Ops))
+	p.regs = regs
 	var used [VecMapRegs]bool
 	for r := 0; r < fixed; r++ {
 		used[r] = true

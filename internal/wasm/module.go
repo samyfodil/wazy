@@ -1,7 +1,6 @@
 package wasm
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -576,16 +575,18 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 		}
 	}
 
-	declaredFuncIndexes, err := m.declaredFunctionIndexes(enabledFeatures)
-	if err != nil {
+	// The stacks and the reader are reused across functions, and across modules through validationStacks.
+	vs := acquireStacks()
+	defer releaseStacks(vs)
+	br := &vs.br
+	if vs.declared == nil {
+		vs.declared = map[Index]struct{}{}
+	}
+	declaredFuncIndexes := vs.declared
+	if err := m.addDeclaredFunctionIndexes(enabledFeatures, declaredFuncIndexes); err != nil {
 		return err
 	}
-
-	// Create bytes.Reader once as it causes allocation, and
-	// we frequently need it (e.g. on every If instruction).
-	br := bytes.NewReader(nil)
-	// Also, we reuse the stacks across multiple function validations to reduce allocations.
-	vs := &stacks{}
+	var err error
 	m.FunctionMayThrow = nil
 	if enabledFeatures.IsEnabled(api.CoreFeatureExceptionHandling) {
 		m.mayThrow = &reachBuilder{direct: make([]bool, len(functions)), imports: m.ImportFunctionCount}
@@ -593,9 +594,9 @@ func (m *Module) validateFunctions(enabledFeatures api.CoreFeatures, functions [
 	m.FunctionNeedsEntryCheck, m.FunctionCallWork, m.FunctionEntryCheckWork = nil, nil, nil
 	m.FunctionCallEffects = nil
 	m.FunctionTailCallsOut, m.tailCallsOut = nil, nil
-	m.callEffects = newCallEffectsBuilder(m, uint32(len(functions)-len(m.FunctionSection)))
+	m.callEffects = vs.callEffects.reset(m, uint32(len(functions)-len(m.FunctionSection)))
 	m.ForeignFuncRefs = m.foreignFuncRefs(declaredFuncIndexes, functions, globals, tags)
-	m.entryChecks = newEntryCheckBuilder(m, uint32(len(functions)-len(m.FunctionSection)))
+	m.entryChecks = vs.entryChecks.reset(m, uint32(len(functions)-len(m.FunctionSection)))
 	var legacy *legacyTranslator
 	for idx := range m.FunctionSection {
 		c := &m.CodeSection[idx]
@@ -667,15 +668,19 @@ func (m *Module) tailCalls(n int) *reachBuilder {
 //
 // See https://github.com/WebAssembly/reference-types/issues/31
 // See https://github.com/WebAssembly/reference-types/issues/76
-func (m *Module) declaredFunctionIndexes(enabledFeatures api.CoreFeatures) (ret map[Index]struct{}, err error) {
+func (m *Module) declaredFunctionIndexes(enabledFeatures api.CoreFeatures) (map[Index]struct{}, error) {
 	// Element segment entries dominate this set in any module with a function table, so size for them
 	// up front rather than rehashing the map on the way up.
 	n := len(m.ExportSection)
 	for i := range m.ElementSection {
 		n += len(m.ElementSection[i].Init)
 	}
-	ret = make(map[Index]struct{}, n)
+	ret := make(map[Index]struct{}, n)
+	return ret, m.addDeclaredFunctionIndexes(enabledFeatures, ret)
+}
 
+// addDeclaredFunctionIndexes adds to ret what declaredFunctionIndexes returns.
+func (m *Module) addDeclaredFunctionIndexes(enabledFeatures api.CoreFeatures, ret map[Index]struct{}) (err error) {
 	for i := range m.ExportSection {
 		exp := &m.ExportSection[i]
 		if exp.Type == ExternTypeFunc {
@@ -686,7 +691,7 @@ func (m *Module) declaredFunctionIndexes(enabledFeatures api.CoreFeatures) (ret 
 	for i := range m.GlobalSection {
 		g := &m.GlobalSection[i]
 
-		_, _, initErr := evaluateConstExpr(
+		_, initErr := constExprType(
 			&g.Init,
 			func(globalIndex Index) (ValueType, uint64, uint64, error) {
 				vt, err := m.resolveConstExprGlobalType(enabledFeatures, SectionIDGlobal, Index(i), globalIndex)
@@ -714,7 +719,7 @@ func (m *Module) declaredFunctionIndexes(enabledFeatures api.CoreFeatures) (ret 
 			case v&elementInitExprReference != 0:
 				// Rare path: fall back to the general evaluator over the stored expression, exactly as
 				// before, since it may itself contain a ref.func (e.g. buried in an extended-const form).
-				_, _, _ = evaluateConstExpr(
+				_, _ = constExprType(
 					&elem.Exprs[v&^elementInitExprReference],
 					func(globalIndex Index) (ValueType, uint64, uint64, error) {
 						vt, err := m.resolveConstExprGlobalType(enabledFeatures, SectionIDElement, Index(i), globalIndex)
@@ -866,7 +871,7 @@ func (m *Module) validateExports(enabledFeatures api.CoreFeatures, functions []I
 }
 
 func (m *Module) validateConstExpression(globals []GlobalType, numFuncs uint32, expr *ConstantExpression, expectedType ValueType) (err error) {
-	_, typ, err := evaluateConstExpr(
+	typ, err := constExprType(
 		expr,
 		func(globalIndex Index) (ValueType, uint64, uint64, error) {
 			if uint32(len(globals)) <= globalIndex {

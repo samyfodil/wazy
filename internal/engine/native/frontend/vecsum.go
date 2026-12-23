@@ -3,7 +3,6 @@ package frontend
 import (
 	"cmp"
 	"slices"
-	"strconv"
 
 	"github.com/samyfodil/wazy/internal/engine/native/ssa"
 	"github.com/samyfodil/wazy/internal/leb128"
@@ -50,6 +49,19 @@ type vsSim struct {
 	locals map[uint32]int32
 	stack  []vsSlot
 	loads  []int32
+	// The scratch of plan and loadsUnder, by node where a slice is as long as nodes.
+	planned              vsPlan
+	terms, under         []int32
+	underSeen, laneLoads []bool
+	shapeOf, streamOf    []int32
+	shapeOrder           []int32
+	shapeIDs             map[vsShape]int32
+	shaped               []vsShaped
+	positions            []int64
+	// scalars and vecs are startVecSum's: the scalar value of each term it computes, and the vector of
+	// each set of lanes.
+	scalars map[int32]ssa.Value
+	vecs    map[[4]int32]ssa.Value
 }
 
 // vsSlot is a value on the stack, computed by the code from start on.
@@ -217,26 +229,26 @@ func (s *vsSim) abs(id int32) (d int32, ok bool) {
 	return d, true
 }
 
-// loadsUnder returns the loads id computes from.
+// loadsUnder returns the loads id computes from, in s's scratch: good until the next call.
 func (s *vsSim) loadsUnder(id int32) []int32 {
-	var out []int32
-	seen := map[int32]bool{}
-	var walk func(id int32)
-	walk = func(id int32) {
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-		switch n := s.nodes[id]; n.kind {
-		case vsLoad:
-			out = append(out, id)
-		case vsBin:
-			walk(n.a)
-			walk(n.b)
-		}
+	s.under = s.under[:0]
+	s.underSeen = zeroed(s.underSeen, len(s.nodes))
+	s.walkLoads(id)
+	return s.under
+}
+
+func (s *vsSim) walkLoads(id int32) {
+	if s.underSeen[id] {
+		return
 	}
-	walk(id)
-	return out
+	s.underSeen[id] = true
+	switch n := s.nodes[id]; n.kind {
+	case vsLoad:
+		s.under = append(s.under, id)
+	case vsBin:
+		s.walkLoads(n.a)
+		s.walkLoads(n.b)
+	}
 }
 
 // hasLoad reports whether id reads memory.
@@ -252,22 +264,13 @@ func (s *vsSim) hasLoad(id int32) bool {
 }
 
 // plan returns how to compute the sum root as a vector sum, or nil. loads are all the loads the run
-// makes, each of which has to be in a row it checks.
+// makes, each of which has to be in a row it checks. The plan is s's: good until the next call.
 func (s *vsSim) plan(root int32, loads []int32) *vsPlan {
-	var terms []int32
-	var flatten func(id int32)
-	flatten = func(id int32) {
-		if n := s.nodes[id]; n.kind == vsBin && n.op == wasm.OpcodeI32Add {
-			flatten(n.a)
-			flatten(n.b)
-			return
-		}
-		terms = append(terms, id)
-	}
-	flatten(root)
+	s.terms = s.terms[:0]
+	s.flatten(root)
 	// Four terms at least that load, or there is no four to make.
 	loading := 0
-	for _, t := range terms {
+	for _, t := range s.terms {
 		if s.hasLoad(t) {
 			loading++
 		}
@@ -277,109 +280,96 @@ func (s *vsSim) plan(root int32, loads []int32) *vsPlan {
 	}
 
 	// A term's shape is its computation with the constants added to its load addresses left out: terms
-	// of one shape differ only in where they load. Its loads are in the order the shape lists them.
-	shapes := map[int32]string{}
-	var shape func(id int32) string
-	shape = func(id int32) string {
-		if sh, ok := shapes[id]; ok {
-			return sh
-		}
-		n := s.nodes[id]
-		var sh string
-		switch n.kind {
-		case vsLoad:
-			base, _ := s.vsAddr(n.a)
-			sh = "L" + strconv.Itoa(int(base))
-		case vsBin:
-			sh = "(" + strconv.Itoa(int(n.op)) + " " + shape(n.a) + " " + shape(n.b) + ")"
-		default:
-			sh = "#" + strconv.Itoa(int(id))
-		}
-		shapes[id] = sh
-		return sh
+	// of one shape differ only in where they load. Shapes are interned, so that equal shapes are one.
+	n := len(s.nodes)
+	s.shapeOf = zeroed(s.shapeOf, n)
+	if s.shapeIDs == nil {
+		s.shapeIDs = map[vsShape]int32{}
 	}
-	// A load's position is c plus its offset: where it reads, but for wrapping, which the row's check
-	// rules out.
-	loadsOf := func(id int32) []int64 {
-		var out []int64
-		var walk func(id int32)
-		walk = func(id int32) {
-			switch n := s.nodes[id]; n.kind {
-			case vsLoad:
-				_, c := s.vsAddr(n.a)
-				out = append(out, int64(c)+int64(n.k))
-			case vsBin:
-				walk(n.a)
-				walk(n.b)
-			}
-		}
-		walk(id)
-		return out
-	}
-
-	p := &vsPlan{}
-	byShape := map[string][]int32{}
-	var order []string
-	for _, t := range terms {
+	clear(s.shapeIDs)
+	// shapeOrder is the order of each shape's first appearance, from one; zero where it has none.
+	s.shapeOrder = s.shapeOrder[:0]
+	orders := int32(0)
+	p := &s.planned
+	p.groups, p.rest, p.streams = p.groups[:0], p.rest[:0], p.streams[:0]
+	// The loading terms, by their shape's first appearance, each in the order the terms are in.
+	s.shaped = s.shaped[:0]
+	for _, t := range s.terms {
 		if !s.hasLoad(t) {
 			p.rest = append(p.rest, t)
 			continue
 		}
-		sh := shape(t)
-		if _, ok := byShape[sh]; !ok {
-			order = append(order, sh)
+		sh := s.shape(t)
+		for len(s.shapeOrder) <= int(sh) {
+			s.shapeOrder = append(s.shapeOrder, 0)
 		}
-		byShape[sh] = append(byShape[sh], t)
+		if s.shapeOrder[sh] == 0 {
+			orders++
+			s.shapeOrder[sh] = orders
+		}
+		s.shaped = append(s.shaped, vsShaped{order: s.shapeOrder[sh], t: t})
 	}
-	laneLoads := map[int32]bool{}
-	for _, sh := range order {
-		ts := byShape[sh]
-		cs := make(map[int32][]int64, len(ts))
-		for _, t := range ts {
-			cs[t] = loadsOf(t)
+	slices.SortStableFunc(s.shaped, func(x, y vsShaped) int { return cmp.Compare(x.order, y.order) })
+	s.laneLoads = zeroed(s.laneLoads, n)
+	for i := 0; i < len(s.shaped); {
+		j := i
+		for j < len(s.shaped) && s.shaped[j].order == s.shaped[i].order {
+			j++
 		}
-		slices.SortStableFunc(ts, func(x, y int32) int { return cmp.Compare(cs[x][0], cs[y][0]) })
-		next := func(x, y int32) bool { // y loads each element 4 bytes past where x does
-			for i := range cs[x] {
-				if cs[y][i] != cs[x][i]+4 {
+		// A load's position is c plus its offset: where it reads, but for wrapping, which the row's check
+		// rules out.
+		s.positions = s.positions[:0]
+		ts := s.shaped[i:j]
+		for k := range ts {
+			ts[k].lo = int32(len(s.positions))
+			s.appendPositions(ts[k].t)
+			ts[k].hi = int32(len(s.positions))
+		}
+		pos := s.positions
+		slices.SortStableFunc(ts, func(x, y vsShaped) int { return cmp.Compare(pos[x.lo], pos[y.lo]) })
+		next := func(x, y vsShaped) bool { // y loads each element 4 bytes past where x does
+			for k := range x.hi - x.lo {
+				if pos[y.lo+k] != pos[x.lo+k]+4 {
 					return false
 				}
 			}
 			return true
 		}
-		for i := 0; i < len(ts); {
-			if i+3 < len(ts) && next(ts[i], ts[i+1]) && next(ts[i+1], ts[i+2]) && next(ts[i+2], ts[i+3]) {
-				g := [4]int32{ts[i], ts[i+1], ts[i+2], ts[i+3]}
-				if !s.lanesOK(g, laneLoads) {
+		for k := 0; k < len(ts); {
+			if k+3 < len(ts) && next(ts[k], ts[k+1]) && next(ts[k+1], ts[k+2]) && next(ts[k+2], ts[k+3]) {
+				g := [4]int32{ts[k].t, ts[k+1].t, ts[k+2].t, ts[k+3].t}
+				if !s.lanesOK(g, s.laneLoads) {
 					return nil
 				}
 				p.groups = append(p.groups, g)
-				i += 4
+				k += 4
 				continue
 			}
 			return nil // A term that loads and is in no four: nothing would check its bounds.
 		}
+		i = j
 	}
 	if len(p.groups) == 0 {
 		return nil
 	}
 	for _, l := range loads {
-		if !laneLoads[l] {
+		if !s.laneLoads[l] {
 			return nil
 		}
 	}
 
-	streamOf := map[int32]int{}
+	// streamOf is each base's stream, plus one.
+	s.streamOf = zeroed(s.streamOf, n)
 	for _, l := range loads {
 		n := s.nodes[l]
 		base, c := s.vsAddr(n.a)
 		if s.hasLoad(base) {
 			return nil
 		}
-		k, ok := streamOf[base]
-		if !ok {
-			k = len(p.streams)
-			streamOf[base] = k
+		k := s.streamOf[base] - 1
+		if k < 0 {
+			k = int32(len(p.streams))
+			s.streamOf[base] = k + 1
 			p.streams = append(p.streams, vsStream{base: base, lo: c, hi: c})
 		}
 		st := &p.streams[k]
@@ -391,7 +381,7 @@ func (s *vsSim) plan(root int32, loads []int32) *vsPlan {
 	for _, l := range loads {
 		n := s.nodes[l]
 		base, c := s.vsAddr(n.a)
-		st := &p.streams[streamOf[base]]
+		st := &p.streams[s.streamOf[base]-1]
 		st.end = max(st.end, st.at(c, n.k)+4)
 		if st.end > 1<<32-1 {
 			return nil
@@ -400,9 +390,70 @@ func (s *vsSim) plan(root int32, loads []int32) *vsPlan {
 	return p
 }
 
+// flatten appends the terms id adds up to s.terms.
+func (s *vsSim) flatten(id int32) {
+	if n := s.nodes[id]; n.kind == vsBin && n.op == wasm.OpcodeI32Add {
+		s.flatten(n.a)
+		s.flatten(n.b)
+		return
+	}
+	s.terms = append(s.terms, id)
+}
+
+// vsShape is a shape plan interns: a load's base, an operation on the shapes of its operands, or for
+// anything else the node itself.
+type vsShape struct {
+	kind uint8
+	op   wasm.Opcode
+	a, b int32
+}
+
+// vsShaped is a term that loads, the order of its shape, and where its loads' positions are.
+type vsShaped struct {
+	order, t, lo, hi int32
+}
+
+// shape returns the interned shape of id. s.shapeOf caches it, plus one.
+func (s *vsSim) shape(id int32) int32 {
+	if sh := s.shapeOf[id]; sh != 0 {
+		return sh - 1
+	}
+	n := s.nodes[id]
+	var key vsShape
+	switch n.kind {
+	case vsLoad:
+		base, _ := s.vsAddr(n.a)
+		key = vsShape{kind: vsLoad, a: base}
+	case vsBin:
+		key = vsShape{kind: vsBin, op: n.op, a: s.shape(n.a), b: s.shape(n.b)}
+	default:
+		key = vsShape{a: id}
+	}
+	sh, ok := s.shapeIDs[key]
+	if !ok {
+		sh = int32(len(s.shapeIDs))
+		s.shapeIDs[key] = sh
+	}
+	s.shapeOf[id] = sh + 1
+	return sh
+}
+
+// appendPositions appends the positions of the loads id computes from to s.positions, in the order its
+// shape lists them.
+func (s *vsSim) appendPositions(id int32) {
+	switch n := s.nodes[id]; n.kind {
+	case vsLoad:
+		_, c := s.vsAddr(n.a)
+		s.positions = append(s.positions, int64(c)+int64(n.k))
+	case vsBin:
+		s.appendPositions(n.a)
+		s.appendPositions(n.b)
+	}
+}
+
 // lanesOK reports whether the four terms l compute lane by lane as vector operations, and marks their
 // loads in lane.
-func (s *vsSim) lanesOK(l [4]int32, lane map[int32]bool) bool {
+func (s *vsSim) lanesOK(l [4]int32, lane []bool) bool {
 	if l[0] == l[1] && l[0] == l[2] && l[0] == l[3] {
 		return !s.hasLoad(l[0])
 	}
@@ -453,6 +504,10 @@ func (s *vsSim) lanesOK(l [4]int32, lane map[int32]bool) bool {
 type vecSum struct {
 	scanned int
 	cands   []vsCand
+	// candBuf is where cands, which is consumed from the front, starts.
+	candBuf []vsCand
+	// found is scanVecSums' scratch, the candidates before it picks among them.
+	found []vsCand
 	// sim scans for candidates, and run simulates the one lowered: both keep their memory.
 	sim, run *vsSim
 	join     ssa.BasicBlock
@@ -461,19 +516,25 @@ type vecSum struct {
 
 type vsCand struct{ start, end int }
 
+// emptied is s holding nothing but its memory.
+func (s *vecSum) emptied() vecSum {
+	return vecSum{cands: s.candBuf[:0], candBuf: s.candBuf[:0], found: s.found[:0], sim: s.sim, run: s.run}
+}
+
 // scanVecSums finds the runs from pc on that may be vector sums, the longest where they overlap.
 func (c *Compiler) scanVecSums(pc int) {
 	vs := &c.vecSum
 	body := c.wasmFunctionBody
 	if end, loads := vsRunLoads(body, pc); loads < 4 {
-		vs.scanned, vs.cands = max(end, pc+1), vs.cands[:0]
+		vs.scanned, vs.cands = max(end, pc+1), vs.candBuf[:0]
 		return
 	}
 	if vs.sim == nil {
 		vs.sim = newVsSim()
 	}
 	s := vs.sim.reset()
-	var cands []vsCand
+	cands := vs.found[:0]
+	defer func() { vs.found = cands }()
 	at := pc
 	for ops := 0; at < len(body) && ops < vecSumMaxOps; ops++ {
 		next, ok := s.step(body, at)
@@ -495,12 +556,13 @@ func (c *Compiler) scanVecSums(pc int) {
 		}
 		return cmp.Compare(y.end, x.end)
 	})
-	vs.cands = vs.cands[:0]
+	vs.cands = vs.candBuf[:0]
 	for _, cd := range cands {
 		if n := len(vs.cands); n == 0 || cd.start >= vs.cands[n-1].end {
 			vs.cands = append(vs.cands, cd)
 		}
 	}
+	vs.candBuf = vs.cands[:0]
 }
 
 // vsRunLoads returns where the run of instructions vsSim.step takes from pc ends, and how many i32.load
@@ -599,7 +661,12 @@ func (c *Compiler) lowerVecSums() {
 func (c *Compiler) startVecSum(s *vsSim, p *vsPlan, end int) {
 	builder := c.ssaBuilder
 	ins := func() *ssa.Instruction { return builder.AllocateInstruction() }
-	scalars := map[int32]ssa.Value{}
+	if s.scalars == nil {
+		s.scalars, s.vecs = map[int32]ssa.Value{}, map[[4]int32]ssa.Value{}
+	}
+	clear(s.scalars)
+	clear(s.vecs)
+	scalars := s.scalars
 	streamOf := func(id int32) (*vsStream, uint32) {
 		n := s.nodes[id]
 		base, c := s.vsAddr(n.a)
@@ -684,7 +751,7 @@ func (c *Compiler) startVecSum(s *vsSim, p *vsPlan, end int) {
 	builder.SetCurrentBlock(fast)
 	builder.Seal(fast)
 	c.initializeCurrentBlockKnownBounds()
-	vecs := map[[4]int32]ssa.Value{}
+	vecs := s.vecs
 	var vec func(l [4]int32) ssa.Value
 	vec = func(l [4]int32) ssa.Value {
 		if v, ok := vecs[l]; ok {
@@ -781,4 +848,14 @@ func (c *Compiler) joinVecSum() {
 	builder.Seal(join)
 	c.initializeCurrentBlockKnownBounds()
 	state.push(join.Param(0))
+}
+
+// zeroed returns s, or a slice in its place, of n zero values.
+func zeroed[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	s = s[:n]
+	clear(s)
+	return s
 }

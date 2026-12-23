@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/samyfodil/wazy/api"
 	"github.com/samyfodil/wazy/experimental"
@@ -2655,10 +2656,46 @@ var vecSplatValueTypes = [...]ValueType{
 type stacks struct {
 	vs valueTypeStack
 	cs controlBlockStack
+	// br reads the function being validated, which is what it is used for on every If instruction.
+	br bytes.Reader
+	// declared is the module's declared function indexes, see declaredFunctionIndexes.
+	declared map[Index]struct{}
+	// entryChecks and callEffects are the module's builders, kept for their memory.
+	entryChecks entryCheckBuilder
+	callEffects callEffectsBuilder
 	// ls is the label slice that is reused for each br_table instruction.
 	ls []uint32
 	// initLocals tracks which non-nullable ref locals have been initialized.
 	initLocals map[uint32]struct{}
+}
+
+// zeroed returns n zero values in s's memory, if it has room.
+func zeroed[T any](s []T, n int) []T {
+	s = slices.Grow(s[:0], n)[:n]
+	clear(s)
+	return s
+}
+
+// validationStacks keeps stacks from one module's validation to the next.
+var validationStacks sync.Pool
+
+func acquireStacks() *stacks {
+	if s, ok := validationStacks.Get().(*stacks); ok {
+		return s
+	}
+	return &stacks{}
+}
+
+// releaseStacks returns s to validationStacks holding nothing of the module it validated.
+func releaseStacks(s *stacks) {
+	clear(s.cs.stack[:cap(s.cs.stack)])
+	s.cs.stack = s.cs.stack[:0]
+	s.vs.types = nil
+	s.initLocals = nil
+	s.br.Reset(nil)
+	s.callEffects.direct = nil
+	clear(s.declared)
+	validationStacks.Put(s)
 }
 
 func (sts *stacks) reset(functionType *FunctionType) {

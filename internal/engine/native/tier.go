@@ -478,7 +478,7 @@ func (cm *compiledModule) compileForTier(ctx context.Context, index wasm.Index, 
 	if nativeapi.PrintTiering {
 		fmt.Fprintf(os.Stderr, "tier: function %d: %d bytes\n", index, len(body))
 	}
-	c = tierCode{index: index, body: body, rels: slices.Clone(rels), srcInfos: slices.Clone(u.be.SourceOffsetInfo())}
+	c = tierCode{index: index, body: slices.Clone(body), rels: slices.Clone(rels), srcInfos: slices.Clone(u.be.SourceOffsetInfo())}
 	if nativeapi.PerfMapEnabled {
 		c.perf = nativeapi.PerfMap.Take()
 	}

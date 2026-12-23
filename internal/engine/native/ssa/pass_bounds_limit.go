@@ -87,7 +87,7 @@ func passLimitBoundsChecksOpt(b *builder) {
 		u.k++
 		s.users[c.user] = u
 	}
-	s.taken, s.live = resetCounts(s.taken, n), resetCounts(s.live, n)
+	s.taken, s.live = zeroed(s.taken, n), zeroed(s.live, n)
 	stack := s.stack[:0]
 	take := func(v Value) {
 		if s.taken[v.ID()] == 0 {
@@ -139,7 +139,7 @@ func passLimitBoundsChecksOpt(b *builder) {
 
 	// The web's values: where each is defined, and what takes them, which must be the parts, and the
 	// arguments of its parameters.
-	s.seen = resetCounts(s.seen, n)
+	s.seen = zeroed(s.seen, n)
 	for _, blk := range b.reversePostOrderedBasicBlocks {
 		for i, p := range blk.params.View() {
 			li, ok := s.limitOf[s.find(p.ID())]
@@ -300,14 +300,14 @@ func resetValues(values []Value, n int) []Value {
 	return values
 }
 
-// resetCounts returns counts, or a slice in its place, of n zeros.
-func resetCounts(counts []int32, n int) []int32 {
-	if cap(counts) < n {
-		return make([]int32, n)
+// zeroed returns s, or a slice in its place, of n zero values.
+func zeroed[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
 	}
-	counts = counts[:n]
-	clear(counts)
-	return counts
+	s = s[:n]
+	clear(s)
+	return s
 }
 
 // forArgs calls f with each value instr takes, aliases resolved.

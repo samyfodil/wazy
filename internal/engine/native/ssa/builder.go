@@ -134,6 +134,9 @@ type Builder interface {
 	// InsertUndefined inserts an undefined instruction at the current position.
 	InsertUndefined()
 
+	// AllocateVecProgram returns an empty VecProgram, the builder's until the next Init.
+	AllocateVecProgram() *VecProgram
+
 	// AddVecProgram records p for an OpcodeVecMap and returns its number; VecProgram returns it back.
 	// Programs last until the next Init.
 	AddVecProgram(p *VecProgram) int
@@ -287,15 +290,27 @@ type builder struct {
 	loopNestingForestRoots []BasicBlock
 
 	// The followings are used for optimization passes/deterministic compilation.
-	vecPrograms  []*VecProgram
-	licmLoops    []*basicBlock
-	licmDefs     []*basicBlock
-	licmClobbers []bool
-	instStack    []*Instruction
-	blkStack     []*basicBlock
-	blkStack2    []*basicBlock
-	// predIndex is passLayoutBlocks' index of long predecessor lists; see predInfoOf.
-	predIndex                 map[*basicBlock]map[*basicBlock]int
+	vecPrograms []*VecProgram
+	// vecProgramPool holds every program AllocateVecProgram made, the first vecProgramsUsed of them handed
+	// out since Init.
+	vecProgramPool  []*VecProgram
+	vecProgramsUsed int
+	licmLoops       []*basicBlock
+	licmDefs        []*basicBlock
+	licmClobbers    []bool
+	instStack       []*Instruction
+	blkStack        []*basicBlock
+	blkStack2       []*basicBlock
+	// predIndex is passLayoutBlocks' index of long predecessor lists; see predInfoOf. predIndexFree is
+	// the indexes of earlier functions, emptied, for predInfoOf to fill again.
+	predIndex     map[*basicBlock]map[*basicBlock]int
+	predIndexFree []map[*basicBlock]int
+	licm          licmScratch
+	widenOpens    []widenOpen
+	loopSame      []paramSame
+	loopTested    []Value
+	// vecResultTypes is where an OpcodeVecMap's result types are listed for InsertInstruction.
+	vecResultTypes            []Type
 	redundantParams           []redundantParam
 	dceParams                 []dceParam
 	dceLiveParams             []Value
@@ -386,6 +401,17 @@ func (b *builder) ReturnBlock() BasicBlock {
 }
 
 // Init implements Builder.Reset.
+// AllocateVecProgram implements Builder.AllocateVecProgram.
+func (b *builder) AllocateVecProgram() *VecProgram {
+	if b.vecProgramsUsed == len(b.vecProgramPool) {
+		b.vecProgramPool = append(b.vecProgramPool, &VecProgram{})
+	}
+	p := b.vecProgramPool[b.vecProgramsUsed]
+	b.vecProgramsUsed++
+	*p = VecProgram{Ops: p.Ops[:0], Reduces: p.Reduces[:0], strides: p.strides, last: p.last, regs: p.regs}
+	return p
+}
+
 // AddVecProgram implements Builder.AddVecProgram.
 func (b *builder) AddVecProgram(p *VecProgram) int {
 	b.vecPrograms = append(b.vecPrograms, p)
@@ -398,6 +424,7 @@ func (b *builder) VecProgram(n int) *VecProgram { return b.vecPrograms[n] }
 func (b *builder) Init(s *Signature) {
 	clear(b.vecPrograms)
 	b.vecPrograms = b.vecPrograms[:0]
+	b.vecProgramsUsed = 0
 	b.nextVariable = 0
 	b.imuls = 0
 	b.currentSignature = s

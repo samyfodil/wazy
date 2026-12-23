@@ -49,7 +49,8 @@ func vecSSAType(t wasm.ValueType) ssa.Type {
 // holding what its last iteration wrote, and a check that fails leaves the scalar loop to trap where it
 // would have.
 func (c *Compiler) lowerVecMap(p *vecPlan) bool {
-	prog, invSrc, streams, iotas := vecProgramOf(p)
+	prog, invSrc, streams, iotas := c.vecLow.programOf(p, c.ssaBuilder.AllocateVecProgram())
+	s := &c.vecLow
 	if _, ok := prog.Assign(false); !ok || prog.Ptrs > vecMaxPtrs || prog.Ptrs+len(prog.Reduces)-1 > vecMaxPtrs {
 		return false
 	}
@@ -344,7 +345,8 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 	// whose value nothing uses still traps. One the program reads through a stream must reach exactly the
 	// element the stream does, through its own address computation: two i32 addresses that differ only
 	// in a constant agree up to wrapping, which pin checks at run time.
-	streamOfLoad := make([]int, len(p.loads))
+	streamOfLoad := zeroed(s.streamOfLoad, len(p.loads))
+	s.streamOfLoad = streamOfLoad
 	for i := range p.loads {
 		streamOfLoad[i] = -1
 		if p.partner[i] == int8(i) && p.stride(p.loads[i].addr) != 0 {
@@ -416,7 +418,8 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 	// The loads every iteration makes of one element: the ones the program takes as invariants are loaded
 	// once, after the checks a moving load gets, and every other one must read its partner's element, or
 	// be in bounds when nothing uses it.
-	invLo := make([]ssa.Value, len(p.loads))
+	invLo := zeroed(s.invLo, len(p.loads))
+	s.invLo = invLo
 	for i := range invLo {
 		invLo[i] = ssa.ValueInvalid
 	}
@@ -586,11 +589,13 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 		return builder.AllocateInstruction().AsBitcast(v, vtyp).Insert(builder).Return()
 	}
 	// An iota starts each chunk where the elements before it left it, from iotaBase.
-	iotaBase := make([]ssa.Value, len(iotas))
+	iotaBase := zeroed(s.iotaBase, len(iotas))
+	s.iotaBase = iotaBase
 	for k, a := range iotas {
 		iotaBase[k] = aff(a)
 	}
-	invs := make([]ssa.Value, len(invSrc))
+	invs := zeroed(s.invs, len(invSrc))
+	s.invs = invs
 	for k, src := range invSrc {
 		switch src.kind {
 		case vecInvIotaBase:
@@ -634,7 +639,8 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 	}
 	progN := builder.AddVecProgram(prog)
 
-	ptrs := make([]ssa.Value, len(streams))
+	ptrs := zeroed(s.ptrs, len(streams))
+	s.ptrs = ptrs
 	for i := range streams {
 		ptrs[i] = bin(ssa.OpcodeIadd, memBase, streams[i].base)
 	}
@@ -643,7 +649,8 @@ func (c *Compiler) lowerVecMap(p *vecPlan) bool {
 	header, done := builder.AllocateBasicBlock(), builder.AllocateBasicBlock()
 	doneSoFar := header.AddParam(builder, ssa.TypeI64)
 	entryArgs := c.allocateVarLengthValues(2, i64(0))
-	accs := make([]ssa.Value, len(p.reduces))
+	accs := zeroed(s.accs, len(p.reduces))
+	s.accs = accs
 	for k, r := range p.reduces {
 		accs[k] = header.AddParam(builder, vecSSAType(p.slotType[r.slot]))
 		entryArgs = entryArgs.Append(builder.VarLengthPool(), l0[r.slot])
@@ -780,30 +787,29 @@ type vecInvSource struct {
 	bits uint64
 }
 
-// vecRoots returns the nodes whose values the program computes per element.
-func vecRoots(p *vecPlan) []uint8 {
-	if len(p.reduces) == 0 {
-		return []uint8{p.stores[0].node}
-	}
-	roots := make([]uint8, len(p.reduces))
-	for k, r := range p.reduces {
-		roots[k] = r.node
-	}
-	return roots
+// vecLowering is the memory lowerVecMap keeps from one loop to the next.
+type vecLowering struct {
+	invSrc                            []vecInvSource
+	iotas                             []vecAffine
+	iotaOps                           []uint8
+	opOf, streamOfLoad                []int
+	streams                           []vecStream
+	invLo, iotaBase, invs, ptrs, accs []ssa.Value
 }
 
 // vecProgramOf turns the element computation of p into a VecProgram, its invariants' sources, the streams
 // its pointers walk, the store's first, and the iotas it moves, each at the start of the loop and without
 // its constant: an iota that differs from another by a constant is that one plus the constant.
-func vecProgramOf(p *vecPlan) (*ssa.VecProgram, []vecInvSource, []vecStream, []vecAffine) {
-	streams := vecStreamsOf(p)
-	prog := &ssa.VecProgram{Elem: vecSSAType(p.elem), Spaced: p.spaced && !p.narrow, Ptrs: len(streams), Store: -1}
+// prog is the empty program to fill, and the slices returned are s's, good until it lowers another loop.
+func (s *vecLowering) programOf(p *vecPlan, prog *ssa.VecProgram) (*ssa.VecProgram, []vecInvSource, []vecStream, []vecAffine) {
+	streams := vecStreamsOf(p, s.streams[:0])
+	s.streams = streams
+	prog.Elem, prog.Spaced, prog.Ptrs, prog.Store = vecSSAType(p.elem), p.spaced && !p.narrow, len(streams), -1
 	if len(p.reduces) == 0 {
 		prog.Store = 0
 	}
-	var invSrc []vecInvSource
-	var iotas []vecAffine
-	var iotaOps []uint8
+	invSrc, iotas, iotaOps := s.invSrc[:0], s.iotas[:0], s.iotaOps[:0]
+	defer func() { s.invSrc, s.iotas, s.iotaOps = invSrc, iotas, iotaOps }()
 	addInv := func(src vecInvSource) uint8 {
 		for k, s := range invSrc {
 			if s == src {
@@ -813,7 +819,8 @@ func vecProgramOf(p *vecPlan) (*ssa.VecProgram, []vecInvSource, []vecStream, []v
 		invSrc = append(invSrc, src)
 		return uint8(len(invSrc) - 1)
 	}
-	opOf := make([]int, len(p.nodes))
+	opOf := zeroed(s.opOf, len(p.nodes))
+	s.opOf = opOf
 	for i := range opOf {
 		opOf[i] = -1
 	}
@@ -906,15 +913,10 @@ func vecProgramOf(p *vecPlan) (*ssa.VecProgram, []vecInvSource, []vecStream, []v
 		case vecOpSqrt:
 			op = ssa.VecOp{Kind: ssa.VecOpSqrt, A: emit(nd.a)}
 		case vecOpShl, vecOpShrU, vecOpShrS:
-			kind := map[uint8]uint8{vecOpShl: ssa.VecOpShl, vecOpShrU: ssa.VecOpShrU, vecOpShrS: ssa.VecOpShrS}[nd.op]
-			op = ssa.VecOp{Kind: kind, A: emit(nd.a), Arg: nd.arg}
+			op = ssa.VecOp{Kind: vecKinds[nd.op], A: emit(nd.a), Arg: nd.arg}
 		default:
 			a, b := emit(nd.a), emit(nd.b)
-			kind := map[uint8]uint8{
-				vecOpAdd: ssa.VecOpAdd, vecOpSub: ssa.VecOpSub, vecOpMul: ssa.VecOpMul, vecOpDiv: ssa.VecOpDiv,
-				vecOpBand: ssa.VecOpBand, vecOpBor: ssa.VecOpBor, vecOpBxor: ssa.VecOpBxor,
-				vecOpMinS: ssa.VecOpMinS, vecOpMinU: ssa.VecOpMinU, vecOpMaxS: ssa.VecOpMaxS, vecOpMaxU: ssa.VecOpMaxU,
-			}[nd.op]
+			kind := vecKinds[nd.op]
 			// An integer operation whose operands may trade places takes a moving load second, where a
 			// backend can read it from memory. A float one keeps its order, which decides which NaN it
 			// returns when both are.
@@ -930,7 +932,7 @@ func vecProgramOf(p *vecPlan) (*ssa.VecProgram, []vecInvSource, []vecStream, []v
 	}
 	for _, r := range p.reduces {
 		prog.Reduces = append(prog.Reduces, ssa.VecReduce{
-			Op:    map[uint8]uint8{vecOpAdd: ssa.VecOpAdd, vecOpBand: ssa.VecOpBand, vecOpBor: ssa.VecOpBor, vecOpBxor: ssa.VecOpBxor}[r.op],
+			Op:    vecKinds[r.op],
 			Root:  emit(r.node),
 			Widen: p.narrow && p.nodes[r.node].typ == wasm.ValueTypeI64,
 		})
@@ -942,15 +944,20 @@ func vecProgramOf(p *vecPlan) (*ssa.VecProgram, []vecInvSource, []vecStream, []v
 	for i, st := range streams {
 		if s := p.elemStride(st.acc.addr); s != p.elemSize {
 			if prog.Strides == nil {
-				prog.Strides = make([]uint32, len(streams))
-				for k := range prog.Strides {
-					prog.Strides[k] = p.elemSize
-				}
+				prog.SetStrides(len(streams), p.elemSize)
 			}
 			prog.Strides[i] = s
 		}
 	}
 	return prog, invSrc, streams, iotas
+}
+
+// vecKinds is the VecOp kind of each shift's and two-operand node's op, and of each reduction's.
+var vecKinds = [...]uint8{
+	vecOpAdd: ssa.VecOpAdd, vecOpSub: ssa.VecOpSub, vecOpMul: ssa.VecOpMul, vecOpDiv: ssa.VecOpDiv,
+	vecOpBand: ssa.VecOpBand, vecOpBor: ssa.VecOpBor, vecOpBxor: ssa.VecOpBxor,
+	vecOpShl: ssa.VecOpShl, vecOpShrU: ssa.VecOpShrU, vecOpShrS: ssa.VecOpShrS,
+	vecOpMinS: ssa.VecOpMinS, vecOpMinU: ssa.VecOpMinU, vecOpMaxS: ssa.VecOpMaxS, vecOpMaxU: ssa.VecOpMaxU,
 }
 
 // vecInvariant reports whether a node of op is an invariant of the program.
@@ -961,8 +968,8 @@ func vecInvariant(op uint8) bool {
 // vecStreamsOf returns the moving accesses of the element computation, the store's first: the loads its
 // value tree makes, one stream per distinct element walk. The other unrolled copies' accesses are these
 // shifted by whole elements, so the same streams cover them.
-func vecStreamsOf(p *vecPlan) []vecStream {
-	var streams []vecStream
+// They are appended to streams.
+func vecStreamsOf(p *vecPlan, streams []vecStream) []vecStream {
 	if len(p.reduces) == 0 {
 		streams = append(streams, vecStream{acc: p.stores[0], store: true})
 	}
@@ -981,8 +988,11 @@ func vecStreamsOf(p *vecPlan) []vecStream {
 			walk(nd.a)
 		}
 	}
-	for _, n := range vecRoots(p) {
-		walk(n)
+	if len(p.reduces) == 0 {
+		walk(p.stores[0].node)
+	}
+	for _, r := range p.reduces {
+		walk(r.node)
 	}
 	return streams
 }

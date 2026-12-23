@@ -172,6 +172,15 @@ func (m *Module) importFuncTypes() []Index {
 	return ret
 }
 
+// constExprType is the type evaluateConstExpr returns, or its error, without making a slice of the value.
+func constExprType(e *ConstantExpression, globalResolver func(globalIndex Index) (ValueType, uint64, uint64, error), funcRefResolver func(funcIndex Index) (Reference, error), env constExprEnv) (ValueType, error) {
+	if _, _, typ, ok, err := evaluateConstExprFast(e.Data, globalResolver, funcRefResolver, env); ok {
+		return typ, err
+	}
+	_, typ, err := evaluateConstExpr(e, globalResolver, funcRefResolver, env)
+	return typ, err
+}
+
 func evaluateConstExpr(e *ConstantExpression, globalResolver func(globalIndex Index) (ValueType, uint64, uint64, error), funcRefResolver func(funcIndex Index) (Reference, error), env constExprEnv) ([]uint64, ValueType, error) {
 	if lo, hi, typ, ok, err := evaluateConstExprFast(e.Data, globalResolver, funcRefResolver, env); ok {
 		if err != nil {

@@ -31,8 +31,13 @@ func (c *Compiler) isInlinableLeaf(fnIndex uint32) bool {
 	if int(i) >= len(c.m.CodeSection) || i >= nativeapi.MaxInlinedCallee {
 		return false
 	}
-	if len(c.leafKinds) != len(c.m.CodeSection) {
-		c.leafKinds = make([]byte, len(c.m.CodeSection))
+	if n := len(c.m.CodeSection); len(c.leafKinds) != n {
+		if cap(c.leafKinds) < n {
+			c.leafKinds = make([]byte, n)
+		} else {
+			c.leafKinds = c.leafKinds[:n]
+			clear(c.leafKinds)
+		}
 	}
 	if c.leafKinds[i] == leafUnknown {
 		c.leafKinds[i] = leafNo

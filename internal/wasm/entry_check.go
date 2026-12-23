@@ -64,18 +64,22 @@ type entryCheckBuilder struct {
 	// unbounded marks the local functions one call of which may run for as long
 	// as it likes without recursing: see markUnbounded.
 	unbounded []bool
+
+	// The memory solve and breakHubCycles keep from one module to the next.
+	hubSucc, succ, byWork            []int32
+	succStart, fill, hubStart        []uint32
+	uc                               []uint64
+	pos, rest, callers, calls, order []int32
+	components, hubComponents        tarjanScratch
 }
 
-// newEntryCheckBuilder returns a builder for m, whose function index space starts
-// with imports imported functions.
-func newEntryCheckBuilder(m *Module, imports uint32) *entryCheckBuilder {
-	b := &entryCheckBuilder{
-		imports:   imports,
-		size:      make([]uint32, len(m.FunctionSection)),
-		indirect:  make([]uint32, len(m.FunctionSection)),
-		unbounded: make([]bool, len(m.FunctionSection)),
-		foreign:   m.ForeignFuncRefs,
-	}
+// reset makes b a builder for m, whose function index space starts with imports
+// imported functions, and returns it.
+func (b *entryCheckBuilder) reset(m *Module, imports uint32) *entryCheckBuilder {
+	n := len(m.FunctionSection)
+	b.imports, b.foreign = imports, m.ForeignFuncRefs
+	b.size, b.indirect, b.unbounded = zeroed(b.size, n), zeroed(b.indirect, n), zeroed(b.unbounded, n)
+	b.edges = b.edges[:0]
 	for i := range b.size {
 		b.size[i] = uint32(len(m.CodeSection[i].Body))
 	}
@@ -135,14 +139,16 @@ func (b *entryCheckBuilder) solve(referenced map[Index]struct{}) (needs []bool, 
 	// order: the order the walk below meets them in decides which functions are checked, and a
 	// map has none, so taking the map's would compile one module differently from run to run.
 	hub := n
-	hubSucc := make([]int32, 0, len(referenced))
+	hubSucc := b.hubSucc[:0]
 	for idx := range referenced {
 		if idx >= b.imports && int(idx-b.imports) < n {
 			hubSucc = append(hubSucc, int32(idx-b.imports))
 		}
 	}
 	slices.Sort(hubSucc)
-	succStart := make([]uint32, n+2)
+	b.hubSucc = hubSucc
+	succStart := zeroed(b.succStart, n+2)
+	b.succStart = succStart
 	for i := 0; i < len(b.edges); i += 2 {
 		succStart[b.edges[i]+1]++
 	}
@@ -155,8 +161,10 @@ func (b *entryCheckBuilder) solve(referenced map[Index]struct{}) (needs []bool, 
 	for i := 0; i <= n; i++ {
 		succStart[i+1] += succStart[i]
 	}
-	succ := make([]int32, succStart[n+1])
-	fill := append([]uint32(nil), succStart[:n+1]...)
+	succ := zeroed(b.succ, int(succStart[n+1]))
+	b.succ = succ
+	fill := append(b.fill[:0], succStart[:n+1]...)
+	b.fill = fill
 	for i := 0; i < len(b.edges); i += 2 {
 		f := b.edges[i]
 		succ[fill[f]] = int32(b.edges[i+1])
@@ -172,10 +180,11 @@ func (b *entryCheckBuilder) solve(referenced map[Index]struct{}) (needs []bool, 
 
 	needs = make([]bool, n+1)
 	work = make([]uint32, n)
-	sccs := tarjan(n+1, succStart, succ)
+	sccs := b.components.run(n+1, succStart, succ)
 	// uc is each node's unchecked work: what running it costs up to the next
 	// check, counting a callee that is checked on entry as nothing.
-	uc := make([]uint64, n+1)
+	uc := zeroed(b.uc, n+1)
+	b.uc = uc
 	contribution := func(c int32) uint64 {
 		if needs[c] {
 			return 0
@@ -184,7 +193,8 @@ func (b *entryCheckBuilder) solve(referenced map[Index]struct{}) (needs []bool, 
 	}
 	// byWork holds what an indirect call can reach and is not checked, heaviest
 	// first, once that is known. Its head is the hub's work.
-	var byWork []int32
+	byWork := b.byWork[:0]
+	defer func() { b.byWork = byWork }()
 	check := func(c int32) {
 		if c == int32(hub) {
 			c = byWork[0]
@@ -260,8 +270,9 @@ func (b *entryCheckBuilder) solve(referenced map[Index]struct{}) (needs []bool, 
 // that call through it.
 func (b *entryCheckBuilder) breakHubCycles(scc []int32, succStart []uint32, succ []int32, needs []bool) []int32 {
 	hub := int32(len(b.size))
-	pos := make([]int32, hub) // a function's index in rest, plus one
-	var rest, callers []int32
+	pos := zeroed(b.pos, int(hub)) // a function's index in rest, plus one
+	b.pos = pos
+	rest, callers := b.rest[:0], b.callers[:0]
 	for _, v := range scc {
 		switch {
 		case v == hub:
@@ -273,8 +284,10 @@ func (b *entryCheckBuilder) breakHubCycles(scc []int32, succStart []uint32, succ
 			pos[v] = int32(len(rest))
 		}
 	}
-	start := make([]uint32, len(rest)+1)
-	var calls []int32
+	b.rest, b.callers = rest, callers
+	start := zeroed(b.hubStart, len(rest)+1)
+	b.hubStart = start
+	calls := b.calls[:0]
 	for i, v := range rest {
 		for _, c := range succ[succStart[v]:succStart[v+1]] {
 			if c != hub && pos[c] > 0 {
@@ -283,8 +296,9 @@ func (b *entryCheckBuilder) breakHubCycles(scc []int32, succStart []uint32, succ
 		}
 		start[i+1] = uint32(len(calls))
 	}
-	order := make([]int32, 0, len(scc))
-	for _, sub := range tarjan(len(rest), start, calls) {
+	b.calls = calls
+	order := b.order[:0]
+	for _, sub := range b.hubComponents.run(len(rest), start, calls) {
 		for _, i := range sub {
 			if len(sub) > 1 || slices.Contains(calls[start[i]:start[i+1]], i) {
 				needs[rest[i]] = true
@@ -292,7 +306,8 @@ func (b *entryCheckBuilder) breakHubCycles(scc []int32, succStart []uint32, succ
 			order = append(order, rest[i])
 		}
 	}
-	return append(append(order, hub), callers...)
+	b.order = append(append(order, hub), callers...)
+	return b.order
 }
 
 // bound computes the unchecked work of the local function v, checking its
@@ -326,20 +341,40 @@ func (b *entryCheckBuilder) bound(v int32, succStart []uint32, succ []int32, uc 
 // own stack rather than recursing, since a call chain can be as deep as a module
 // has functions.
 func tarjan(n int, start []uint32, succ []int32) [][]int32 {
+	var t tarjanScratch
+	return t.run(n, start, succ)
+}
+
+// tarjanScratch is the memory tarjan keeps from one graph to the next: what run returns is its, good until
+// the next run.
+type tarjanScratch struct {
+	index, low, stack, nodes []int32
+	onStack                  []bool
+	frames                   []tarjanFrame
+	sccs                     [][]int32
+}
+
+type tarjanFrame struct {
+	v    int32
+	next uint32
+}
+
+// run is tarjan.
+func (t *tarjanScratch) run(n int, start []uint32, succ []int32) [][]int32 {
 	const unvisited = -1
-	index := make([]int32, n)
-	low := make([]int32, n)
-	onStack := make([]bool, n)
+	index, low, onStack := zeroed(t.index, n), zeroed(t.low, n), zeroed(t.onStack, n)
+	t.index, t.low, t.onStack = index, low, onStack
 	for i := range index {
 		index[i] = unvisited
 	}
-	var stack []int32
-	var sccs [][]int32
-	type frame struct {
-		v    int32
-		next uint32
-	}
-	var frames []frame
+	stack := t.stack[:0]
+	clear(t.sccs)
+	sccs := t.sccs[:0]
+	// Every node is in one component: the components share one array, each capped at its end.
+	nodes := slices.Grow(t.nodes[:0], n)
+	frames := t.frames[:0]
+	defer func() { t.stack, t.sccs, t.nodes, t.frames = stack, sccs, nodes, frames }()
+	type frame = tarjanFrame
 	next := int32(0)
 	for root := 0; root < n; root++ {
 		if index[root] != unvisited {
@@ -373,17 +408,17 @@ func tarjan(n int, start []uint32, succ []int32) [][]int32 {
 				low[parent] = min(low[parent], low[v])
 			}
 			if low[v] == index[v] {
-				var scc []int32
+				at := len(nodes)
 				for {
 					w := stack[len(stack)-1]
 					stack = stack[:len(stack)-1]
 					onStack[w] = false
-					scc = append(scc, w)
+					nodes = append(nodes, w)
 					if w == v {
 						break
 					}
 				}
-				sccs = append(sccs, scc)
+				sccs = append(sccs, nodes[at:len(nodes):len(nodes)])
 			}
 		}
 	}

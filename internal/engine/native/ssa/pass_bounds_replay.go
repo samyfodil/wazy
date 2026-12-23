@@ -182,7 +182,10 @@ func (b *builder) replayFrom(blk *basicBlock, first, last *Instruction, c replay
 	} else {
 		blk.rootInstr = nil
 	}
-	rest.success, blk.success = blk.success, nil
+	// Copied, not handed over: each block keeps the capacity it grew, which the next function's block of
+	// the same ID starts with.
+	rest.success = append(rest.success[:0], blk.success...)
+	blk.success = blk.success[:0]
 	for _, succ := range rest.success {
 		for i := range succ.preds {
 			if succ.preds[i].blk == blk {

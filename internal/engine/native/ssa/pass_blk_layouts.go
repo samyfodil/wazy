@@ -57,7 +57,11 @@ func passLayoutBlocks(b *builder) {
 	}
 
 	var trampolines []*basicBlock
-	clear(b.predIndex)
+	for blk, idx := range b.predIndex {
+		clear(idx)
+		b.predIndexFree = append(b.predIndexFree, idx)
+		delete(b.predIndex, blk)
+	}
 
 	// Reset the order slice since we update on the fly by splitting critical edges.
 	b.reversePostOrderedBasicBlocks = b.reversePostOrderedBasicBlocks[:0]
@@ -571,7 +575,11 @@ func (b *builder) predInfoOf(succ, pred *basicBlock) *basicBlockPredecessorInfo 
 		if b.predIndex == nil {
 			b.predIndex = make(map[*basicBlock]map[*basicBlock]int)
 		}
-		idx = make(map[*basicBlock]int, len(succ.preds))
+		if n := len(b.predIndexFree); n > 0 {
+			idx, b.predIndexFree = b.predIndexFree[n-1], b.predIndexFree[:n-1]
+		} else {
+			idx = make(map[*basicBlock]int, len(succ.preds))
+		}
 		for i := len(succ.preds) - 1; i >= 0; i-- {
 			idx[succ.preds[i].blk] = i
 		}

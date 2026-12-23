@@ -321,21 +321,23 @@ func (e *engine) CompileModule(ctx context.Context, module *wasm.Module, listene
 
 // compileEntryPreambles returns the entry preamble of each of m's types, one after another, and where
 // each starts.
-func compileEntryPreambles(m *wasm.Module, machine backend.Machine, be backend.Compiler) (preambles []byte, offsets []int) {
+func (u *compileUnit) compileEntryPreambles(m *wasm.Module) (preambles []byte, offsets []int) {
 	if len(m.TypeSection) == 0 {
 		return nil, nil
 	}
 	offsets = make([]int, len(m.TypeSection))
+	buf := u.preambles[:0]
 	for i := range offsets {
-		typ := &m.TypeSection[i]
-		sig := frontend.SignatureForWasmFunctionType(typ)
-		be.Init()
-		offsets[i] = len(preambles)
-		preambles = append(preambles, machine.CompileEntryPreamble(&sig)...)
-		align := 15 & -len(preambles) // Align 16-bytes boundary.
-		preambles = append(preambles, make([]byte, align)...)
+		var sig ssa.Signature
+		sig, u.sigTypes = frontend.AppendSignature(u.sigTypes[:0], &m.TypeSection[i])
+		u.be.Init()
+		offsets[i] = len(buf)
+		buf = append(buf, u.machine.CompileEntryPreamble(&sig)...)
+		align := 15 & -len(buf) // Align 16-bytes boundary.
+		buf = append(buf, make([]byte, align)...)
 	}
-	return preambles, offsets
+	u.preambles = buf
+	return slices.Clone(buf), offsets
 }
 
 // preambleAlignment aligns where the entry preambles start in the segment they share with the
@@ -444,6 +446,60 @@ type compileUnit struct {
 	builder ssa.Builder
 	be      backend.Compiler
 	fe      *frontend.Compiler
+	// code, rels, srcs, eh and ehClauses are the arenas keepCode, keepRels, keepSrcs and keepEh append to.
+	code      []byte
+	rels      []backend.RelocationInfo
+	srcs      []backend.SourceOffsetInfo
+	eh        []nativeapi.EhEntry
+	ehClauses []nativeapi.EhClause
+	// preambles and sigTypes are compileEntryPreambles' scratch.
+	preambles []byte
+	sigTypes  []ssa.Type
+}
+
+// keepCode, keepRels and keepSrcs append a function's code, relocations and source offsets to the unit's
+// arenas, returning where they are there. The arenas are emptied when the unit is acquired, so what they
+// return holds until the unit compiles another module.
+func (u *compileUnit) keepCode(b []byte) []byte {
+	at := len(u.code)
+	u.code = append(u.code, b...)
+	return u.code[at:len(u.code):len(u.code)]
+}
+
+func (u *compileUnit) keepRels(r []backend.RelocationInfo) []backend.RelocationInfo {
+	at := len(u.rels)
+	u.rels = append(u.rels, r...)
+	return u.rels[at:len(u.rels):len(u.rels)]
+}
+
+// keepEh resolves the pending exception entries of the function be has just compiled, whose body is
+// bodyLen bytes, into the unit's arenas.
+func (u *compileUnit) keepEh(pending []frontend.EhPendingEntry, bodyLen int) []nativeapi.EhEntry {
+	if len(pending) == 0 {
+		return nil
+	}
+	at := len(u.eh)
+	u.eh, u.ehClauses = buildEhEntries(pending, u.be.CompiledBlockOffsets(), int64(bodyLen), u.eh, u.ehClauses)
+	if len(u.eh) == at {
+		return nil
+	}
+	return u.eh[at:len(u.eh):len(u.eh)]
+}
+
+// emptyArenas empties the unit's arenas, for another module.
+func (u *compileUnit) emptyArenas() {
+	u.code, u.rels, u.srcs = u.code[:0], u.rels[:0], u.srcs[:0]
+	clear(u.eh)
+	u.eh, u.ehClauses = u.eh[:0], u.ehClauses[:0]
+}
+
+func (u *compileUnit) keepSrcs(s []backend.SourceOffsetInfo) []backend.SourceOffsetInfo {
+	if len(s) == 0 {
+		return nil
+	}
+	at := len(u.srcs)
+	u.srcs = append(u.srcs, s...)
+	return u.srcs[at:len(u.srcs):len(u.srcs)]
 }
 
 // frontend returns the unit's frontend compiler, ready to lower m's functions.
@@ -469,6 +525,7 @@ var compileUnits sync.Pool
 func acquireCompileUnit() *compileUnit {
 	if u, ok := compileUnits.Get().(*compileUnit); ok {
 		u.be.InitModule()
+		u.emptyArenas()
 		return u
 	}
 	machine := newMachine()
@@ -503,7 +560,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 
 	unit := acquireCompileUnit()
 	defer releaseCompileUnit(unit)
-	machine, be := unit.machine, unit.be
+	machine := unit.machine
 
 	relocator, err := newEngineRelocator(machine, importedFns, localFns)
 	if err != nil {
@@ -512,7 +569,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 
 	needSourceInfo := module.DWARFLines != nil
 
-	preambles, preambleOffsets := compileEntryPreambles(module, machine, be)
+	preambles, preambleOffsets := unit.compileEntryPreambles(module)
 	cm.functionOffsets = make([]int, localFns)
 	cm.ehTables = make([][]nativeapi.EhEntry, localFns)
 	cm.functionFrameSizes = make([]int64, localFns)
@@ -565,29 +622,40 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 			fidx := wasm.Index(i + importedFns)
 			fctx := functionContext(ctx, module, i, fidx)
 			needListener := len(listeners) > i && listeners[i] != nil
-			body, relsPerFunc, ehEntries, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets, true, -1)
+			body, relsPerFunc, pendingEh, frameSize, err := e.compileLocalWasmFunction(fctx, module, wasm.Index(i), fe, ssaBuilder, be, needListener, &cm.offsets, true, -1)
 			if err != nil {
 				failureOnce.Do(func() { failure = fmt.Errorf("compile function %d/%d: %v", i, len(module.CodeSection)-1, err) })
 				failed.Store(true)
 				return
 			}
-			// The relocations and the source offsets belong to the backend, which reuses them for the next
-			// function; the body and the exception entries are the function's own already.
+			// The body, the relocations, the source offsets and the block layout exception entries are resolved
+			// against belong to the backend, which reuses them for the next function: what is kept of them goes
+			// to the unit's arenas, which are kept until the module is put together.
 			compiledFuncs[i] = compiledFunc{
-				fctx, body, slices.Clone(relsPerFunc), slices.Clone(be.SourceOffsetInfo()), ehEntries, frameSize,
+				fctx, unit.keepCode(body), unit.keepRels(relsPerFunc), unit.keepSrcs(be.SourceOffsetInfo()),
+				unit.keepEh(pendingEh, len(body)), frameSize,
 			}
 		}
 		if sharedTTM == nil {
-			cm.tryTableInfo = fe.TryTableMetadata()
+			cm.tryTableInfo = frontend.CopyTryTables(fe.TryTableMetadata())
 		}
 	}
 	var wg sync.WaitGroup
-	for range workers - 1 {
+	// The workers' units are released once the module is put together from their arenas.
+	units := make([]*compileUnit, workers-1)
+	defer func() {
+		for _, u := range units {
+			if u != nil {
+				releaseCompileUnit(u)
+			}
+		}
+	}()
+	for w := range workers - 1 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			u := acquireCompileUnit()
-			defer releaseCompileUnit(u)
+			units[w] = u
 			work(u)
 		}()
 	}
@@ -597,8 +665,15 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 		return nil, failure
 	}
 	if sharedTTM != nil {
-		cm.tryTableInfo = sharedTTM.Table()
+		cm.tryTableInfo = frontend.CopyTryTables(sharedTTM.Table())
 	}
+	var ehN, clauseN int
+	for i := range compiledFuncs {
+		for _, e := range compiledFuncs[i].ehEntries {
+			ehN, clauseN = ehN+1, clauseN+len(e.Clauses)
+		}
+	}
+	relocator.reserveEh(ehN, clauseN)
 	for i := range compiledFuncs {
 		fn := &compiledFuncs[i]
 		relocator.appendFunction(fn.fctx, module, cm, i, wasm.Index(i+importedFns), fn.body, fn.relsPerFunc, fn.offsPerFunc, fn.ehEntries, fn.frameSize)
@@ -680,6 +755,15 @@ type engineRelocator struct {
 	trampolineInterval          int
 	callTrampolineIslandSize    int
 	callTrampolineIslandOffsets []int // Holds the offsets of trampoline islands.
+	// eh and ehClauses are what cm.ehTables is carved from.
+	eh        []nativeapi.EhEntry
+	ehClauses []nativeapi.EhClause
+}
+
+// reserveEh makes room for entries exception entries with clauses catch clauses between them.
+func (r *engineRelocator) reserveEh(entries, clauses int) {
+	r.eh = slices.Grow(r.eh, entries)
+	r.ehClauses = slices.Grow(r.ehClauses, clauses)
 }
 
 func newEngineRelocator(
@@ -743,21 +827,21 @@ func (r *engineRelocator) appendFunction(
 	// rebase happens once cm.executable's base address is known (see
 	// mapCode, mirroring sourceMap.executableOffsets there).
 	if len(ehEntries) > 0 {
-		rebased := make([]nativeapi.EhEntry, len(ehEntries))
-		for i, e := range ehEntries {
-			clauses := make([]nativeapi.EhClause, len(e.Clauses))
-			for j, c := range e.Clauses {
+		first := len(r.eh)
+		for _, e := range ehEntries {
+			at := len(r.ehClauses)
+			for _, c := range e.Clauses {
 				c.LandingPad += uintptr(r.totalSize)
-				clauses[j] = c
+				r.ehClauses = append(r.ehClauses, c)
 			}
-			rebased[i] = nativeapi.EhEntry{
+			r.eh = append(r.eh, nativeapi.EhEntry{
 				StartOffset: e.StartOffset + uintptr(r.totalSize),
 				EndOffset:   e.EndOffset + uintptr(r.totalSize),
-				Clauses:     clauses,
+				Clauses:     r.ehClauses[at:len(r.ehClauses):len(r.ehClauses)],
 				TryTableID:  e.TryTableID,
-			}
+			})
 		}
-		cm.ehTables[fnum] = rebased
+		cm.ehTables[fnum] = r.eh[first:len(r.eh):len(r.eh)]
 	}
 	cm.functionFrameSizes[fnum] = frameSize
 
@@ -824,7 +908,8 @@ func (e *engine) compileLocalWasmFunction(
 	offsets *nativeapi.ModuleContextOffsetData,
 	onePass bool,
 	osrLoop int,
-) (body []byte, rels []backend.RelocationInfo, ehEntries []nativeapi.EhEntry, frameSize int64, err error) {
+) (body []byte, rels []backend.RelocationInfo, pendingEh []frontend.EhPendingEntry, frameSize int64, err error) {
+	// body and rels are be's, good until it compiles the next function.
 	if onePass && tiers(module) && !needListener && localFunctionIndex >= nativeapi.FastCompileFirst && localFunctionIndex < nativeapi.FastCompileEnd {
 		if op, ok := be.(fastCompiler); ok {
 			if _, rels, ok := op.CompileFast(ctx, module, localFunctionIndex, offsets); ok {
@@ -832,7 +917,7 @@ func (e *engine) compileLocalWasmFunction(
 				if nativeapi.PrintTiering {
 					fmt.Fprintf(os.Stderr, "onepass take %d %d\n", localFunctionIndex, len(module.CodeSection[localFunctionIndex].Body))
 				}
-				return be.TakeBuf(), rels, nil, be.FrameSize(), nil
+				return be.Buf(), rels, nil, be.FrameSize(), nil
 			}
 			onePassDeclined.Add(1)
 			if nativeapi.PrintTiering {
@@ -887,19 +972,9 @@ func (e *engine) compileLocalWasmFunction(
 		return nil, nil, nil, 0, fmt.Errorf("ssa->machine code: %v", err)
 	}
 
-	// Resolve this function's pending exception side-table entries (offsets
-	// of try_table body ranges and catch-clause landing pads) now, while
-	// the backend's post-compile block-offset bookkeeping for this specific
-	// function is still valid (i.e. before the next be.Init()/Reset()).
-	if pending := fe.PendingEhEntries(); len(pending) > 0 {
-		ehEntries = buildEhEntries(pending, be.CompiledBlockOffsets(), int64(len(original)))
-	}
 	frameSize = be.FrameSize()
 
-	// Take ownership of the backend's buffer (== original) instead of cloning it:
-	// the caller keeps it in relocator.bodies until it is copied into the mmap'd
-	// executable, and be allocates a fresh buffer for the next function.
-	return be.TakeBuf(), rels, ehEntries, frameSize, nil
+	return original, rels, fe.PendingEhEntries(), frameSize, nil
 }
 
 // rebaseEhTables adds the executable's base address to every offset in
@@ -929,22 +1004,16 @@ func rebaseEhTables(cm *compiledModule) {
 // into nativeapi.EhEntry values with function-body-relative offsets, using
 // the post-compile block layout (backend.Compiler.CompiledBlockOffsets, in
 // final code-layout order) and the function's total compiled body length.
-func buildEhEntries(pending []frontend.EhPendingEntry, blockOffsets []backend.CompiledBlockOffset, bodyLen int64) []nativeapi.EhEntry {
-	if len(pending) == 0 {
-		return nil
-	}
-
-	offsetOf := make(map[ssa.BasicBlockID]int64, len(blockOffsets))
-	for _, bo := range blockOffsets {
-		offsetOf[bo.BlockID] = bo.Offset
-	}
-
-	var out []nativeapi.EhEntry
+// The entries are appended to out and their clauses to slab, and both are
+// returned.
+func buildEhEntries(pending []frontend.EhPendingEntry, blockOffsets []backend.CompiledBlockOffset, bodyLen int64,
+	out []nativeapi.EhEntry, slab []nativeapi.EhClause,
+) ([]nativeapi.EhEntry, []nativeapi.EhClause) {
 	for _, p := range pending {
-		clauses := make([]nativeapi.EhClause, len(p.Clauses))
+		at := len(slab)
 		unreachableEntry := false
-		for i, pc := range p.Clauses {
-			off, ok := offsetOf[pc.HandlerBlkID]
+		for _, pc := range p.Clauses {
+			off, ok := compiledBlockOffset(blockOffsets, pc.HandlerBlkID)
 			if !ok {
 				// The handler block was eliminated as dead code: this
 				// try_table (and hence its whole body) is unreachable, so
@@ -952,11 +1021,13 @@ func buildEhEntries(pending []frontend.EhPendingEntry, blockOffsets []backend.Co
 				unreachableEntry = true
 				break
 			}
-			clauses[i] = nativeapi.EhClause{Kind: pc.Kind, TagIndex: pc.TagIndex, LandingPad: uintptr(off)}
+			slab = append(slab, nativeapi.EhClause{Kind: pc.Kind, TagIndex: pc.TagIndex, LandingPad: uintptr(off)})
 		}
 		if unreachableEntry {
+			slab = slab[:at]
 			continue
 		}
+		clauses := slab[at:len(slab):len(slab)]
 
 		// Walk the ordered block layout once, coalescing contiguous runs of
 		// blocks whose ID falls in [BodyBlkIDStart, BodyBlkIDEnd) into
@@ -988,7 +1059,18 @@ func buildEhEntries(pending []frontend.EhPendingEntry, blockOffsets []backend.Co
 		}
 		flush(bodyLen)
 	}
-	return out
+	return out, slab
+}
+
+// compiledBlockOffset is where the block id starts in the compiled body, if the body has it. A linear
+// search costs no more than the walk of the layout buildEhEntries makes for every entry anyway.
+func compiledBlockOffset(blockOffsets []backend.CompiledBlockOffset, id ssa.BasicBlockID) (int64, bool) {
+	for _, bo := range blockOffsets {
+		if bo.BlockID == id {
+			return bo.Offset, true
+		}
+	}
+	return 0, false
 }
 
 func (e *engine) compileHostModule(ctx context.Context, module *wasm.Module, listeners []api.FunctionListener) (*compiledModule, error) {
