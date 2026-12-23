@@ -17,6 +17,20 @@ import (
 // ClampedDivHook, when set, is told of each clamped division the frontend lowers.
 var ClampedDivHook func(lo, hi int64)
 
+// clampScratch is the memory clampAfterDiv keeps from one division to the next; the locals it returns
+// are its, good until the next call.
+type clampScratch struct {
+	vals   []clampVal
+	stack  []int
+	set    []clampLocal
+	locals []uint32
+}
+
+type clampLocal struct {
+	k uint32
+	v int
+}
+
 // clampVal is a value the code after the division computes: q clamped to [lo, hi], a constant k, or the
 // comparison op of the values x and y.
 type clampVal struct {
@@ -38,9 +52,29 @@ const (
 // set, and whether they leave it on the stack too.
 func (c *Compiler) clampAfterDiv(pc int) (lo, hi int64, end int, locals []uint32, pushes, ok bool) {
 	body := c.wasmFunctionBody
-	vals := []clampVal{{kind: cvQuotient, lo: math.MinInt32, hi: math.MaxInt32}}
-	stack := []int{0}
-	set := map[uint32]int{}
+	s := &c.clamp
+	vals := append(s.vals[:0], clampVal{kind: cvQuotient, lo: math.MinInt32, hi: math.MaxInt32})
+	stack := append(s.stack[:0], 0)
+	// set holds the value each local the code sets is left with, in the order the code first sets them.
+	set := s.set[:0]
+	defer func() { s.vals, s.stack, s.set = vals, stack, set }()
+	get := func(k uint32) (int, bool) {
+		for _, l := range set {
+			if l.k == k {
+				return l.v, true
+			}
+		}
+		return 0, false
+	}
+	put := func(k uint32, v int) {
+		for i := range set {
+			if set[i].k == k {
+				set[i].v = v
+				return
+			}
+		}
+		set = append(set, clampLocal{k: k, v: v})
+	}
 	same := func(a, b int) bool {
 		va, vb := vals[a], vals[b]
 		switch {
@@ -90,7 +124,7 @@ func (c *Compiler) clampAfterDiv(pc int) (lo, hi int64, end int, locals []uint32
 			next += int(n)
 			switch op {
 			case wasm.OpcodeLocalGet:
-				v, mine := set[k]
+				v, mine := get(k)
 				if !mine {
 					return
 				}
@@ -99,13 +133,13 @@ func (c *Compiler) clampAfterDiv(pc int) (lo, hi int64, end int, locals []uint32
 				if len(stack) == 0 {
 					return
 				}
-				set[k] = stack[len(stack)-1]
+				put(k, stack[len(stack)-1])
 				stack = stack[:len(stack)-1]
 			default:
 				if len(stack) == 0 {
 					return
 				}
-				set[k] = stack[len(stack)-1]
+				put(k, stack[len(stack)-1])
 			}
 		case wasm.OpcodeI32Const:
 			k, n, err := leb128.LoadInt32(body[at+1:])
@@ -154,8 +188,8 @@ func (c *Compiler) clampAfterDiv(pc int) (lo, hi int64, end int, locals []uint32
 		case 1:
 			v = stack[0]
 		case 0:
-			for _, w := range set {
-				v = w
+			for _, l := range set {
+				v = l.v
 			}
 		}
 		if v < 0 {
@@ -166,15 +200,16 @@ func (c *Compiler) clampAfterDiv(pc int) (lo, hi int64, end int, locals []uint32
 			continue
 		}
 		all := true
-		for _, w := range set {
-			all = all && same(w, v)
+		for _, l := range set {
+			all = all && same(l.v, v)
 		}
 		if all {
 			lo, hi, end, pushes, ok = top.lo, top.hi, at, len(stack) == 1, true
-			locals = locals[:0]
-			for k := range set {
-				locals = append(locals, k)
+			locals = s.locals[:0]
+			for _, l := range set {
+				locals = append(locals, l.k)
 			}
+			s.locals = locals
 		}
 	}
 	return

@@ -69,6 +69,10 @@ type (
 		currentLabelPos *labelPosition
 		// orderedSSABlockLabelPos is the ordered list of labelPosition in the generated code for each ssa.BasicBlock.
 		orderedSSABlockLabelPos []*labelPosition
+		// blockOffsets is what CompiledBlockOffsets returns.
+		blockOffsets []backend.CompiledBlockOffset
+		// entryABI is the ABI of the entry preamble being compiled.
+		entryABI backend.FunctionABI
 		// returnLabelPos is the labelPosition for the return block.
 		returnLabelPos labelPosition
 		// perBlockHead and perBlockEnd are the head and tail of the instruction list per currently-compiled ssa.BasicBlock.
@@ -3107,10 +3111,11 @@ func (m *machine) canSkipStackBoundsCheck() bool {
 
 // CompiledBlockOffsets implements backend.Machine.
 func (m *machine) CompiledBlockOffsets() []backend.CompiledBlockOffset {
-	ret := make([]backend.CompiledBlockOffset, len(m.orderedSSABlockLabelPos))
-	for i, pos := range m.orderedSSABlockLabelPos {
-		ret[i] = backend.CompiledBlockOffset{BlockID: pos.sb.ID(), Offset: pos.binaryOffset}
+	ret := m.blockOffsets[:0]
+	for _, pos := range m.orderedSSABlockLabelPos {
+		ret = append(ret, backend.CompiledBlockOffset{BlockID: pos.sb.ID(), Offset: pos.binaryOffset})
 	}
+	m.blockOffsets = ret
 	return ret
 }
 

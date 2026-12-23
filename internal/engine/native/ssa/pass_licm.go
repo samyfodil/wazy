@@ -42,13 +42,20 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 	}
 	defBlk := b.licmDefBlk()
 	clobbers := b.licmContextClobbers(loopOf)
-	floatConsts, intConsts := make(map[*basicBlock]int), make(map[*basicBlock]int)
-	extends := extendsBefore{b: b, at: make(map[extendKey]*Instruction), scanned: make(map[*basicBlock]bool)}
+	s := &b.licm
+	n := int(b.BlockIDMax())
+	s.floatConsts, s.intConsts, s.loopBlocks = zeroed(s.floatConsts, n), zeroed(s.intConsts, n), zeroed(s.loopBlocks, n)
+	floatConsts, intConsts, loopBlocks := s.floatConsts, s.intConsts, s.loopBlocks
+	if s.extendsAt == nil {
+		s.extendsAt = make(map[extendKey]*Instruction)
+	}
+	clear(s.extendsAt)
+	s.scanned = zeroed(s.scanned, n)
+	extends := extendsBefore{b: b, at: s.extendsAt, scanned: s.scanned}
 	// How many blocks each loop has, its inner loops' outside them.
-	loopBlocks := make(map[*basicBlock]int)
 	for _, blk := range b.reversePostOrderedBasicBlocks {
 		if h := loopOf[blk.id]; h != nil && !blk.invalid {
-			loopBlocks[h]++
+			loopBlocks[h.id]++
 		}
 	}
 
@@ -75,7 +82,7 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 				target = b.floatConstTarget(loopOf[blk.id], floatConsts)
 			}
 			if cur.opcode == OpcodeIconst && hoistIntConsts && multiInstructionConst(cur) &&
-				(constInstructions(cur) > 2 && !manyBackEdges(loopOf[blk.id]) || loopBlocks[loopOf[blk.id]] <= smallLoopBlocks || b.everyIteration(blk, loopOf[blk.id])) {
+				(constInstructions(cur) > 2 && !manyBackEdges(loopOf[blk.id]) || loopBlocks[loopOf[blk.id].id] <= smallLoopBlocks || b.everyIteration(blk, loopOf[blk.id])) {
 				// One register serves every use of a value: a copy already before the loop takes the rest.
 				if pre := b.dominators[loopOf[blk.id].id]; pre != nil {
 					if same := pre.pinnedConstLike(cur); same != nil {
@@ -89,13 +96,13 @@ func passLoopInvariantCodeMotionOpt(b *builder) {
 				target = b.intConstTarget(loopOf[blk.id], intConsts)
 			}
 			if target != nil && cur.opcode == OpcodeIsub && b.isConstValue(cur.v2) &&
-				sometimes[loopOf[blk.id]] >= 2 && !b.everyIteration(blk, loopOf[blk.id]) {
+				sometimes[loopOf[blk.id].id] >= 2 && !b.everyIteration(blk, loopOf[blk.id]) {
 				// A bounds check's limit costs an instruction where it is, and a register across the
 				// whole loop before it. Where a large loop's cases each take limits of their own, those
 				// registers are what it spills: their limits stay where they are taken.
 				target = nil
 			}
-			if target != nil && cur.displacedBase && loopBlocks[loopOf[blk.id]] > smallLoopBlocks && !b.everyIteration(blk, loopOf[blk.id]) {
+			if target != nil && cur.displacedBase && loopBlocks[loopOf[blk.id].id] > smallLoopBlocks && !b.everyIteration(blk, loopOf[blk.id]) {
 				// So does a base far into a memory that only some of a large loop's cases take: one add
 				// where it is used, where before the loop it holds a register or a slot across the loop.
 				target = nil
@@ -470,7 +477,7 @@ func (b *builder) limitLike(blk *basicBlock, sub *Instruction) *Instruction {
 type extendsBefore struct {
 	b       *builder
 	at      map[extendKey]*Instruction
-	scanned map[*basicBlock]bool
+	scanned []bool // by block ID
 }
 
 type extendKey struct {
@@ -491,8 +498,8 @@ func (e *extendsBefore) like(blk *basicBlock, instr *Instruction) *Instruction {
 	if !isExtend(instr.opcode) {
 		return nil
 	}
-	if !e.scanned[blk] {
-		e.scanned[blk] = true
+	if !e.scanned[blk.id] {
+		e.scanned[blk.id] = true
 		for cur := blk.rootInstr; cur != nil; cur = cur.next {
 			if isExtend(cur.opcode) {
 				k := extendKey{blk.id, cur.opcode, e.b.resolveAlias(cur.v).ID(), cur.u1, cur.typ}
@@ -526,12 +533,12 @@ func (blk *basicBlock) contextLoadLike(instr *Instruction) *Instruction {
 // loop nest measured worse than one live across its own loop, and it stays put once maxHoistedFloatConsts
 // went before it: a loop using more constants than there are registers keeps few of them in one, and
 // loads the rest before the loop for nothing. hoisted counts them by header.
-func (b *builder) floatConstTarget(header *basicBlock, hoisted map[*basicBlock]int) *basicBlock {
+func (b *builder) floatConstTarget(header *basicBlock, hoisted []int32) *basicBlock {
 	preheader := b.dominators[header.id]
-	if preheader == nil || preheader == header || preheader.invalid || hoisted[header] == maxHoistedFloatConsts {
+	if preheader == nil || preheader == header || preheader.invalid || int(hoisted[header.id]) == maxHoistedFloatConsts {
 		return nil
 	}
-	hoisted[header]++
+	hoisted[header.id]++
 	return preheader
 }
 
@@ -550,18 +557,18 @@ const maxHoistedIntConsts = 16
 // sometimesLimits counts, for each loop of more than smallLoopBlocks blocks, the distinct bounds-check
 // limits, a loop-invariant length less a constant, taken in its blocks that do not run on every iteration.
 // A memory's length is reloaded in each block, so loads of the same field count as one length.
-func (b *builder) sometimesLimits(loopOf []*basicBlock, loopBlocks map[*basicBlock]int, defBlk []*basicBlock, clobbers []bool) map[*basicBlock]int {
-	type limit struct {
-		header *basicBlock
-		v      Value
-		field  uint64
-		k      uint64
+func (b *builder) sometimesLimits(loopOf []*basicBlock, loopBlocks []int32, defBlk []*basicBlock, clobbers []bool) []int32 {
+	s := &b.licm
+	if s.limitsSeen == nil {
+		s.limitsSeen = make(map[licmLimit]struct{})
 	}
-	seen := make(map[limit]struct{})
-	counts := make(map[*basicBlock]int)
+	clear(s.limitsSeen)
+	seen := s.limitsSeen
+	s.sometimes = zeroed(s.sometimes, int(b.BlockIDMax()))
+	counts := s.sometimes
 	for _, blk := range b.reversePostOrderedBasicBlocks {
 		h := loopOf[blk.id]
-		if blk.invalid || h == nil || loopBlocks[h] <= smallLoopBlocks || b.everyIteration(blk, h) {
+		if blk.invalid || h == nil || loopBlocks[h.id] <= smallLoopBlocks || b.everyIteration(blk, h) {
 			continue
 		}
 		for cur := blk.rootInstr; cur != nil; cur = cur.next {
@@ -572,7 +579,7 @@ func (b *builder) sometimesLimits(loopOf []*basicBlock, loopBlocks map[*basicBlo
 			if k == nil || k.opcode != OpcodeIconst {
 				continue
 			}
-			l := limit{header: h, k: k.ConstantVal()}
+			l := licmLimit{header: h, k: k.ConstantVal()}
 			v := b.resolveAlias(cur.v)
 			if ld := b.InstructionOfValue(v); ld != nil && ld.contextLoad {
 				if clobbers[h.id] {
@@ -586,23 +593,40 @@ func (b *builder) sometimesLimits(loopOf []*basicBlock, loopBlocks map[*basicBlo
 			}
 			if _, ok := seen[l]; !ok {
 				seen[l] = struct{}{}
-				counts[h]++
+				counts[h.id]++
 			}
 		}
 	}
 	return counts
 }
 
+// licmLimit is a bounds-check limit sometimesLimits counts: see there.
+type licmLimit struct {
+	header *basicBlock
+	v      Value
+	field  uint64
+	k      uint64
+}
+
+// licmScratch is what passLoopInvariantCodeMotionOpt keeps from one function to the next, so that it only
+// allocates to grow. The slices are by block ID.
+type licmScratch struct {
+	floatConsts, intConsts, loopBlocks, sometimes []int32
+	scanned                                       []bool
+	extendsAt                                     map[extendKey]*Instruction
+	limitsSeen                                    map[licmLimit]struct{}
+}
+
 // smallLoopBlocks is the most blocks a loop has whose integer constants all go before it.
 const smallLoopBlocks = 16
 
 // intConstTarget is floatConstTarget for an integer constant.
-func (b *builder) intConstTarget(header *basicBlock, hoisted map[*basicBlock]int) *basicBlock {
+func (b *builder) intConstTarget(header *basicBlock, hoisted []int32) *basicBlock {
 	preheader := b.dominators[header.id]
-	if preheader == nil || preheader == header || preheader.invalid || hoisted[header] == maxHoistedIntConsts {
+	if preheader == nil || preheader == header || preheader.invalid || int(hoisted[header.id]) == maxHoistedIntConsts {
 		return nil
 	}
-	hoisted[header]++
+	hoisted[header.id]++
 	return preheader
 }
 

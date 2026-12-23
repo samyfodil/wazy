@@ -23,6 +23,7 @@ type LoopCounter struct {
 	// same lists the parameters of the loop's blocks that every edge into their block passes one
 	// value, with that value: building SSA leaves them for the locals a body's branches set alike, until
 	// a pass takes them out, so the counter may reach its tests and the back edge through them. See see.
+	// It is the builder's scratch, good until the next FindLoopCounter.
 	same []paramSame
 }
 
@@ -113,7 +114,8 @@ func (b *builder) FindLoopCounter(header, preheader BasicBlock) (lc LoopCounter,
 	default:
 		return
 	}
-	var same []paramSame
+	same := b.loopSame[:0]
+	defer func() { b.loopSame = same }()
 	if body, ok := b.reachers(h, from, nil, b.loopBodyScratch[:0]); ok {
 		for _, blk := range body {
 			if blk == h {
@@ -132,8 +134,8 @@ func (b *builder) FindLoopCounter(header, preheader BasicBlock) (lc LoopCounter,
 	if len(backArgs) != len(params) || len(entryArgs) != len(params) {
 		return
 	}
-	var testedAt [6]Value
-	tested := testedAt[:0]
+	tested := b.loopTested[:0]
+	defer func() { b.loopTested = tested }()
 	for _, t := range b.loopTests(h, back) {
 		v := see(b, t.cond)
 		tested = append(tested, v)

@@ -815,9 +815,11 @@ var (
 		if len(p.Reduces) == 0 {
 			return typeInvalid, nil
 		}
+		ts = b.vecResultTypes[:0]
 		for k := 1; k < len(p.Reduces); k++ {
 			ts = append(ts, p.ReduceType(k))
 		}
+		b.vecResultTypes = ts
 		return p.ReduceType(0), ts
 	}
 	returnTypesFnI32          = func(b *builder, instr *Instruction) (t1 Type, ts []Type) { return TypeI32, nil }

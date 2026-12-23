@@ -256,7 +256,7 @@ func (c *Compiler) lowerBody(entryBlk ssa.BasicBlock) {
 		followingBlock: c.ssaBuilder.ReturnBlock(),
 	})
 
-	c.vecSum = vecSum{cands: c.vecSum.cands[:0], sim: c.vecSum.sim, run: c.vecSum.run}
+	c.vecSum = c.vecSum.emptied()
 	c.boundsBlk = c.ssaBuilder.CurrentBlock()
 	for c.loweringState.pc < len(c.wasmFunctionBody) {
 		c.lowerVecSums()
@@ -3970,7 +3970,7 @@ func (c *Compiler) lowerCurrentOpcode() {
 		catchCount, catchNum, _ := leb128.LoadUint32(c.wasmFunctionBody[c.loweringState.pc:])
 		c.loweringState.pc += int(catchNum) - 1
 
-		var catchClauses []catchClause
+		catchAt := len(c.catchArena)
 		for i := uint32(0); i < catchCount; i++ {
 			c.loweringState.pc++
 			kind := c.wasmFunctionBody[c.loweringState.pc]
@@ -3987,16 +3987,21 @@ func (c *Compiler) lowerCurrentOpcode() {
 			c.loweringState.pc++
 			labelIdx, n, _ := leb128.LoadUint32(c.wasmFunctionBody[c.loweringState.pc:])
 			c.loweringState.pc += int(n) - 1
-			catchClauses = append(catchClauses, catchClause{kind: kind, tagIndex: tagIdx, labelIdx: labelIdx})
+			c.catchArena = append(c.catchArena, catchClause{kind: kind, tagIndex: tagIdx, labelIdx: labelIdx})
+		}
+		var catchClauses []catchClause
+		if len(c.catchArena) > catchAt {
+			catchClauses = c.catchArena[catchAt:len(c.catchArena):len(c.catchArena)]
 		}
 
 		// Register try_table metadata and get the try_table ID.
 		var clauseInstances []nativeapi.CatchClauseInstance
-		for _, cc := range catchClauses {
-			clauseInstances = append(clauseInstances, nativeapi.CatchClauseInstance{
-				Kind:     cc.kind,
-				TagIndex: cc.tagIndex,
-			})
+		if len(catchClauses) > 0 {
+			at := len(c.clauseSlab)
+			for _, cc := range catchClauses {
+				c.clauseSlab = append(c.clauseSlab, nativeapi.CatchClauseInstance{Kind: cc.kind, TagIndex: cc.tagIndex})
+			}
+			clauseInstances = c.clauseSlab[at:len(c.clauseSlab):len(c.clauseSlab)]
 		}
 		numLocals := len(c.wasmFunctionTyp.Params) + len(c.wasmFunctionLocalTypes)
 		// The operand floor is whatever is on the value stack below this
@@ -4028,12 +4033,13 @@ func (c *Compiler) lowerCurrentOpcode() {
 		var landingBlk ssa.BasicBlock
 		if len(catchClauses) > 0 {
 			landingBlk = builder.AllocateBasicBlock()
-			pendingClauses := make([]EhPendingClause, 0, len(catchClauses))
+			at := len(c.pendingClauseArena)
 			for _, cc := range catchClauses {
-				pendingClauses = append(pendingClauses, EhPendingClause{
+				c.pendingClauseArena = append(c.pendingClauseArena, EhPendingClause{
 					Kind: cc.kind, TagIndex: cc.tagIndex, HandlerBlkID: landingBlk.ID(),
 				})
 			}
+			pendingClauses := c.pendingClauseArena[at:len(c.pendingClauseArena):len(c.pendingClauseArena)]
 			bodyBlk = builder.AllocateBasicBlock()
 			pendingEhIdx = len(c.pendingEhEntries)
 			c.pendingEhEntries = append(c.pendingEhEntries, EhPendingEntry{
@@ -4868,7 +4874,7 @@ func (c *Compiler) tunePreemptCheck(ctrl *controlFrame) {
 		ctrl.preempt.ElidePreemptCheck()
 		return
 	}
-	if body <= stripMineMaxBody && builder.StripMine(ctrl.blk, ctrl.preheader, ctrl.checkBody, lc, preemptBudget/body, c.emitCheckModuleExitCodeCallTo) {
+	if body <= stripMineMaxBody && builder.StripMine(ctrl.blk, ctrl.preheader, ctrl.checkBody, lc, preemptBudget/body, c.exitCheckCall()) {
 		ctrl.preempt.ElidePreemptCheck()
 		if !c.checkOnEntry(ctrl, preemptBudget) {
 			panic("BUG: StripMine left no preheader to check in")
@@ -4900,7 +4906,7 @@ func (c *Compiler) tunePreemptCheck(ctrl *controlFrame) {
 func (c *Compiler) countdown(ctrl *controlFrame, body uint64) {
 	period := preemptBudget / body
 	if body > stripMineMaxBody || c.loweringState.loops > 0 ||
-		!c.ssaBuilder.Countdown(ctrl.blk, ctrl.preheader, ctrl.checkSlow, period, c.emitCheckModuleExitCodeCallTo) {
+		!c.ssaBuilder.Countdown(ctrl.blk, ctrl.preheader, ctrl.checkSlow, period, c.exitCheckCall()) {
 		return
 	}
 	ctrl.preempt.ElidePreemptCheck()
@@ -4928,7 +4934,7 @@ func (c *Compiler) checkOnEntry(ctrl *controlFrame, work uint64) bool {
 		c.tunedWork += work
 		return true
 	}
-	if !c.ssaBuilder.CheckOnEntry(ctrl.blk, ctrl.preheader, c.emitCheckModuleExitCodeCallTo) {
+	if !c.ssaBuilder.CheckOnEntry(ctrl.blk, ctrl.preheader, c.exitCheckCall()) {
 		return false
 	}
 	ctrl.checkedOnEntry = true
@@ -5069,6 +5075,15 @@ func (c *Compiler) markEnclosingLoopsNotSimple() {
 
 // emitCheckModuleExitCodeCallTo is emitCheckModuleExitCodeCall for a target that
 // takes args.
+// exitCheckCall returns emitCheckModuleExitCodeCallTo as a func, bound once: a method value made at each
+// call allocates.
+func (c *Compiler) exitCheckCall() func(ssa.BasicBlock, ssa.Values) {
+	if c.exitCheck == nil {
+		c.exitCheck = c.emitCheckModuleExitCodeCallTo
+	}
+	return c.exitCheck
+}
+
 func (c *Compiler) emitCheckModuleExitCodeCallTo(target ssa.BasicBlock, args ssa.Values) {
 	c.emitCheckModuleExitCodeTrampoline()
 	c.insertJumpToBlock(args, target)
@@ -6454,15 +6469,16 @@ func (c *Compiler) lowerCatchLanding(ctrl *controlFrame) {
 
 // lowerCatchHandler loads what clause cc delivers and branches to its label.
 func (c *Compiler) lowerCatchHandler(cc catchClause, state *loweringState) {
-	var brArgs []ssa.Value
+	brArgs := c.catchArgs[:0]
+	defer func() { c.catchArgs = brArgs }()
 	switch cc.kind {
 	case wasm.CatchKindCatch:
 		if tagType := c.resolveTagType(cc.tagIndex); tagType != nil {
-			brArgs = c.loadExceptionParams(tagType)
+			brArgs = c.loadExceptionParams(brArgs, tagType)
 		}
 	case wasm.CatchKindCatchRef:
 		if tagType := c.resolveTagType(cc.tagIndex); tagType != nil {
-			brArgs = c.loadExceptionParams(tagType)
+			brArgs = c.loadExceptionParams(brArgs, tagType)
 		}
 		brArgs = append(brArgs, c.loadExnRef())
 	case wasm.CatchKindCatchAllRef:
@@ -6505,9 +6521,9 @@ func exceptionValueSize(t ssa.Type) uint32 {
 // and then read each param from where the throw lowering stored it: a word
 // each, two for a v128. Float params were bitcast to integers at the throw site,
 // so we load as integer and bitcast back to the original type.
-func (c *Compiler) loadExceptionParams(tagType *wasm.FunctionType) []ssa.Value {
+func (c *Compiler) loadExceptionParams(values []ssa.Value, tagType *wasm.FunctionType) []ssa.Value {
 	if len(tagType.Params) == 0 {
-		return nil
+		return values
 	}
 	builder := c.ssaBuilder
 
@@ -6518,7 +6534,6 @@ func (c *Compiler) loadExceptionParams(tagType *wasm.FunctionType) []ssa.Value {
 			ssa.TypeI64,
 		).Insert(builder).Return()
 
-	var values []ssa.Value
 	var offset uint32
 	for _, vt := range tagType.Params {
 		ssaType := WasmTypeToSSAType(vt)

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/samyfodil/wazy/internal/engine/native/nativeapi"
@@ -20,8 +21,14 @@ type Compiler struct {
 	m      *wasm.Module
 	offset *nativeapi.ModuleContextOffsetData
 	// ssaBuilder is a ssa.Builder used by this frontend.
-	ssaBuilder         ssa.Builder
-	signatures         map[*wasm.FunctionType]*ssa.Signature
+	ssaBuilder ssa.Builder
+	signatures map[*wasm.FunctionType]*ssa.Signature
+	// sigs backs signatures' values, and sigTypes their parameters and results.
+	sigs     []ssa.Signature
+	sigTypes []ssa.Type
+	// exitCheck is emitCheckModuleExitCodeCallTo bound to this Compiler: see exitCheckCall.
+	exitCheck          func(ssa.BasicBlock, ssa.Values)
+	sink               selectSink
 	listenerSignatures map[*wasm.FunctionType][2]*ssa.Signature
 	memoryGrowSig      ssa.Signature
 	memoryWait32Sig    ssa.Signature
@@ -174,7 +181,11 @@ type Compiler struct {
 	vecSum vecSum
 	// vecPlanner plans each loop for lowerVecMap, and popcountSim reads each for popcountLoop. They
 	// keep their memory from one loop, and one function, to the next, as localTypesBuf does.
-	vecPlanner    vecPlanner
+	vecPlanner vecPlanner
+	vecLow     vecLowering
+	clamp      clampScratch
+	// catchArgs is lowerCatchHandler's.
+	catchArgs     []ssa.Value
 	popcountSim   *vsSim
 	localTypesBuf []wasm.ValueType
 	// lastStore is the last full-width store, while nothing that may write memory has run since in its
@@ -202,6 +213,14 @@ type Compiler struct {
 	// try_table-with-catch encountered during this function's lowering, in
 	// encounter order. See EhPendingEntry.
 	pendingEhEntries []EhPendingEntry
+	// catchArena and pendingClauseArena hold the function's try_tables' catch clauses, as the control
+	// frames and pendingEhEntries see them; clauseSlab holds the module's, as tryTableMetadata keeps them
+	// until CopyTryTables copies them out.
+	catchArena         []catchClause
+	pendingClauseArena []EhPendingClause
+	clauseSlab         []nativeapi.CatchClauseInstance
+	// localTTM is tryTableMetadata unless WithTryTableMetadata replaces it.
+	localTTM localTryTableMetadata
 
 	// Following are reused for the known safe bounds analysis.
 
@@ -259,7 +278,8 @@ func (c *Compiler) Reuse(m *wasm.Module, ssaBuilder ssa.Builder, offset *nativea
 	c.sharesDisplacedAddress = runtime.GOARCH == "arm64"
 	c.limitsDisplacedAccess = runtime.GOARCH == "amd64"
 	c.needSourceOffsetInfo = sourceInfo
-	c.tryTableMetadata = &localTryTableMetadata{}
+	c.localTTM.table, c.clauseSlab = c.localTTM.table[:0], c.clauseSlab[:0]
+	c.tryTableMetadata = &c.localTTM
 	c.declareSignatures(listenerOn)
 	c.declareModuleInvariants()
 	return c
@@ -269,6 +289,7 @@ func (c *Compiler) Reuse(m *wasm.Module, ssaBuilder ssa.Builder, offset *nativea
 // pooled c does not keep the module alive.
 func (c *Compiler) Release() {
 	*c = c.scratch()
+	clear(c.signatures)
 	c.vecPlanner.body, c.vecPlanner.types = nil, nil
 	c.br.Reset(nil)
 	frames := c.loweringState.controlFrames
@@ -286,18 +307,45 @@ func (c *Compiler) scratch() Compiler {
 		wideMulTerms:                      c.wideMulTerms[:0],
 		inlineLocals:                      c.inlineLocals[:0],
 		selfLocals:                        c.selfLocals,
-		vecSum:                            vecSum{cands: c.vecSum.cands[:0], sim: c.vecSum.sim, run: c.vecSum.run},
+		vecSum:                            c.vecSum.emptied(),
 		vecPlanner:                        c.vecPlanner,
+		vecLow:                            c.vecLow,
+		clamp:                             c.clamp,
+		catchArgs:                         c.catchArgs[:0],
 		popcountSim:                       c.popcountSim,
 		localTypesBuf:                     c.localTypesBuf[:0],
 		knownSafeBoundsAtTheEndOfBlocks:   c.knownSafeBoundsAtTheEndOfBlocks[:0],
 		varLengthKnownSafeBoundWithIDPool: c.varLengthKnownSafeBoundWithIDPool,
 		pendingEhEntries:                  c.pendingEhEntries[:0],
+		catchArena:                        c.catchArena[:0],
+		clauseSlab:                        c.clauseSlab[:0],
+		localTTM:                          localTryTableMetadata{table: c.localTTM.table[:0]},
+		pendingClauseArena:                c.pendingClauseArena[:0],
 		pointers:                          c.pointers[:0],
 		bounds:                            c.bounds[:0],
 		preds:                             c.preds[:0],
 		predSeen:                          c.predSeen,
 		predSeenEpoch:                     c.predSeenEpoch,
+		exitCheck:                         c.exitCheck,
+		sink:                              c.sink.emptied(),
+		wraps:                             c.wraps,
+		wrapGen:                           c.wrapGen,
+		displacedBases:                    c.displacedBases[:0],
+		leafKinds:                         c.leafKinds[:0],
+		signatures:                        c.signatures,
+		sigs:                              c.sigs[:0],
+		sigTypes:                          c.sigTypes[:0],
+		memoryShared:                      c.memoryShared[:0],
+		memoryMaxPages:                    c.memoryMaxPages[:0],
+		memoryIndex64:                     c.memoryIndex64[:0],
+		tableIndex64:                      c.tableIndex64[:0],
+		tableFixedLen:                     c.tableFixedLen[:0],
+		memoryMinSizeInBytes:              c.memoryMinSizeInBytes[:0],
+		globalVariables:                   c.globalVariables[:0],
+		globalVariablesTypes:              c.globalVariablesTypes[:0],
+		mutableGlobalVariablesIndexes:     c.mutableGlobalVariablesIndexes[:0],
+		memoryBaseVariables:               c.memoryBaseVariables[:0],
+		memoryLenVariables:                c.memoryLenVariables[:0],
 	}
 }
 
@@ -376,7 +424,31 @@ func (c *Compiler) WithTryTableMetadata(t tryTableMetadata) *Compiler {
 	return c
 }
 
-// TryTableMetadata returns the accumulated try_table metadata.
+// CopyTryTables returns a copy of tables, which TryTableMetadata returns, that shares no memory with the
+// compiler's.
+func CopyTryTables(tables []nativeapi.TryTableInfo) []nativeapi.TryTableInfo {
+	if len(tables) == 0 {
+		return nil
+	}
+	n := 0
+	for _, t := range tables {
+		n += len(t.CatchClauses)
+	}
+	out := slices.Clone(tables)
+	clauses := make([]nativeapi.CatchClauseInstance, 0, n)
+	for i := range out {
+		if len(out[i].CatchClauses) == 0 {
+			continue
+		}
+		at := len(clauses)
+		clauses = append(clauses, out[i].CatchClauses...)
+		out[i].CatchClauses = clauses[at:len(clauses):len(clauses)]
+	}
+	return out
+}
+
+// TryTableMetadata returns the accumulated try_table metadata, the compiler's until it compiles another
+// module.
 func (c *Compiler) TryTableMetadata() []nativeapi.TryTableInfo {
 	return c.tryTableMetadata.Table()
 }
@@ -423,16 +495,27 @@ func (c *Compiler) PendingEhEntries() []EhPendingEntry {
 
 func (c *Compiler) declareSignatures(listenerOn bool) {
 	m := c.m
-	c.signatures = make(map[*wasm.FunctionType]*ssa.Signature, len(m.TypeSection)+2)
+	if c.signatures == nil {
+		c.signatures = make(map[*wasm.FunctionType]*ssa.Signature, len(m.TypeSection)+2)
+	}
+	clear(c.signatures)
+	// Sized once here: the signatures point into both, so neither may move while they are filled.
+	types := 0
+	for i := range m.TypeSection {
+		types += len(m.TypeSection[i].Params) + 2 + len(m.TypeSection[i].Results)
+	}
+	c.sigs, c.sigTypes = slices.Grow(c.sigs[:0], len(m.TypeSection)), slices.Grow(c.sigTypes[:0], types)
 	if listenerOn {
 		c.listenerSignatures = make(map[*wasm.FunctionType][2]*ssa.Signature, len(m.TypeSection))
 	}
 	for i := range m.TypeSection {
 		wasmSig := &m.TypeSection[i]
-		sig := SignatureForWasmFunctionType(wasmSig)
+		var sig ssa.Signature
+		sig, c.sigTypes = AppendSignature(c.sigTypes, wasmSig)
 		sig.ID = ssa.SignatureID(i)
-		c.signatures[wasmSig] = &sig
-		c.ssaBuilder.DeclareSignature(&sig)
+		c.sigs = append(c.sigs, sig)
+		c.signatures[wasmSig] = &c.sigs[i]
+		c.ssaBuilder.DeclareSignature(&c.sigs[i])
 
 		if listenerOn {
 			beforeSig, afterSig := SignatureForListener(wasmSig)
@@ -454,9 +537,9 @@ func (c *Compiler) declareSignatures(listenerOn bool) {
 		// The page count and result are i64 whatever the memory's index type: a
 		// 64-bit memory needs the full width, and narrowing back for a 32-bit one
 		// costs two instructions in a block that is about to allocate anyway.
-		Params: []ssa.Type{ssa.TypeI64, ssa.TypeI32, ssa.TypeI64},
+		Params: memoryGrowSigParams,
 		// Returns the previous page count.
-		Results: []ssa.Type{ssa.TypeI64},
+		Results: memoryGrowSigResults,
 	}
 	c.ssaBuilder.DeclareSignature(&c.memoryGrowSig)
 
@@ -464,24 +547,24 @@ func (c *Compiler) declareSignatures(listenerOn bool) {
 		ID: c.memoryGrowSig.ID + 1,
 		// As with memoryGrowSig, the entry count and result are i64 whatever the
 		// table's index type.
-		Params: []ssa.Type{ssa.TypeI64 /* exec context */, ssa.TypeI32 /* table index */, ssa.TypeI64 /* num */, ssa.TypeI64 /* ref */},
+		Params: tableGrowSigParams,
 		// Returns the previous size.
-		Results: []ssa.Type{ssa.TypeI64},
+		Results: tableGrowSigResults,
 	}
 	c.ssaBuilder.DeclareSignature(&c.tableGrowSig)
 
 	c.refFuncSig = ssa.Signature{
 		ID:     c.tableGrowSig.ID + 1,
-		Params: []ssa.Type{ssa.TypeI64 /* exec context */, ssa.TypeI32 /* func index */},
+		Params: refFuncSigParams,
 		// Returns the function reference.
-		Results: []ssa.Type{ssa.TypeI64},
+		Results: refFuncSigResults,
 	}
 	c.ssaBuilder.DeclareSignature(&c.refFuncSig)
 
 	c.memmoveSig = ssa.Signature{
 		ID: c.refFuncSig.ID + 1,
 		// dst, src, and the byte count.
-		Params: []ssa.Type{ssa.TypeI64, ssa.TypeI64, ssa.TypeI64},
+		Params: memmoveSigParams,
 	}
 
 	c.ssaBuilder.DeclareSignature(&c.memmoveSig)
@@ -489,79 +572,104 @@ func (c *Compiler) declareSignatures(listenerOn bool) {
 	c.memoryWait32Sig = ssa.Signature{
 		ID: c.memmoveSig.ID + 1,
 		// exec context, memory index, timeout, expected, addr
-		Params: []ssa.Type{ssa.TypeI64, ssa.TypeI32, ssa.TypeI64, ssa.TypeI32, ssa.TypeI64},
+		Params: memoryWait32SigParams,
 		// Returns the status.
-		Results: []ssa.Type{ssa.TypeI32},
+		Results: memoryWait32SigResults,
 	}
 	c.ssaBuilder.DeclareSignature(&c.memoryWait32Sig)
 
 	c.memoryWait64Sig = ssa.Signature{
 		ID: c.memoryWait32Sig.ID + 1,
 		// exec context, memory index, timeout, expected, addr
-		Params: []ssa.Type{ssa.TypeI64, ssa.TypeI32, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64},
+		Params: memoryWait64SigParams,
 		// Returns the status.
-		Results: []ssa.Type{ssa.TypeI32},
+		Results: memoryWait64SigResults,
 	}
 	c.ssaBuilder.DeclareSignature(&c.memoryWait64Sig)
 
 	c.memoryNotifySig = ssa.Signature{
 		ID: c.memoryWait64Sig.ID + 1,
 		// exec context, memory index, count, addr
-		Params: []ssa.Type{ssa.TypeI64, ssa.TypeI32, ssa.TypeI32, ssa.TypeI64},
+		Params: memoryNotifySigParams,
 		// Returns the number notified.
-		Results: []ssa.Type{ssa.TypeI32},
+		Results: memoryNotifySigResults,
 	}
 	c.ssaBuilder.DeclareSignature(&c.memoryNotifySig)
 
 	c.throwAllocSig = ssa.Signature{
 		ID:      c.memoryNotifySig.ID + 1,
-		Params:  []ssa.Type{ssa.TypeI64 /* exec context */, ssa.TypeI64 /* tag index */},
-		Results: []ssa.Type{ssa.TypeI64 /* exnref */},
+		Params:  throwAllocSigParams,
+		Results: throwAllocSigResults,
 	}
 	c.ssaBuilder.DeclareSignature(&c.throwAllocSig)
 
 	c.throwSig = ssa.Signature{
 		ID:      c.throwAllocSig.ID + 1,
-		Params:  []ssa.Type{ssa.TypeI64 /* exec context */, ssa.TypeI64 /* exnref */},
-		Results: []ssa.Type{},
+		Params:  throwSigParams,
+		Results: throwSigResults,
 	}
 	c.ssaBuilder.DeclareSignature(&c.throwSig)
 
 	c.gcSig = ssa.Signature{
 		ID: c.throwSig.ID + 1,
 		// exec context, then the mode and five operands of wasm.RunGC.
-		Params: []ssa.Type{
-			ssa.TypeI64, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64,
-		},
-		Results: []ssa.Type{ssa.TypeI64},
+		Params:  gcSigParams,
+		Results: gcSigResults,
 	}
 	c.ssaBuilder.DeclareSignature(&c.gcSig)
 
 	c.memclrSig = ssa.Signature{
 		ID: c.gcSig.ID + 1,
 		// ptr and the byte count.
-		Params: []ssa.Type{ssa.TypeI64, ssa.TypeI64},
+		Params: memclrSigParams,
 	}
 	c.ssaBuilder.DeclareSignature(&c.memclrSig)
 }
 
-// SignatureForWasmFunctionType returns the ssa.Signature for the given wasm.FunctionType.
-func SignatureForWasmFunctionType(typ *wasm.FunctionType) ssa.Signature {
-	sig := ssa.Signature{
-		// +2 to pass moduleContextPtr and executionContextPtr. See the inline comment LowerToSSA.
-		Params:       make([]ssa.Type, len(typ.Params)+2),
-		Results:      make([]ssa.Type, len(typ.Results)),
+// The parameters and results of the signatures declareSignatures declares for every module, shared.
+var (
+	memoryGrowSigParams    = []ssa.Type{ssa.TypeI64, ssa.TypeI32, ssa.TypeI64}
+	memoryGrowSigResults   = []ssa.Type{ssa.TypeI64}
+	tableGrowSigParams     = []ssa.Type{ssa.TypeI64 /* exec context */, ssa.TypeI32 /* table index */, ssa.TypeI64 /* num */, ssa.TypeI64 /* ref */}
+	tableGrowSigResults    = []ssa.Type{ssa.TypeI64}
+	refFuncSigParams       = []ssa.Type{ssa.TypeI64 /* exec context */, ssa.TypeI32 /* func index */}
+	refFuncSigResults      = []ssa.Type{ssa.TypeI64}
+	memmoveSigParams       = []ssa.Type{ssa.TypeI64, ssa.TypeI64, ssa.TypeI64}
+	memoryWait32SigParams  = []ssa.Type{ssa.TypeI64, ssa.TypeI32, ssa.TypeI64, ssa.TypeI32, ssa.TypeI64}
+	memoryWait32SigResults = []ssa.Type{ssa.TypeI32}
+	memoryWait64SigParams  = []ssa.Type{ssa.TypeI64, ssa.TypeI32, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64}
+	memoryWait64SigResults = []ssa.Type{ssa.TypeI32}
+	memoryNotifySigParams  = []ssa.Type{ssa.TypeI64, ssa.TypeI32, ssa.TypeI32, ssa.TypeI64}
+	memoryNotifySigResults = []ssa.Type{ssa.TypeI32}
+	throwAllocSigParams    = []ssa.Type{ssa.TypeI64 /* exec context */, ssa.TypeI64 /* tag index */}
+	throwAllocSigResults   = []ssa.Type{ssa.TypeI64 /* exnref */}
+	throwSigParams         = []ssa.Type{ssa.TypeI64 /* exec context */, ssa.TypeI64 /* exnref */}
+	throwSigResults        = []ssa.Type{}
+	gcSigParams            = []ssa.Type{
+		ssa.TypeI64, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64, ssa.TypeI64,
+	}
+	gcSigResults    = []ssa.Type{ssa.TypeI64}
+	memclrSigParams = []ssa.Type{ssa.TypeI64, ssa.TypeI64}
+)
+
+// AppendSignature returns the ssa.Signature of typ, its parameters and results appended to types, which
+// it returns grown.
+func AppendSignature(types []ssa.Type, typ *wasm.FunctionType) (ssa.Signature, []ssa.Type) {
+	begin := len(types)
+	// +2 to pass moduleContextPtr and executionContextPtr. See the inline comment LowerToSSA.
+	types = append(types, executionContextPtrTyp, moduleContextPtrTyp)
+	for _, t := range typ.Params {
+		types = append(types, WasmTypeToSSAType(t))
+	}
+	params := len(types)
+	for _, t := range typ.Results {
+		types = append(types, WasmTypeToSSAType(t))
+	}
+	return ssa.Signature{
+		Params:       types[begin:params:params],
+		Results:      types[params:len(types):len(types)],
 		WasmFunction: true,
-	}
-	sig.Params[0] = executionContextPtrTyp
-	sig.Params[1] = moduleContextPtrTyp
-	for j, typ := range typ.Params {
-		sig.Params[j+2] = WasmTypeToSSAType(typ)
-	}
-	for j, typ := range typ.Results {
-		sig.Results[j] = WasmTypeToSSAType(typ)
-	}
-	return sig
+	}, types
 }
 
 // Init initializes the state of frontendCompiler and make it ready for a next function.
@@ -583,6 +691,7 @@ func (c *Compiler) Init(idx, typIndex wasm.Index, typ *wasm.FunctionType, localT
 	c.osrLoop, c.loopsSeen = -1, 0
 	c.selfInlinable = leafUnknown
 	c.pendingEhEntries = c.pendingEhEntries[:0]
+	c.catchArena, c.pendingClauseArena = c.catchArena[:0], c.pendingClauseArena[:0]
 	c.clearSafeBounds()
 	c.wrapGen++
 	c.displacedBases = c.displacedBases[:0]

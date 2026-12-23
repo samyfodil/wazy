@@ -149,7 +149,7 @@ func (m *machine) goEntryPreamblePassResult(cur *instruction, resultSlicePtr reg
 }
 
 func (m *machine) constructEntryPreamble(sig *ssa.Signature) (root *instruction) {
-	abi := backend.FunctionABI{}
+	abi := &m.entryABI
 	abi.Init(sig, intParamResultRegs, floatParamResultRegs)
 
 	root = m.allocateNop()
@@ -204,7 +204,7 @@ func (m *machine) constructEntryPreamble(sig *ssa.Signature) (root *instruction)
 
 	// Call the real function.
 	bl := m.allocateInstr()
-	bl.asCallIndirect(functionExecutable, &abi)
+	bl.asCallIndirect(functionExecutable, abi)
 	cur = linkInstr(cur, bl)
 
 	///// ----------------------------------- epilogue ----------------------------------- /////

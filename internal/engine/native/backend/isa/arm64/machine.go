@@ -35,6 +35,10 @@ type (
 		currentLabelPos *labelPosition
 		// orderedSSABlockLabelPos is the ordered list of labelPosition in the generated code for each ssa.BasicBlock.
 		orderedSSABlockLabelPos []*labelPosition
+		// blockOffsets is what CompiledBlockOffsets returns.
+		blockOffsets []backend.CompiledBlockOffset
+		// entryABI is the ABI of the entry preamble being compiled.
+		entryABI backend.FunctionABI
 		// returnLabelPos is the labelPosition for the return block.
 		returnLabelPos labelPosition
 		// perBlockHead and perBlockEnd are the head and tail of the instruction list per currently-compiled ssa.BasicBlock.
@@ -136,6 +140,8 @@ type (
 		deadRegs []regalloc.VReg
 		// clobberedRegs holds real-register backed VRegs saved at the function prologue, and restored at the epilogue.
 		clobberedRegs []regalloc.VReg
+		// clobberSlots is clobberedRegSlots' scratch.
+		clobberSlots []registerSaveRestoreSlot
 
 		maxRequiredStackSizeForCalls int64
 		stackBoundsCheckDisabled     bool
@@ -856,10 +862,12 @@ func (m *machine) getVRegSpillSlotOffsetFromSP(id regalloc.VRegID, size byte) in
 // saved/restored with a single stp/ldp instead of two str/ldr (C9). Offsets are measured from the
 // bottom (low address / SP) of the clobber region; an int pair packs into 16 bytes, a vector pair
 // into 32, and any unpaired register keeps its own 16-byte-aligned slot. setupPrologue and
-// setupEpilogueAfter both drive off this, so save and restore always agree on the layout.
+// setupEpilogueAfter both drive off this, so save and restore always agree on the layout. The slots are
+// m's scratch, good until the next call.
 func (m *machine) clobberedRegSlots() (slots []registerSaveRestoreSlot, totalSize int64) {
 	regs := m.clobberedRegs
-	slots = make([]registerSaveRestoreSlot, 0, len(regs))
+	slots = m.clobberSlots[:0]
+	defer func() { m.clobberSlots = slots }()
 	for i := 0; i < len(regs); {
 		r1 := regs[i]
 		if i+1 < len(regs) && regs[i+1].RegType() == r1.RegType() {
@@ -940,10 +948,11 @@ func (m *machine) canSkipStackBoundsCheck() bool {
 
 // CompiledBlockOffsets implements backend.Machine.
 func (m *machine) CompiledBlockOffsets() []backend.CompiledBlockOffset {
-	ret := make([]backend.CompiledBlockOffset, len(m.orderedSSABlockLabelPos))
-	for i, pos := range m.orderedSSABlockLabelPos {
-		ret[i] = backend.CompiledBlockOffset{BlockID: pos.sb.ID(), Offset: pos.binaryOffset}
+	ret := m.blockOffsets[:0]
+	for _, pos := range m.orderedSSABlockLabelPos {
+		ret = append(ret, backend.CompiledBlockOffset{BlockID: pos.sb.ID(), Offset: pos.binaryOffset})
 	}
+	m.blockOffsets = ret
 	return ret
 }
 

@@ -34,7 +34,7 @@ func (m *machine) CompileEntryPreamble(sig *ssa.Signature) []byte {
 }
 
 func (m *machine) compileEntryPreamble(sig *ssa.Signature) *instruction {
-	abi := backend.FunctionABI{}
+	abi := &m.entryABI
 	abi.Init(sig, intArgResultRegs, floatArgResultRegs)
 
 	root := m.allocateNop()
@@ -94,7 +94,7 @@ func (m *machine) compileEntryPreamble(sig *ssa.Signature) *instruction {
 	cur = m.move64(rbxVReg, moduleCtxArgVReg, cur)
 	cur = m.move64(savedExecutionContextPtr, execCtxArgVReg, cur)
 
-	call := m.allocateInstr().asCallIndirect(newOperandReg(raxVReg), &abi)
+	call := m.allocateInstr().asCallIndirect(newOperandReg(raxVReg), abi)
 	cur = linkInstr(cur, call)
 
 	//// ----------------------------------- epilogue ----------------------------------- ////

@@ -188,6 +188,15 @@ type cloneMark struct {
 	candidate          bool
 }
 
+// widenOpen is a bounds check passWidenMemoryBoundsOpt may still widen: see there.
+type widenOpen struct {
+	base      ValueID
+	memLen    memoryID
+	ceil      uint64
+	check     *Instruction
+	ext, lenV Value
+}
+
 // passWidenMemoryBoundsOpt merges a bounds check into an earlier one in its block of the same address and
 // memory, where only pure instructions, loads and other bounds checks run between them: the earlier one
 // checks the greater ceiling of the two, and the later one goes. Two fields of a struct read one after
@@ -195,14 +204,9 @@ type cloneMark struct {
 // bounds still, with nothing observable having happened between. With debug info, where a trap reports
 // its place in the source, only a check of the same place widens.
 func passWidenMemoryBoundsOpt(b *builder) {
-	type open struct {
-		base      ValueID
-		memLen    memoryID
-		ceil      uint64
-		check     *Instruction
-		ext, lenV Value
-	}
-	var opens []open
+	type open = widenOpen
+	opens := b.widenOpens
+	defer func() { b.widenOpens = opens[:0] }()
 	for _, blk := range b.reversePostOrderedBasicBlocks {
 		opens = opens[:0]
 		for cur := blk.rootInstr; cur != nil; {

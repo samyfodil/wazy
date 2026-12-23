@@ -22,10 +22,18 @@ type callEffectsBuilder struct {
 	edges []Index
 	// imports is the number of imported functions, which head the index space.
 	imports uint32
+
+	// The memory solve keeps from one module to the next.
+	start, fill   []uint32
+	callers, work []Index
 }
 
-func newCallEffectsBuilder(m *Module, imports uint32) *callEffectsBuilder {
-	return &callEffectsBuilder{direct: make([]CallEffects, len(m.FunctionSection)), imports: imports}
+// reset makes b a builder for m, whose function index space starts with imports imported functions, and
+// returns it.
+func (b *callEffectsBuilder) reset(m *Module, imports uint32) *callEffectsBuilder {
+	// direct becomes what solve returns, so it is the module's.
+	b.direct, b.edges, b.imports = make([]CallEffects, len(m.FunctionSection)), b.edges[:0], imports
+	return b
 }
 
 // mark records that the local function idx has effects e by itself. It is a no-op on a nil builder.
@@ -53,21 +61,24 @@ func (b *callEffectsBuilder) solve() []CallEffects {
 	effects := b.direct
 	// Callers of each callee, in compressed rows, so the propagation below is linear in the edges times
 	// the number of effects.
-	start := make([]uint32, n+1)
+	start := zeroed(b.start, n+1)
+	b.start = start
 	for i := 1; i < len(b.edges); i += 2 {
 		start[b.edges[i]+1]++
 	}
 	for i := 0; i < n; i++ {
 		start[i+1] += start[i]
 	}
-	callers := make([]Index, len(b.edges)/2)
-	fill := append([]uint32(nil), start[:n]...)
+	callers := zeroed(b.callers, len(b.edges)/2)
+	fill := append(b.fill[:0], start[:n]...)
+	b.callers, b.fill = callers, fill
 	for i := 0; i < len(b.edges); i += 2 {
 		callee := b.edges[i+1]
 		callers[fill[callee]] = b.edges[i]
 		fill[callee]++
 	}
-	work := make([]Index, 0, n)
+	work := b.work[:0]
+	defer func() { b.work = work }()
 	for i, e := range effects {
 		if e != 0 {
 			work = append(work, Index(i))
@@ -83,5 +94,6 @@ func (b *callEffectsBuilder) solve() []CallEffects {
 			}
 		}
 	}
+	b.direct = nil
 	return effects
 }

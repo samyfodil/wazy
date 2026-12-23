@@ -204,6 +204,12 @@ type vecPlanner struct {
 	set      [vecMaxLocals]bool
 	types    []wasm.ValueType
 	exitSeen bool
+	// affs is what affines returns, terms holds the plan's reductions' terms, and roots and ub are
+	// finish's and narrowable's.
+	affs  []vecAffine
+	terms []uint8
+	roots []uint8
+	ub    []uint64
 }
 
 // plan plans the loop whose body starts at body[pc], just past the loop's block type. types are the
@@ -213,7 +219,8 @@ type vecPlanner struct {
 func (pl *vecPlanner) plan(body []byte, pc int, types []wasm.ValueType) (*vecPlan, bool) {
 	p := &pl.p
 	*pl = vecPlanner{
-		body: body, pc: pc, types: types, whyOp: -1, stack: pl.stack[:0],
+		body: body, pc: pc, types: types, whyOp: -1, stack: pl.stack[:0], affs: pl.affs[:0],
+		terms: pl.terms[:0], roots: pl.roots[:0], ub: pl.ub,
 		p: vecPlan{nodes: p.nodes[:0], loads: p.loads[:0], stores: p.stores[:0], invAffs: p.invAffs[:0], reduces: p.reduces[:0]},
 	}
 	for i := range pl.p.partner {
@@ -854,7 +861,8 @@ func (pl *vecPlanner) finish() bool {
 	pl.iotas()
 	// An element reads no local the loop writes as it was when the iteration started, but through an iota:
 	// anything else written is a recurrence.
-	roots := make([]uint8, 0, len(p.stores)+len(p.reduces))
+	roots := pl.roots[:0]
+	defer func() { pl.roots = roots }()
 	for _, st := range p.stores {
 		roots = append(roots, st.node)
 	}
@@ -918,7 +926,7 @@ func (pl *vecPlanner) reduction(s int, n uint8) bool {
 	// The operation gives the same bits in any order, so the terms of a chain of it are the reduction's
 	// whatever the grouping: an unrolled loop adds several elements to the accumulator at once.
 	isAcc := func(m uint8) bool { return p.nodes[m].op == vecOpInv && p.nodes[m].arg == uint8(s) }
-	var terms []uint8
+	at := len(pl.terms)
 	accs := 0
 	var flatten func(m uint8)
 	flatten = func(m uint8) {
@@ -929,10 +937,11 @@ func (pl *vecPlanner) reduction(s int, n uint8) bool {
 			flatten(t.a)
 			flatten(t.b)
 		default:
-			terms = append(terms, m)
+			pl.terms = append(pl.terms, m)
 		}
 	}
 	flatten(n)
+	terms := pl.terms[at:len(pl.terms):len(pl.terms)]
 	if accs != 1 || len(terms) == 0 {
 		return false
 	}
@@ -1139,7 +1148,8 @@ func (pl *vecPlanner) narrowable() bool {
 		}
 		return m
 	}
-	ub := make([]uint64, len(p.nodes))
+	ub := zeroed(pl.ub, len(p.nodes))
+	pl.ub = ub
 	for i, nd := range p.nodes {
 		top := uint64(1<<32 - 1)
 		if nd.typ == wasm.ValueTypeI64 {
@@ -1262,16 +1272,19 @@ func (pl *vecPlanner) normalizeExit() bool {
 	return true
 }
 
+// affines returns the plan's addresses and the exit condition's operands, in memory pl keeps: the slice
+// is good until the next call.
 func (pl *vecPlanner) affines() []vecAffine {
 	p := &pl.p
-	out := make([]vecAffine, 0, len(p.loads)+len(p.stores)+2)
+	out := pl.affs[:0]
 	for _, l := range p.loads {
 		out = append(out, l.addr)
 	}
 	for _, s := range p.stores {
 		out = append(out, s.addr)
 	}
-	return append(out, p.condA, p.condB)
+	pl.affs = append(out, p.condA, p.condB)
+	return pl.affs
 }
 
 // elemStride returns how far a moving address, or an iota, moves from one element to the next: an
