@@ -296,6 +296,7 @@ func (c *Compiler) scratch() Compiler {
 		knownSafeBoundsAtTheEndOfBlocks:   c.knownSafeBoundsAtTheEndOfBlocks[:0],
 		varLengthKnownSafeBoundWithIDPool: c.varLengthKnownSafeBoundWithIDPool,
 		pendingEhEntries:                  c.pendingEhEntries[:0],
+		checkedAdds:                       c.checkedAdds[:0],
 		pointers:                          c.pointers[:0],
 		bounds:                            c.bounds[:0],
 		preds:                             c.preds[:0],
