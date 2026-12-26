@@ -19,11 +19,11 @@ RUN rm -rf /usr/local/go/test /usr/local/go/api /usr/local/go/doc
 # 900 MB of register definitions no wasm build imports. src/device/arm stays:
 # TinyGo recognises its root by it.
 FROM tools AS tinygo
-ARG TINYGO_VERSION=0.43.0
+ARG TINYGO_VERSION=0.45.0
 RUN set -eu; \
     case "$(uname -m)" in \
-      x86_64) arch=amd64 sha=ca9fc6d055e3889462dea4450a2e42a92242d88b5c362a7ec39bdb563413d78a ;; \
-      aarch64) arch=arm64 sha=a2165b9f46aff9a895a0abed54aedffab1e93317a387c6c2e9dd839425527cbd ;; \
+      x86_64) arch=amd64 sha=a8557e525b8b125b02ca52b6ece5ec3bd9bda8e6d9a04321a3b3a9c5c82bc8a8 ;; \
+      aarch64) arch=arm64 sha=20884c786bd891a6dc7f195d9fd71ddf2a9554039a039d9d5b986667cfb81576 ;; \
     esac; \
     curl -fsSL --retry 5 -o /tg.tgz "https://github.com/tinygo-org/tinygo/releases/download/v$TINYGO_VERSION/tinygo$TINYGO_VERSION.linux-$arch.tar.gz"; \
     echo "$sha  /tg.tgz" | sha256sum -c -; \

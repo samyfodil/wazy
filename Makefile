@@ -36,7 +36,7 @@ build.examples.as:
 build.examples.zig: examples/allocation/zig/testdata/greet.wasm imports/wasi_snapshot_preview1/example/testdata/zig/cat.wasm imports/wasi_snapshot_preview1/testdata/zig/wasi.wasm
 	@cd internal/testing/dwarftestdata/testdata/zig; zig build; mv zig-out/*/main.wasm ./ # Need DWARF custom sections.
 
-tinygo_reactor_sources_reactor := examples/basic/testdata/add.go examples/allocation/tinygo/testdata/greet.go
+tinygo_sources_reactor := examples/basic/testdata/add.go examples/allocation/tinygo/testdata/greet.go
 .PHONY: build.examples.tinygo_reactor
 build.examples.tinygo_reactor: $(tinygo_sources_reactor)
 	@for f in $^; do \

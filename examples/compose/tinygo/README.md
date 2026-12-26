@@ -33,14 +33,14 @@ example is here to test.
 | tool | version used | notes |
 | --- | --- | --- |
 | [Go](https://go.dev/dl/) | 1.26.0 | TinyGo compiles with the host Go toolchain |
-| [TinyGo](https://github.com/tinygo-org/tinygo/releases) | 0.42.0 | `-target=wasip2` needs 0.33+ |
+| [TinyGo](https://github.com/tinygo-org/tinygo/releases) | 0.45.0 | `-target=wasip2` needs 0.33+ |
 | [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools) | 1.253.0 | must be on `PATH`; TinyGo shells out to it for `component embed` / `component new` |
 | `wit-bindgen-go` | v0.7.0 | only to regenerate `gen/` |
 
 ```sh
 # TinyGo (single binary tarball, no build step)
-curl -LO https://github.com/tinygo-org/tinygo/releases/download/v0.42.0/tinygo0.42.0.linux-amd64.tar.gz
-tar xzf tinygo0.42.0.linux-amd64.tar.gz && export PATH="$PWD/tinygo/bin:$PATH"
+curl -LO https://github.com/tinygo-org/tinygo/releases/download/v0.45.0/tinygo0.45.0.linux-amd64.tar.gz
+tar xzf tinygo0.45.0.linux-amd64.tar.gz && export PATH="$PWD/tinygo/bin:$PATH"
 
 # wasm-tools
 cargo install --locked wasm-tools@1.253.0
@@ -55,17 +55,15 @@ build twice, changing only `--wit-world` and the package directory.
 ```sh
 WIT="$(mktemp -d)"
 cp greeter.wit build.wit "$WIT/"
-mkdir -p "$WIT/deps/cli"
-cp "$(tinygo env TINYGOROOT)"/lib/wasi-cli/wit/*.wit "$WIT/deps/cli/"
-cp -r "$(tinygo env TINYGOROOT)"/lib/wasi-cli/wit/deps/* "$WIT/deps/"
+cp -r "$(tinygo env TINYGOROOT)"/lib/wasi-libc/wasi/p2/wit/deps "$WIT/"
 
-tinygo build -target=wasip2 --wit-package "$WIT" --wit-world provider-tinygo -o provider.wasm ./provider
-tinygo build -target=wasip2 --wit-package "$WIT" --wit-world consumer-tinygo -o consumer.wasm ./consumer
+tinygo build -target=wasip2 -no-debug --wit-package "$WIT" --wit-world provider-tinygo -o provider.wasm ./provider
+tinygo build -target=wasip2 -no-debug --wit-package "$WIT" --wit-world consumer-tinygo -o consumer.wasm ./consumer
 
 rm -rf "$WIT"
 ```
 
-Result: `provider.wasm` ~478 KB, `consumer.wasm` ~476 KB.
+Result: `provider.wasm` ~45 KB, `consumer.wasm` ~44 KB.
 
 ### Why the extra worlds
 
@@ -136,7 +134,7 @@ its nested components:
 
 ```wat
 (instance (;11;) (instantiate 1
-    (with "wasi:cli/environment@0.2.0" (instance 0))   ;; instance 0 is an IMPORT
+    (with "wasi:cli/environment@0.2.12" (instance 0))   ;; instance 0 is an IMPORT
     ...
 ```
 
@@ -144,7 +142,7 @@ and wazy's `instantiateNestedInstances` resolves an instance-sort instantiate
 arg only against earlier *nested instantiations*:
 
 ```
-component/instance: component instance 11 arg "wasi:cli/environment@0.2.0"
+component/instance: component instance 11 arg "wasi:cli/environment@0.2.12"
 references instance 0, which is not a prior nested instantiation
 ```
 

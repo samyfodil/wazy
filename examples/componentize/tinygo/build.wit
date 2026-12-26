@@ -10,5 +10,5 @@
 // string) -> string`; run `wasm-tools component wit greet.wasm` to see it.
 world greeter-tinygo {
   include greeter;
-  include wasi:cli/imports@0.2.0;
+  include wasi:cli/imports@0.2.12;
 }

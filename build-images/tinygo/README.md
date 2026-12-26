@@ -1,10 +1,10 @@
 # wazy-build-tinygo
 
-`ghcr.io/samyfodil/wazy-build-tinygo:0.43.0-go1.26.10`
+`ghcr.io/samyfodil/wazy-build-tinygo:0.45.0-go1.26.10`
 
 | Tool | Version |
 | --- | --- |
-| TinyGo | 0.43.0 (WebAssembly targets only) |
+| TinyGo | 0.45.0 (WebAssembly targets only) |
 | Go | 1.26.10 |
 | wit-bindgen-go | 0.7.0 (`go.bytecodealliance.org/cmd/wit-bindgen-go`) |
 | shared wasm tools | see [the index](../README.md#shared-tools) |
@@ -17,7 +17,7 @@ targets are not shipped.
 
 ```sh
 docker run --rm -v "$PWD":/src -w /src --user "$(id -u):$(id -g)" \
-  ghcr.io/samyfodil/wazy-build-tinygo:0.43.0-go1.26.10 \
+  ghcr.io/samyfodil/wazy-build-tinygo:0.45.0-go1.26.10 \
   tinygo build -target=wasip2 -o app.wasm .
 ```
 
@@ -34,7 +34,7 @@ func main() { fmt.Println("hello from tinygo") }
 GO
 printf 'module hello\n\ngo 1.24\n' > go.mod
 docker run --rm -v "$PWD":/src -w /src --user "$(id -u):$(id -g)" \
-  ghcr.io/samyfodil/wazy-build-tinygo:0.43.0-go1.26.10 \
+  ghcr.io/samyfodil/wazy-build-tinygo:0.45.0-go1.26.10 \
   tinygo build -target=wasip2 -o hello.wasm .
 go run github.com/samyfodil/wazy/build-images/runner@latest run hello.wasm
 ```
@@ -56,13 +56,8 @@ hello from tinygo
   without its component step, so TinyGo emits the core module and
   `wasm-tools component embed` + `component new` finish it.
 
-Two things that are not obvious:
-
-- TinyGo's `wasip2` runtime imports WASI **0.2.0** (its bundled
-  `lib/wasi-cli` WIT), whatever version your bindings target. The world the
-  component is built against must include both: `build.sh` assembles
-  `build/wit` with `include wasi:cli/imports@0.2.0` next to
-  `wasi:http/proxy@0.2.12`.
-- `wit-bindgen-go` cannot parse that mixed-version package set ("main
-  package ... contains no worlds"), so it generates from `wit/` (0.2.12 only)
-  and TinyGo builds against `build/wit`.
+One thing that is not obvious: TinyGo's `wasip2` runtime imports
+`wasi:cli` whatever your bindings use, so the world the component is built
+against must include it. `build.sh` assembles `build/wit` with
+`include wasi:cli/imports@0.2.12` next to `wasi:http/proxy@0.2.12`, and
+`wit-bindgen-go` generates from `wit/`, which names only the proxy world.
