@@ -83,6 +83,13 @@ func decodeCode(buf []byte, offset, codeSectionStart int, arena []byte, arenaOff
 				}
 				remaining -= int64(offset - before)
 			default:
+				if vtb.IsGCHeapType() {
+					if err := enabledFeatures.RequireEnabled(api.CoreFeatureGC); err != nil {
+						return offset, arenaOff, fmt.Errorf("local type %s is invalid as %w", wasm.ValueTypeName(vtb), err)
+					}
+					vt = vtb
+					break
+				}
 				return offset, arenaOff, fmt.Errorf("invalid local type: 0x%x", b)
 			}
 		}
