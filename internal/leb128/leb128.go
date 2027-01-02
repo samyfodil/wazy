@@ -255,7 +255,7 @@ func int32OverflowCheck(finalByte byte, bytesRead uint64, ret int32) bool {
 	}
 	if bytesRead == maxVarintLen32 {
 		// The top 3 bits of the final byte are beyond the 32-bit range: they must agree with the sign of ret.
-		const unusedBits = 0b00110000
+		const unusedBits = 0b01110000
 		unused := finalByte & unusedBits
 		want := byte(0)
 		if ret < 0 {
@@ -334,7 +334,7 @@ func int33Finish(b int64, shift int, bytesRead uint64, ret int64) (int64, uint64
 	}
 	if bytesRead == maxVarintLen33 {
 		// The top 2 bits of the final byte are beyond the 33-bit range: they must agree with the sign of ret.
-		const unusedBits = 0b00100000
+		const unusedBits = 0b01100000
 		unused := b & unusedBits
 		want := int64(0)
 		if ret < 0 {
@@ -407,7 +407,7 @@ func int64OverflowCheck(finalByte byte, bytesRead uint64, ret int64) bool {
 	}
 	if bytesRead == maxVarintLen64 {
 		// The unused high bits of the final byte are beyond the 64-bit range: they must agree with the sign of ret.
-		const unusedBits = 0b00111110
+		const unusedBits = 0b01111110
 		unused := finalByte & unusedBits
 		want := byte(0)
 		if ret < 0 {
