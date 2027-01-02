@@ -917,7 +917,7 @@ func (m *ModuleInstance) buildTags(module *Module) {
 	}
 }
 
-func (m *ModuleInstance) buildGlobals(module *Module, funcRefResolver func(funcIndex Index) Reference) {
+func (m *ModuleInstance) buildGlobals(module *Module, funcRefResolver func(funcIndex Index) Reference) error {
 	me := m.Engine
 	engineOwnGlobal := me.OwnsGlobals()
 	for i := Index(0); i < Index(len(module.GlobalSection)); i++ {
@@ -932,9 +932,12 @@ func (m *ModuleInstance) buildGlobals(module *Module, funcRefResolver func(funcI
 		// Globals are built in order, so everything an initializer is allowed to name -- the imports, plus
 		// every global declared before this one -- is already in place. Validation decides what is
 		// allowed; this only has to make it reachable.
-		g.initialize(m.Globals[:i+module.ImportGlobalCount], &gs.Init, funcRefResolver,
-			constExprEnv{types: module.TypeSection, inst: m, funcs: module})
+		if err := g.initialize(m.Globals[:i+module.ImportGlobalCount], &gs.Init, funcRefResolver,
+			constExprEnv{types: module.TypeSection, inst: m, funcs: module}); err != nil {
+			return fmt.Errorf("global[%d]: %w", i, err)
+		}
 	}
+	return nil
 }
 
 // readsDefinedGlobals reports whether a constant expression may read a module-defined global. Up to 2.0

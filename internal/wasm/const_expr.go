@@ -8,6 +8,7 @@ import (
 
 	"github.com/samyfodil/wazy/internal/leb128"
 	"github.com/samyfodil/wazy/internal/u32"
+	"github.com/samyfodil/wazy/internal/wasmruntime"
 )
 
 type ConstantExpression struct {
@@ -446,11 +447,19 @@ func evaluateConstExprScalarInModuleInstance(e *ConstantExpression, m *ModuleIns
 }
 
 func evaluateConstExprInModuleInstance(e *ConstantExpression, m *ModuleInstance) []uint64 {
+	v, err := evaluateConstExprInModuleInstanceErr(e, m)
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func evaluateConstExprInModuleInstanceErr(e *ConstantExpression, m *ModuleInstance) ([]uint64, error) {
 	env := constExprEnv{inst: m}
 	if m.Source != nil {
 		env.types, env.funcs = m.Source.TypeSection, m.Source
 	}
-	v, _, _ := evaluateConstExpr(
+	v, _, err := evaluateConstExpr(
 		e,
 		func(globalIndex Index) (ValueType, uint64, uint64, error) {
 			g := m.Globals[globalIndex]
@@ -461,7 +470,7 @@ func evaluateConstExprInModuleInstance(e *ConstantExpression, m *ModuleInstance)
 		},
 		env,
 	)
-	return v
+	return v, err
 }
 
 // evaluateElementInit evaluates ElementSegment.Init[i] (see that field's doc for the encoding),
@@ -512,7 +521,7 @@ func evaluateElementInitInModuleInstance(e *ElementSegment, i int, m *ModuleInst
 	if m.Source != nil {
 		env.types, env.funcs = m.Source.TypeSection, m.Source
 	}
-	ref, _, _ := evaluateElementInit(
+	ref, _, err := evaluateElementInit(
 		e, i,
 		func(globalIndex Index) (ValueType, uint64, uint64, error) {
 			g := m.Globals[globalIndex]
@@ -523,6 +532,9 @@ func evaluateElementInitInModuleInstance(e *ElementSegment, i int, m *ModuleInst
 		},
 		env,
 	)
+	if err != nil {
+		panic(err)
+	}
 	return ref
 }
 
@@ -684,22 +696,37 @@ func evalGCConstExpr(op OpcodeGC, data []byte, stack *[]uint64, typeStack *[]Val
 	}
 	var ref uint64
 	if env.inst != nil {
-		switch mode {
-		case GCStructNew, GCArrayNewFixed:
-			ref = RunGC(env.inst, mode, uint64(typeIndex), 0, 0, 0, 0, ops)
-		case GCArrayNew:
-			// The operands were pushed as (init..., length), the init being one word or, for a
-			// vector element, its low half then its high half.
-			elemSlots := int(SlotsForStorageType(elem))
-			var initHi uint64
-			if elemSlots == 2 {
-				initHi = ops[1]
+		var gcErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if rtErr, ok := r.(*wasmruntime.Error); ok {
+						gcErr = rtErr
+						return
+					}
+					panic(r)
+				}
+			}()
+			switch mode {
+			case GCStructNew, GCArrayNewFixed:
+				ref = RunGC(env.inst, mode, uint64(typeIndex), 0, 0, 0, 0, ops)
+			case GCArrayNew:
+				// The operands were pushed as (init..., length), the init being one word or, for a
+				// vector element, its low half then its high half.
+				elemSlots := int(SlotsForStorageType(elem))
+				var initHi uint64
+				if elemSlots == 2 {
+					initHi = ops[1]
+				}
+				ref = RunGC(env.inst, mode, uint64(typeIndex), ops[elemSlots], ops[0], initHi, 0, nil)
+			case GCArrayNewDefault:
+				ref = RunGC(env.inst, mode, uint64(typeIndex), ops[0], 0, 0, 0, nil)
+			default:
+				ref = RunGC(env.inst, mode, uint64(typeIndex), 0, 0, 0, 0, nil)
 			}
-			ref = RunGC(env.inst, mode, uint64(typeIndex), ops[elemSlots], ops[0], initHi, 0, nil)
-		case GCArrayNewDefault:
-			ref = RunGC(env.inst, mode, uint64(typeIndex), ops[0], 0, 0, 0, nil)
-		default:
-			ref = RunGC(env.inst, mode, uint64(typeIndex), 0, 0, 0, 0, nil)
+		}()
+		if gcErr != nil {
+			return read, 0, gcErr
 		}
 	}
 	*stack = append(*stack, ref)
