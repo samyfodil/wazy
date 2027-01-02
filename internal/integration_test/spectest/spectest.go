@@ -708,18 +708,7 @@ func RunCase(t *testing.T, testDataFS fs.FS, f string, ctx context.Context, conf
 					buf, err := fs.ReadFile(testDataFS, testdataPath(c.Filename))
 					require.NoError(t, err, msg)
 					_, err = r.InstantiateWithConfig(ctx, buf, wazy.NewModuleConfig())
-					if c.Text == "out of bounds table access" {
-						// This is not actually an instantiation error, but assert_trap in the original wast, but wast2json translates it to assert_uninstantiable.
-						// Anyway, this spectest case expects the error due to active element offset ouf of bounds
-						// "after" instantiation while retaining function instances used for elements.
-						// https://github.com/WebAssembly/spec/blob/d39195773112a22b245ffbe864bab6d1182ccb06/test/core/linking.wast#L264-L274
-						//
-						// In practice, such a module instance can be used for invoking functions without any issue. In addition, we have to
-						// retain functions after the expected "instantiation" failure, so in wazy we choose to not raise error in that case.
-						require.NoError(t, err, msg)
-					} else {
-						require.Error(t, err, msg)
-					}
+					require.Error(t, err, msg)
 				default:
 					t.Fatalf("unsupported command type: %s", c)
 				}
