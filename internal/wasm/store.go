@@ -14,6 +14,7 @@ import (
 	"github.com/samyfodil/wazy/internal/internalapi"
 	internalsys "github.com/samyfodil/wazy/internal/sys"
 	"github.com/samyfodil/wazy/internal/u32"
+	"github.com/samyfodil/wazy/internal/wasmruntime"
 	"github.com/samyfodil/wazy/sys"
 )
 
@@ -521,7 +522,9 @@ func (s *Store) instantiate(
 
 	allocator, _ := ctx.Value(expctxkeys.MemoryAllocatorKey{}).(api.MemoryAllocator)
 
-	m.buildGlobals(module, m.Engine.FunctionInstanceReference)
+	if err = m.buildGlobals(module, m.Engine.FunctionInstanceReference); err != nil {
+		return nil, err
+	}
 	m.buildTags(module)
 	if err = m.buildMemory(module, allocator, s); err != nil {
 		return nil, err
@@ -539,6 +542,16 @@ func (s *Store) instantiate(
 			return nil, err
 		}
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			if rtErr, ok := r.(*wasmruntime.Error); ok {
+				m = nil
+				err = rtErr
+				return
+			}
+			panic(r)
+		}
+	}()
 	m.Exports = module.Exports
 
 	// As of reference types proposal, data segment validation must happen after instantiation,
@@ -828,8 +841,8 @@ func errorInvalidImport(i *Import, err error) error {
 //
 // Global initialization constant expression can only reference the imported globals.
 // See the note on https://www.w3.org/TR/2019/REC-wasm-core-1-20191205/#constant-expressions%E2%91%A0
-func (g *GlobalInstance) initialize(importedGlobals []*GlobalInstance, expr *ConstantExpression, funcRefResolver func(funcIndex Index) Reference, env constExprEnv) {
-	result, _, _ := evaluateConstExpr(
+func (g *GlobalInstance) initialize(importedGlobals []*GlobalInstance, expr *ConstantExpression, funcRefResolver func(funcIndex Index) Reference, env constExprEnv) error {
+	result, _, err := evaluateConstExpr(
 		expr,
 		func(globalIndex Index) (ValueType, uint64, uint64, error) {
 			g := importedGlobals[globalIndex]
@@ -840,12 +853,16 @@ func (g *GlobalInstance) initialize(importedGlobals []*GlobalInstance, expr *Con
 		},
 		env,
 	)
+	if err != nil {
+		return err
+	}
 	switch len(result) {
 	case 1:
 		g.Val = result[0]
 	case 2:
 		g.Val, g.ValHi = result[0], result[1]
 	}
+	return nil
 }
 
 // String implements api.Global.

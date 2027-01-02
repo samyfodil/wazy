@@ -391,7 +391,10 @@ func (m *ModuleInstance) buildTables(module *Module, skipBoundCheck bool, limit 
 			HoldsFunctions: isRefSubtypeOf(tsec.Type, RefTypeFuncref, module.TypeSection),
 		}
 		if tsec.InitExpr != nil {
-			initVals := evaluateConstExprInModuleInstance(tsec.InitExpr, m)
+			var initVals []uint64
+			if initVals, err = evaluateConstExprInModuleInstanceErr(tsec.InitExpr, m); err != nil {
+				return fmt.Errorf("table[%d]: %w", i, err)
+			}
 			if len(initVals) > 0 && initVals[0] != 0 {
 				initRef := Reference(initVals[0])
 				for j := range t.References {
