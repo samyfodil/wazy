@@ -1079,18 +1079,19 @@ func TestModuleInstance_applyElements(t *testing.T) {
 			m.Tables[0].References[i] = 0xffff // non-null ref.
 		}
 
-		// This shouldn't panic.
-		m.applyElements([]ElementSegment{{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(100)}})
-		m.applyElements([]ElementSegment{
+		// Empty active segment is a no-op (spec issue #1427).
+		require.NoError(t, m.applyElements([]ElementSegment{{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(100)}}))
+		err := m.applyElements([]ElementSegment{
 			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(0), Init: make([]Index, 3)},
-			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(100), Init: make([]Index, 5)}, // Iteration stops at this point, so the offset:5 below shouldn't be applied.
+			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(100), Init: make([]Index, 5)}, // Out of bounds traps here, so the offset:5 below shouldn't be applied.
 			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(5), Init: make([]Index, 5)},
 		})
+		require.EqualError(t, err, "element[1]: out of bounds table access")
 		require.Equal(t, []Reference{0, 0, 0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff},
 			m.Tables[0].References)
-		m.applyElements([]ElementSegment{
+		require.NoError(t, m.applyElements([]ElementSegment{
 			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(5), Init: make([]Index, 5)},
-		})
+		}))
 		require.Equal(t, []Reference{0, 0, 0, 0xffff, 0xffff, 0, 0, 0, 0, 0}, m.Tables[0].References)
 	})
 	t.Run("funcref", func(t *testing.T) {
@@ -1105,19 +1106,20 @@ func TestModuleInstance_applyElements(t *testing.T) {
 			m.Tables[0].References[i] = 0xffff // non-null ref.
 		}
 
-		// This shouldn't panic.
-		m.applyElements([]ElementSegment{{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(100), Init: []Index{1, 2, 3}}})
-		m.applyElements([]ElementSegment{
+		err = m.applyElements([]ElementSegment{{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(100), Init: []Index{1, 2, 3}}})
+		require.EqualError(t, err, "element[0]: out of bounds table access")
+		err = m.applyElements([]ElementSegment{
 			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(0), Init: []Index{0, 1, 2}},
 			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(9), Init: []Index{elementInitImportedGlobalReference | 1}},
-			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(100), Init: make([]Index, 5)}, // Iteration stops at this point, so the offset:5 below shouldn't be applied.
+			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(100), Init: make([]Index, 5)}, // Out of bounds traps here, so the offset:5 below shouldn't be applied.
 			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(5), Init: make([]Index, 5)},
 		})
+		require.EqualError(t, err, "element[2]: out of bounds table access")
 		require.Equal(t, []Reference{0xa, 0xaa, 0xaaa, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xabcde},
 			m.Tables[0].References)
-		m.applyElements([]ElementSegment{
+		require.NoError(t, m.applyElements([]ElementSegment{
 			{Mode: ElementModeActive, OffsetExpr: NewConstantExpressionFromI32(5), Init: []Index{0, ElementInitNullReference, 2}},
-		})
+		}))
 		require.Equal(t, []Reference{0xa, 0xaa, 0xaaa, 0xffff, 0xffff, 0xa, 0x0, 0xaaa, 0xffff, 0xabcde},
 			m.Tables[0].References)
 	})

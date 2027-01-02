@@ -292,7 +292,7 @@ func (m *ModuleInstance) buildElementInstances(elements []ElementSegment) {
 	}
 }
 
-func (m *ModuleInstance) applyElements(elems []ElementSegment) {
+func (m *ModuleInstance) applyElements(elems []ElementSegment) error {
 	for elemI := range elems {
 		elem := &elems[elemI]
 		if !elem.IsActive() ||
@@ -309,14 +309,7 @@ func (m *ModuleInstance) applyElements(elems []ElementSegment) {
 		// looks in bounds. It also keeps the offset out of an int, which is
 		// negative for anything past MaxInt32 where an int is 32 bits wide.
 		if rangeOutOfBounds(offset, uint64(len(elem.Init)), uint64(len(references))) {
-			// ErrElementOffsetOutOfBounds is the error raised when the active element offset exceeds the table length.
-			// Before CoreFeatureReferenceTypes, this was checked statically before instantiation, after the proposal,
-			// this must be raised as runtime error (as in assert_trap in spectest), not even an instantiation error.
-			// https://github.com/WebAssembly/spec/blob/d39195773112a22b245ffbe864bab6d1182ccb06/test/core/linking.wast#L264-L274
-			//
-			// In wazy, we ignore it since in any way, the instantiated module and engines are fine and can be used
-			// for function invocations.
-			return
+			return fmt.Errorf("%s[%d]: out of bounds table access", SectionIDName(SectionIDElement), elemI)
 		}
 
 		if table.Type == RefTypeExternref {
@@ -329,6 +322,7 @@ func (m *ModuleInstance) applyElements(elems []ElementSegment) {
 			}
 		}
 	}
+	return nil
 }
 
 // validateData ensures that data segments are valid in terms of memory boundary.
@@ -558,7 +552,9 @@ func (s *Store) instantiate(
 	// segment application must not undo element segment writes that already landed (see linking.wast's
 	// "assert_trap ... out of bounds memory access" followed by an assert_return that observes the
 	// same module's earlier element segment write survived).
-	m.applyElements(module.ElementSection)
+	if err = m.applyElements(module.ElementSection); err != nil {
+		return nil, err
+	}
 
 	// Now all the validation passes, we are safe to mutate memory instances (possibly imported ones).
 	if err = m.applyData(module.DataSection); err != nil {
